@@ -3321,6 +3321,14 @@ struct Editor {
     /// node index): the carried patched-conic frame. On a dominance change the
     /// body's sim velocity is re-expressed in the new frame so its world
     /// velocity stays continuous across the SOI seam (see space.rs).
+    ///
+    /// A script writing a body's position or velocity, or `assembly.teleport`,
+    /// drops the body's entry. A teleport is not a flight across a boundary,
+    /// and the velocity a script gives is already in the frame the body is in
+    /// now. With the entry kept, the next carry read the jump as a crossing and
+    /// added the old frame's velocity minus the new one's: a crew put down at
+    /// rest on a moon inside its planet's sphere was handed the moon's orbital
+    /// speed backwards and flew off it.
     space_frame: std::collections::HashMap<u32, Entity>,
     /// Each celestial's rails position as of the last tick: the "before" of
     /// the carry's per-tick delta. Empty at Play start.

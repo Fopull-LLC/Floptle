@@ -919,6 +919,9 @@ impl Editor {
             // frame-pass controllers (the pre-fixedUpdate style) behave as before.
             for (eid, v) in self.script_host.take_body_changes() {
                 sim.set_body_velocity(eid, Vec3::new(v[0], v[1], v[2]));
+                // Written in the frame the body is in now: no SOI seam on the
+                // next carry (see `Editor::space_frame`).
+                self.space_frame.remove(&eid);
             }
             for (eid, h) in self.script_host.take_body_height_changes() {
                 sim.set_body_height(eid, h);
@@ -934,6 +937,7 @@ impl Editor {
             }
             for (eid, p) in self.script_host.take_body_pos_changes() {
                 sim.set_body_position(eid, DVec3::new(p[0], p[1], p[2]));
+                self.space_frame.remove(&eid);
             }
         }
         // Assembly commands from the frame pass (`assembly.forceAt` in
@@ -1240,6 +1244,9 @@ impl Editor {
                     sim.sync_surface_friction(&self.world);
                     for (eid, v) in self.script_host.take_body_changes() {
                         sim.set_body_velocity(eid, Vec3::new(v[0], v[1], v[2]));
+                        // A script's velocity is in the frame the body is in
+                        // now: no SOI seam step on top of it.
+                        self.space_frame.remove(&eid);
                     }
                     for (eid, h) in self.script_host.take_body_height_changes() {
                         sim.set_body_height(eid, h);
@@ -1255,6 +1262,11 @@ impl Editor {
                     }
                     for (eid, p) in self.script_host.take_body_pos_changes() {
                         sim.set_body_position(eid, DVec3::new(p[0], p[1], p[2]));
+                        // A teleport is not a flight across a sphere of
+                        // influence: forget the frame it was in, so the next
+                        // carry adopts the new one without the seam's
+                        // velocity step (`Editor::space_frame`).
+                        self.space_frame.remove(&eid);
                     }
                 }
                 // `fixedUpdate`'s assembly thrust arms this tick's substeps.

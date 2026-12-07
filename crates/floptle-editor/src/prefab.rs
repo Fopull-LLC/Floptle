@@ -768,6 +768,9 @@ impl Editor {
                         for eid in sim.set_compound_origin(root, DVec3::new(pos[0], pos[1], pos[2])) {
                             sim.write_compound_node(eid, &mut self.world);
                             sim.write_body_node(eid, &mut self.world);
+                            // A teleport, not a flight: no SOI seam step on
+                            // the next carry (`Editor::space_frame`).
+                            self.space_frame.remove(&eid);
                         }
                     }
                 }

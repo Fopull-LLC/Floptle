@@ -1019,6 +1019,70 @@ end
     d
 }
 
+/// **A body a script moves into another body's sphere of influence stays
+/// where it was put, at the velocity it was given.** Crossing a boundary in
+/// flight steps the velocity by the two frames' difference so the world
+/// velocity is continuous, and a teleport took that step too: a ball moved
+/// from the star's frame onto an orbiting rock and set at rest beside it was
+/// handed the rock's orbital speed backwards and left behind. Solar's crew,
+/// put down on a moon inside its planet's sphere, flew 500 m off it in a
+/// minute.
+#[test]
+fn a_body_teleported_onto_an_orbiting_rock_stays_at_rest_beside_it() {
+    let (mut ed, dir) = project(
+        "rockteleport",
+        r#"
+local step = 0
+function update(node, dt)
+  step = step + 1
+  local ball, rock = find("Ball"), find("Rock")
+  if not (ball and rock) then return end
+  if step == 5 then
+    ball.x, ball.y, ball.z = rock.x, rock.y + 15, rock.z
+    ball.vx, ball.vy, ball.vz = 0, 0, 0
+  end
+  if step == 15 or step == 75 then
+    log(string.format("REL %.3f %.3f %.3f %.2f %.2f %.2f", ball.x - rock.x, ball.y - rock.y, ball.z - rock.z, rock.x, rock.y, rock.z))
+  end
+end
+"#,
+    );
+    let star = ed.world.query::<Name>().find(|(_, n)| n.0 == "Star").map(|(e, _)| e).unwrap();
+    ed.world.get_mut::<CelestialBody>(star).unwrap().mu = 1.0e7;
+    let rock = ed.world.spawn();
+    ed.world.insert(rock, Transform::IDENTITY);
+    ed.world.insert(rock, Name("Rock".into()));
+    ed.world.insert(rock, Matter::Empty);
+    ed.world.insert(rock, CelestialBody { mu: 0.0, body_radius: 10.0, parent: "Star".into(), a: 1000.0, ..Default::default() });
+    let ball = ed.world.spawn();
+    ed.world.insert(ball, Transform::IDENTITY);
+    ed.world.insert(ball, Name("Ball".into()));
+    ed.world.insert(ball, Matter::Empty);
+    ed.world.insert(ball, RigidBody { gravity: false, radius: 0.5, ..Default::default() });
+    ed.toggle_play();
+    run(&mut ed, 1);
+    let p = floptle_core::world_transform(&ed.world, rock).translation;
+    ed.toggle_play();
+    ed.world.get_mut::<Transform>(rock).unwrap().translation = p;
+    // Far outside the rock's sphere (4 radii, 40 m): the ball starts in the
+    // star's frame.
+    ed.world.get_mut::<Transform>(ball).unwrap().translation = p + DVec3::new(0.0, 300.0, 0.0);
+    let cam = ed.world.query::<Name>().find(|(_, n)| n.0 == "Camera").map(|(e, _)| e).unwrap();
+    ed.world.get_mut::<Transform>(cam).unwrap().translation = p + DVec3::new(0.0, 0.0, 40.0);
+    ed.toggle_play();
+    run(&mut ed, 80);
+    let rel = lines(&mut ed, "REL");
+    assert_eq!(rel.len(), 2, "{rel:?}");
+    let num = |l: &str| -> Vec<f64> { l.split(' ').map(|v| v.parse().unwrap()).collect() };
+    let (a, b) = (num(&rel[0]), num(&rel[1]));
+    let moved = ((a[3] - b[3]).powi(2) + (a[4] - b[4]).powi(2) + (a[5] - b[5]).powi(2)).sqrt();
+    assert!(moved > 50.0, "the fixture: the rock should have moved on its orbit: {rel:?}");
+    assert!((a[1] - 15.0).abs() < 0.5, "the teleport did not land the ball 15 m above the rock: {rel:?}");
+    let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    assert!(d < 0.5, "a ball teleported onto the rock and set at rest drifted {d} m off it while the rock moved {moved} m: {rel:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_rocks_reach_is_set_per_body() {
     assert!(ball_left_behind_by_a_rock(2.0) < 0.5, "a reach of 2 radii should carry a ball 1.5 radii out");
