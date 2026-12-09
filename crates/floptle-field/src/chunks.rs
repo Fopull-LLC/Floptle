@@ -543,6 +543,11 @@ impl Written {
         Self { at, lo: [0; 3], hi: [CHUNK as u8 - 1; 3] }
     }
 
+    /// How many voxels it covers.
+    fn volume(&self) -> i64 {
+        (0..3).map(|k| (self.hi[k] as i64 - self.lo[k] as i64 + 1).max(0)).product()
+    }
+
     fn union(self, o: Written) -> Written {
         Written {
             at: self.at.max(o.at),
@@ -557,9 +562,14 @@ impl Written {
     }
 }
 
-/// Write boxes kept per chunk: past this the two oldest merge into one, which
-/// can only make a mesh read older than it is, never newer.
-const STAMPS_KEPT: usize = 4;
+/// Write boxes kept per chunk. Past this, two boxes written one after the
+/// other merge into one box round both, dated by the newer. The two picked
+/// are the pair that re-dates the fewest voxels: a run of bites down a shaft
+/// merges along the shaft, not with an old write on the chunk's far side or
+/// with the whole chunk made earlier. A merged box can only make a mesh read
+/// older than it is, never newer, but one grown across the chunk dates
+/// neighbours that never read a voxel either write changed.
+const STAMPS_KEPT: usize = 32;
 
 /// The clock chunk writes are stamped with ([`ChunkField::chunk_stamp`]).
 /// Shared by every field in the process, so a chunk copied from one field
@@ -1075,15 +1085,35 @@ impl ChunkField {
     }
 
     fn push_written(&mut self, c: [i32; 3], w: Written) {
-        self.note_fresh(c, w);
         let list = self.stamps.entry(c).or_default();
-        match list.last_mut() {
-            Some(last) if last.at == w.at => *last = last.union(w),
-            _ => list.push(w),
-        }
+        // What the chunk now says was written at `w.at`: one box round
+        // everything written at that time, which can reach further than the
+        // writes did (the corners of a round bite's box).
+        let kept = match list.last_mut() {
+            Some(last) if last.at == w.at => {
+                *last = last.union(w);
+                *last
+            }
+            _ => {
+                list.push(w);
+                w
+            }
+        };
+        let mut redated = None;
         if list.len() > STAMPS_KEPT {
-            let merged = list[0].union(list[1]);
-            list.splice(0..2, [merged]);
+            // The merged box takes the newer write's time, so every voxel of
+            // it outside the newer box reads newer than it was written: the
+            // pair that re-dates the fewest voxels merges.
+            let k = (0..list.len() - 1).min_by_key(|&k| list[k].union(list[k + 1]).volume() - list[k + 1].volume()).unwrap_or(0);
+            let merged = list[k].union(list[k + 1]);
+            redated = (merged != list[k + 1]).then_some(merged);
+            list.splice(k..k + 2, [merged]);
+        }
+        // The record holds every box the stamps date, so a mesh older than
+        // its stamps is always one that was asked for again.
+        self.note_fresh(c, kept);
+        if let Some(m) = redated {
+            self.note_fresh(c, m);
         }
     }
 
@@ -4705,6 +4735,9 @@ mod tests {
         f.fill_slab(Vec3::new(0.0, 0.0, 0.0), Vec3::new(63.0, 30.0, 31.0), 20.0, [0.5; 3]);
         assert!(f.take_fresh_writes().is_empty(), "written before the record was asked for");
         f.track_writes(true);
+        // The slab is meshed before anyone digs it; a dig at the clock the
+        // slab was stamped at would be dated as one box with it.
+        mesh_clock();
         let (c, next) = ([0, 0, 0], [1, 0, 0]);
         let full = |n: [i32; 3]| (n[1] == 0 && (0..=1).contains(&n[0]) && n[2] == 0).then_some(1);
         f.sculpt(Brush::Lower, Vec3::new(16.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());

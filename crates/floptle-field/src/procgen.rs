@@ -1418,6 +1418,51 @@ mod tests {
         eprintln!("{digs} digs ({realizing} making caves): {before} chunks (at worst {worst} a dig) left stale by the written and made chunks alone, {after} now; {queued} meshed again in all");
     }
 
+    /// **A shaft dug bite by bite leaves no chunk dated newer than its mesh.**
+    /// Each bite re-meshes the chunks [`ChunkField::take_fresh_writes`] says
+    /// read it; at the end every chunk's mesh is at least as new as the
+    /// stamps of the voxels it reads. A chunk keeps a few dozen write boxes,
+    /// and a bite's box holds its corners too: had either dated a neighbour
+    /// past what the record asked for, that neighbour would read stale for
+    /// good with its mesh exactly what the ground draws, which is what a
+    /// long shaft into a cave showed.
+    #[test]
+    fn a_long_shaft_leaves_no_mesh_older_than_its_stamps() {
+        for off in [0.0f32, 31.0] {
+            let spec = PlanetFill { seed: 13, radius: 150.0, voxel: 1.0, relief: 5.0, cave_depth: 70.0, core_r: 8.0, defer_caves: true, ..PlanetFill::default() };
+            let mut f = generate_planet(&spec);
+            f.track_writes(true);
+            let start = crate::mesh_clock();
+            // When each chunk was last meshed, and the field as it was then.
+            let mut made_at: std::collections::HashMap<[i32; 3], (u64, usize)> = std::collections::HashMap::new();
+            let mut then = vec![f.clone()];
+            let dir = Vec3::new(0.3, 1.0, 0.2).normalize();
+            let mut queued = 0;
+            for k in 0..86 {
+                let p = dir * (spec.radius + 2.0 - k as f32) + Vec3::X * off;
+                f.sculpt(crate::Brush::Lower, p, 1.8, 1.0, crate::BrushProfile::default());
+                let writes = f.take_fresh_writes();
+                let again = f.chunks_reading_writes(&writes, |_| Some(1));
+                queued += again.len();
+                let t = crate::mesh_clock();
+                then.push(f.clone());
+                for c in again {
+                    made_at.insert(c, (t, then.len() - 1));
+                }
+            }
+            let mut stale = Vec::new();
+            for c in f.chunk_coords() {
+                let (t, at) = made_at.get(&c).copied().unwrap_or((start, 0));
+                if f.mesh_inputs_stamp(c, 1) > t {
+                    let (a, b) = (crate::mesh_chunk(&then[at], c, 1, false), crate::mesh_chunk(&f, c, 1, false));
+                    stale.push((c, a.positions != b.positions || a.indices != b.indices));
+                }
+            }
+            assert!(stale.is_empty(), "{} m off the axis: {stale:?} (chunk, whether its mesh really changed) read older than the ground with no remesh asked for", off);
+            assert!(queued < 86 * 8, "{off} m off the axis: {queued} chunks meshed again for 86 bites");
+        }
+    }
+
     #[test]
     fn a_deferred_planet_is_the_whole_planet_once_its_caves_are_made() {
         let spec = PlanetFill { seed: 13, radius: 150.0, voxel: 1.0, relief: 5.0, cave_depth: 70.0, core_r: 8.0, ..PlanetFill::default() };
