@@ -5430,12 +5430,13 @@ fn install_component_metatable(lua: &Lua, shared: &Shared) -> mlua::Result<()> {
     };
     let set_shader_param = {
         let sets = shared.shader_param_sets.clone();
+        let arrays = shared.shader_array_sets.clone();
         lua.create_function(
             move |_,
                   (this, name, x, y, z, w): (
                 Table,
                 String,
-                f32,
+                Value,
                 Option<f32>,
                 Option<f32>,
                 Option<f32>,
@@ -5443,6 +5444,22 @@ fn install_component_metatable(lua: &Lua, shared: &Shared) -> mlua::Result<()> {
                 let e: u32 = this.raw_get("__id")?;
                 let comp: String = this.raw_get("__comp")?;
                 let part = which_material(&comp).expect("only handed to a material handle");
+                // A list fills a uniform array, as on the node.
+                let x = match x {
+                    Value::Number(n) => n as f32,
+                    Value::Integer(n) => n as f32,
+                    Value::Table(list) => {
+                        arrays.borrow_mut().push((e, part, name, shader_array_values(&list)?));
+                        return Ok(());
+                    }
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "material:setShaderParam(name, x, y?, z?, w?): x is a number, or a list to fill \
+                             a uniform array (got {})",
+                            other.type_name()
+                        )));
+                    }
+                };
                 sets.borrow_mut().push((
                     e,
                     part,
@@ -8624,9 +8641,10 @@ fn node_particles_method(lua: &Lua, shared: &Shared, methods: &Table) -> mlua::R
     // recompile). Works on a mesh Material's shader AND on a UI element's
     // `stage ui` shader — instruments like the navball live on this.
     //
-    // node:setShaderParam(name, { … }) — fill a screen shader's uniform
-    // array (`uniform bodies: vec4[8]`) in one call: a list of numbers for
-    // a `float[n]`, a list of `{x, y, z, w}` lists for a vector one.
+    // node:setShaderParam(name, { … }) — fill a uniform array
+    // (`uniform bodies: vec4[8]`) of the node's surface shader or of a
+    // screen shader in one call: a list of numbers for a `float[n]`, a list
+    // of `{x, y, z, w}` lists for a vector one.
     {
         let sets = shared.shader_param_sets.clone();
         let arrays = shared.shader_array_sets.clone();
@@ -8647,7 +8665,7 @@ fn node_particles_method(lua: &Lua, shared: &Shared, methods: &Table) -> mlua::R
                         mlua::Value::Number(n) => n as f32,
                         mlua::Value::Integer(n) => n as f32,
                         mlua::Value::Table(list) => {
-                            arrays.borrow_mut().push((e, name, shader_array_values(&list)?));
+                            arrays.borrow_mut().push((e, None, name, shader_array_values(&list)?));
                             return Ok(());
                         }
                         other => {

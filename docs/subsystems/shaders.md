@@ -681,7 +681,44 @@ texture slots, tiling). Many materials can share one shader with different param
 changing a param is a uniform write, not a recompile. Full design and the RON
 shape live in [`./materials-and-textures.md`](./materials-and-textures.md).
 
-**Limits.** A shader exposes up to 32 uniforms and 8 texture slots. Each slot
+**Uniform arrays.** A surface shader takes a list a script fills, as a screen
+shader does ([`./post-processing.md`](./post-processing.md)), with the same
+syntax: `uniform lights: vec4[4]` declares one, `lights[i]` reads an element in
+the colour and in an `output offset`, and the index is any number, rounded down
+and held inside the array.
+
+```
+shader lamps {
+  stage fragment
+  uniform lights: vec4[4]          // xyz = position, w = reach, from the script
+  let d0 = length(worldPos - lights[0].xyz) / lights[0].w
+  let d1 = length(worldPos - lights[1].xyz) / lights[1].w
+  output color = litSurface(vec3(0.8), normal) + vec3(1.0, 0.8, 0.5) * saturate(1 - min(d0, d1))
+}
+```
+
+```lua
+wall:setShaderParam("lights", { {x, y, z, r}, {x2, y2, z2, r2} })
+wall:material("Head#2"):setShaderParam("lights", { {x, y, z, r} })  -- one part
+```
+
+The element type is `float`, `vec2`, `vec3` or `vec4`; an array is 1 to 64
+long, and a shader's arrays hold at most 256 elements between them. Every
+element starts at zero and has no Inspector row; a script passes a list of
+numbers for a `float[n]` or a list of `{x, y, z, w}` lists, and lanes and
+elements it leaves out are zero. The list lands on the node's Material (on a
+model with no node Material, on every part wearing a shader), or on one part
+through its handle. Writing it every frame is one uniform buffer write. A sky
+or a distance-field shader cannot declare one: their knobs ride the engine's
+shared globals.
+
+**Limits.** A surface shader exposes up to 128 uniforms (so do screen and UI
+shaders; a sky or a distance-field shader, 32) and 8 texture slots. A uniform
+is one 16-byte lane of the material's block, which is sized to the shader, so
+a shader with few pays for few; at the most it holds, every uniform, slot,
+array element and the water's swell, a block is 7,024 bytes, under half the
+16 KiB a browser guarantees. One uniform too many is an error at the line that
+declares it, naming how many the shader declares. Each slot
 is a texture and a sampler in the fragment stage, on top of the 16 textures and
 13 samplers the engine binds there for its own lighting (shadows, the terrain
 palette, the surface's maps, the field, GI, the sky, reflections). Desktop GPUs

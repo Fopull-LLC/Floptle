@@ -3453,6 +3453,11 @@ impl Editor {
                 self.queue_terrain_dirty(e, c, r, b.geom, touched.take().unwrap_or_default());
             }
         }
+        // Every edit that landed this pass, inline or from the worker, is in
+        // the sim's copy now (`land_op_job` wrote its own), which is what
+        // every query reads: `terrain.landedSerial` may say so. Never earlier:
+        // between the field and the copy, a query reads the ground from before.
+        self.script_host.mark_terrain_edits_landed();
         let ms = t0.ms();
         self.profile_record(floptle_core::profile::Bucket::Terrain, ms);
         {
@@ -3796,6 +3801,7 @@ impl Editor {
         let body = self.world.get::<floptle_core::Name>(e).map(|n| n.0.clone()).unwrap_or_default();
         self.script_host.push_terrain_edit(floptle_script::TerrainEdit {
             serial: 0,
+            id: op.id,
             entity: e.index(),
             body,
             local: (local * ts).as_dvec3().to_array(),
@@ -7055,6 +7061,48 @@ mod residency_tests {
         let c = DVec3::from_array(got[0].local);
         assert!((c - ground.as_dvec3()).length() < 1e-3, "the dig's centre in the terrain's frame: {c} for {ground}");
         assert!((got[0].radius - 2.0).abs() < 1e-6);
+    }
+
+    /// **`terrain.landedSerial` waits for the copy the queries read.** An
+    /// edit made into the terrain's field is in the feed (`editSerial`), and
+    /// until the sim's copy has it a query reads the ground from before; the
+    /// landed serial stays behind it until then. Through the path a script's
+    /// edits take, both serials move together, the copy has the hole, and the
+    /// record carries the id the call answered.
+    #[test]
+    fn the_landed_serial_waits_for_the_copy_the_queries_read() {
+        let mut ed = crate::Editor::default();
+        let mut field = floptle_field::ChunkField::new(1.0);
+        field.fill_slab(Vec3::new(-12.0, -6.0, -12.0), Vec3::new(12.0, 0.0, 12.0), 0.0, [0.5, 0.5, 0.5]);
+        let e = ed.world.spawn();
+        ed.world.insert(e, floptle_core::Transform::IDENTITY);
+        ed.terrains.insert(e, EditorTerrain::new(field));
+        ed.toggle_play();
+        let dig = |x: f64, id: u64| floptle_script::TerrainOp {
+            pos: [x, 0.0, 0.0],
+            radius: 1.5,
+            strength: 1.0,
+            mode: floptle_script::TerrainOpMode::Lower,
+            id,
+            normal: None,
+            brush: None,
+        };
+        let copy_d = |ed: &mut crate::Editor, x: f32| {
+            ed.sim.as_mut().unwrap().terrain_collider_mut(e.index()).unwrap().field.d(Vec3::new(x, -0.5, 0.0))
+        };
+        // Into the field, and not yet into the copy.
+        let mut batch: HashMap<Entity, TerrainBatch> = HashMap::new();
+        ed.apply_terrain_op(&dig(-4.0, 11), &mut batch);
+        let feed = ed.script_host.terrain_edits_since(0).unwrap();
+        assert_eq!((feed.len(), feed[0].id), (1, 11), "the record names the call that made it");
+        assert!(copy_d(&mut ed, -4.0) < 0.0, "the copy already had the hole");
+        assert_eq!(ed.script_host.terrain_landed_serial(), 0, "landed before the copy the queries read had it");
+        // The path a script's edits take: the copy is written, then landed.
+        ed.apply_script_terrain_ops(vec![dig(4.0, 12)]);
+        let feed = ed.script_host.terrain_edits_since(0).unwrap();
+        assert_eq!(feed.last().map(|r| (r.serial, r.id)), Some((2, 12)));
+        assert!(copy_d(&mut ed, 4.0) > 0.0, "the copy the queries read has no hole");
+        assert_eq!(ed.script_host.terrain_landed_serial(), 2);
     }
 
     /// Sync terrain `e`'s meshes from `cam` until every chunk the field holds

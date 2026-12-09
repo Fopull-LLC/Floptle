@@ -47,8 +47,9 @@ use mlua::{Lua, RegistryKey, Table};
 /// (`node:material("Head#2"):setShaderParam(...)`).
 type ShaderParamSets = Rc<RefCell<Vec<(u32, Option<String>, String, [f32; 4])>>>;
 /// Queued `node:setShaderParam(name, { … })` writes of a whole uniform array:
-/// (entity index, array name, its elements in order).
-type ShaderArraySets = Rc<RefCell<Vec<(u32, String, Vec<[f32; 4]>)>>>;
+/// (entity index, which material as in [`ShaderParamSets`], array name, its
+/// elements in order).
+type ShaderArraySets = Rc<RefCell<Vec<(u32, Option<String>, String, Vec<[f32; 4]>)>>>;
 /// `node:setShaderTexture(slot, path)` writes, queued per frame: (entity, which
 /// material, slot name, texture ref). The ref is a project-relative image path,
 /// an `rt:` render target, or the empty string to clear the slot.

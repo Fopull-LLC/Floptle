@@ -137,6 +137,7 @@ field_diff!(Material {
     retro,
     shader,
     shader_params,
+    shader_arrays,
     shader_textures,
     tiling,
     sheet_cols,

@@ -88,6 +88,10 @@ pub(crate) struct TerrainReceipts {
 pub struct TerrainEdit {
     /// Bumps once per landed edit, from 1.
     pub serial: u64,
+    /// The id the script call that asked for it answered (`terrain.dig`,
+    /// `terrain.sculpt`, ...), so a game can tell which of its own edits this
+    /// is; 0 for an edit no script call made.
+    pub id: u64,
     /// The terrain node's entity index.
     pub entity: u32,
     /// Its name, as `body =` filters on.
@@ -102,9 +106,16 @@ pub struct TerrainEdit {
 
 /// The landed edits a game can catch up on: the last [`EditFeed::KEEP`],
 /// each with its serial.
+///
+/// Two serials: [`EditFeed::serial`] counts edits whose ground is in the
+/// terrain's own field, and [`EditFeed::landed`] those whose ground is also in
+/// the copy every query reads (`terrain.query`, `surfaceBelow`, `raycast`).
+/// The engine writes that copy after the field, so `landed` never runs ahead
+/// of `serial`; an edit at or under it is never read as the ground before it.
 #[derive(Debug, Default)]
 pub struct EditFeed {
     serial: u64,
+    landed: u64,
     ring: std::collections::VecDeque<TerrainEdit>,
 }
 
@@ -115,6 +126,18 @@ impl EditFeed {
     /// The serial of the last edit that landed, 0 before the first.
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    /// The serial of the last edit whose ground the queries read: every edit
+    /// at or under it is in the copy `terrain.query` and its kin read.
+    pub fn landed(&self) -> u64 {
+        self.landed
+    }
+
+    /// Every edit recorded so far is in the copy the queries read. The
+    /// engine calls it once it has written that copy, never before.
+    pub fn mark_landed(&mut self) {
+        self.landed = self.serial;
     }
 
     /// Record one landed edit, giving it the next serial.
@@ -847,6 +870,18 @@ pub(crate) fn install_terrain_api(
         }
     }
 
+    // terrain.landedSerial() — the serial of the last edit whose ground every
+    // query reads (`terrain.query`, `surfaceBelow`, `raycast`). An edit in the
+    // feed at or under it is never read as the ground from before it; one
+    // over it is in the terrain and not yet in what the queries read. Never
+    // ahead of editSerial.
+    {
+        let feed = edits.clone();
+        if let Ok(f) = lua.create_function(move |_, ()| Ok(feed.borrow().landed())) {
+            let _ = t.set("landedSerial", f);
+        }
+    }
+
     // terrain.editsSince(serial [, { body =, near =, radius = }]) — the edits
     // that landed after `serial`, oldest first: { serial, body, x, y, z, r,
     // kind, wx, wy, wz }. x, y, z is the centre in the terrain node's own
@@ -918,6 +953,7 @@ pub(crate) fn install_terrain_api(
                 }
                 let row = lua.create_table()?;
                 row.set("serial", e.serial)?;
+                row.set("id", e.id)?;
                 row.set("body", e.body.as_str())?;
                 row.set("x", e.local[0])?;
                 row.set("y", e.local[1])?;

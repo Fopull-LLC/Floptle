@@ -45,6 +45,15 @@ pub enum Stage {
     Post,
 }
 
+impl Stage {
+    /// Can a shader of this stage declare uniform arrays
+    /// (`uniform bodies: vec4[8]`)? Those with a param block of their own:
+    /// a surface's material and a screen pass.
+    pub fn has_uniform_arrays(self) -> bool {
+        matches!(self, Stage::Fragment | Stage::Post)
+    }
+}
+
 /// How a Fragment-stage surface composites over the scene.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Blend {
@@ -358,6 +367,19 @@ pub struct ShaderIr {
     /// Cosmetic graph-editor node positions (`//@layout`), keyed by let name.
     /// Never semantic: [`ShaderIr::same_shader`] ignores it.
     pub layout: BTreeMap<String, (f32, f32)>,
+    /// Where each uniform and uniform array was declared, by name, for the
+    /// errors that are about a declaration rather than an expression (one
+    /// uniform too many, an array too long). Filled by the parser; a shader
+    /// a graph built has none, and those errors fall back to the top of the
+    /// file. Source positions only: [`ShaderIr::same_shader`] ignores it.
+    pub decl_spans: BTreeMap<String, Span>,
+}
+
+impl ShaderIr {
+    /// Where `name` was declared, or the top of the file when nobody said.
+    pub fn decl_span(&self, name: &str) -> Span {
+        self.decl_spans.get(name).copied().unwrap_or_default()
+    }
 }
 
 impl ShaderIr {
@@ -499,34 +521,47 @@ pub fn check(ir: &ShaderIr) -> Result<Checked, Vec<IrError>> {
     let mut ck = Checked { types: vec![None; ir.exprs.len()], calls: BTreeMap::new() };
     let mut errors = Vec::new();
 
-    // A uniform array lives in the param block of the one stage that has a
-    // script-filled block of its own to grow: the screen pass.
+    // A uniform array lives in a param block of the shader's own, which a
+    // surface shader (its material's) and a screen shader (its pass's) have.
+    // A sky or a distance field reads its knobs out of the engine's shared
+    // globals, which have no room for one; a UI face has not needed one yet.
     if let Some(a) = ir.arrays.first()
-        && stage != Stage::Post
+        && !stage.has_uniform_arrays()
     {
         errors.push(IrError::new(
             format!(
-                "`uniform {}: {}[{}]`: uniform arrays are for screen shaders (`stage post`)",
+                "`uniform {}: {}[{}]`: uniform arrays are for surface and screen shaders (`stage fragment`, `stage post`)",
                 a.name,
                 a.ty.flsl(),
                 a.len
             ),
-            Span::default(),
+            ir.decl_span(&a.name),
         ));
     }
     for a in &ir.arrays {
         if a.len == 0 || a.len > MAX_ARRAY_LEN {
             errors.push(IrError::new(
                 format!("`{}` must hold 1 to {MAX_ARRAY_LEN} elements (got {})", a.name, a.len),
-                Span::default(),
+                ir.decl_span(&a.name),
             ));
         }
     }
-    if ir.arrays.iter().map(|a| a.len.min(MAX_ARRAY_LEN)).sum::<u32>() > MAX_ARRAY_ELEMENTS {
-        errors.push(IrError::new(
-            format!("a shader's uniform arrays can hold at most {MAX_ARRAY_ELEMENTS} elements between them"),
-            Span::default(),
-        ));
+    // Named at the first array that does not fit, where the fix is.
+    let mut held = 0u32;
+    for a in &ir.arrays {
+        held += a.len.min(MAX_ARRAY_LEN);
+        if held > MAX_ARRAY_ELEMENTS {
+            errors.push(IrError::new(
+                format!(
+                    "a shader's uniform arrays can hold at most {MAX_ARRAY_ELEMENTS} elements between them, \
+                     and these hold {} by the end of `{}`",
+                    ir.arrays.iter().map(|a| a.len.min(MAX_ARRAY_LEN)).sum::<u32>(),
+                    a.name
+                ),
+                ir.decl_span(&a.name),
+            ));
+            break;
+        }
     }
 
     // Lets are ordered and may only reference earlier lets (the parser

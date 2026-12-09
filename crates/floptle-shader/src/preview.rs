@@ -114,6 +114,12 @@ pub fn preview_targets(ir: &ShaderIr, view: &[GNode]) -> Vec<(NodeKey, PreviewTa
     named
 }
 
+/// Bytes the preview's `P` param block can need at most: every uniform, two
+/// tiling lanes a texture slot and every array element, a vec4 each. The
+/// editor binds one buffer this size for whatever shader it previews.
+pub const PREVIEW_PARAM_BYTES: u64 =
+    ((MAX_UNIFORMS + 2 * MAX_TEXTURE_SLOTS + ir::MAX_ARRAY_ELEMENTS as usize) * 16) as u64;
+
 /// Build the preview module for a checked shader. `targets` come from
 /// [`preview_targets`] (at most [`PREVIEW_MAX_TILES`]).
 pub fn transpile_preview(
@@ -162,7 +168,7 @@ pub fn transpile_preview(
         // The same param block as the real material path, at group(2) — sky
         // knobs read it too (a preview has no `sky_uniforms` globals array).
         w.line("struct FlslParams {".into(), None);
-        if ir.uniforms.is_empty() && ir.textures.is_empty() {
+        if ir.uniforms.is_empty() && ir.textures.is_empty() && ir.arrays.is_empty() {
             w.line("    _pad: vec4<f32>,".into(), None);
         }
         for (i, u) in ir.uniforms.iter().enumerate() {
@@ -171,6 +177,10 @@ pub fn transpile_preview(
         for (i, name) in ir.textures.iter().enumerate() {
             w.line(format!("    t{i}a: vec4<f32>, // {name}"), None);
             w.line(format!("    t{i}b: vec4<f32>,"), None);
+        }
+        // A preview has no script to fill an array: its elements read zero.
+        for (i, a) in ir.arrays.iter().enumerate() {
+            w.line(format!("    a{i}: array<vec4<f32>, {}>, // {}", a.len, a.name), None);
         }
         w.line("};".into(), None);
         w.line("@group(2) @binding(0) var<uniform> P: FlslParams;".into(), None);

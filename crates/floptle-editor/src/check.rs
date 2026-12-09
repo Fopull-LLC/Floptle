@@ -1681,6 +1681,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// **One uniform too many is found by `floptle check`, at its line.** A
+    /// surface shader with a uniform past the cap draws its fallback look in
+    /// the game; check names the count and the first uniform past it, at the
+    /// line that declares it rather than at 1:1. One at the cap is clean.
+    #[test]
+    fn a_shader_with_one_uniform_too_many_is_an_error_at_that_uniform() {
+        let d = temp("flsl_cap");
+        std::fs::create_dir_all(d.join("shaders")).unwrap();
+        let shader = |n: usize| {
+            let knobs: String = (0..n).map(|i| format!("  uniform k{i}: float = 0.5\n")).collect();
+            format!("shader many {{\n  stage fragment\n{knobs}  output color = vec3(k0)\n}}\n")
+        };
+        std::fs::write(d.join("shaders/full.flsl"), shader(floptle_shader::transpile::MAX_UNIFORMS)).unwrap();
+        std::fs::write(d.join("shaders/over.flsl"), shader(floptle_shader::transpile::MAX_UNIFORMS + 1)).unwrap();
+        let r = examine(&d);
+        let msgs: Vec<String> =
+            r.findings.iter().map(|f| format!("{}: {}", f.file.as_deref().unwrap_or(""), f.message)).collect();
+        assert!(!msgs.iter().any(|m| m.contains("full.flsl")), "a shader at the cap is fine: {msgs:#?}");
+        let over: Vec<_> = r.findings.iter().filter(|f| f.file.as_deref().is_some_and(|p| p.starts_with("shaders/over.flsl"))).collect();
+        assert_eq!(over.len(), 1, "{msgs:#?}");
+        assert_eq!(over[0].level, Level::Error);
+        // Two header lines, then the 129th uniform on line 131.
+        let line = 2 + floptle_shader::transpile::MAX_UNIFORMS + 1;
+        assert_eq!(over[0].file.as_deref(), Some(format!("shaders/over.flsl:{line}:11").as_str()), "{msgs:#?}");
+        assert!(over[0].message.contains("declares 129") && over[0].message.contains("`k128`"), "{msgs:#?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// **A model is read, not just found.** A Draco-compressed `.glb` exists,
     /// so it passed, and drew nothing in the game.
     #[test]

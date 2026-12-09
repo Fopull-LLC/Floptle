@@ -670,6 +670,10 @@ pub struct Material {
     /// Overrides for the shader's exposed uniforms (name → one vec4 slot,
     /// unused lanes zero). Absent names use the shader's declared defaults.
     pub shader_params: std::collections::BTreeMap<String, [f32; 4]>,
+    /// The shader's uniform arrays (`uniform bodies: vec4[8]`), by name: the
+    /// elements in order, a float or a short vector in the first lanes of
+    /// each. Usually a script's to fill; an array with no entry is all zeros.
+    pub shader_arrays: std::collections::BTreeMap<String, Vec<[f32; 4]>>,
     /// Texture bindings for the shader's declared slots (slot name → project-
     /// relative texture path). Absent slots bind a 1×1 white.
     pub shader_textures: std::collections::BTreeMap<String, String>,
@@ -766,6 +770,7 @@ impl Default for Material {
             retro: Retro::default(),
             shader: None,
             shader_params: std::collections::BTreeMap::new(),
+            shader_arrays: std::collections::BTreeMap::new(),
             shader_textures: std::collections::BTreeMap::new(),
             tiling: None,
             shader_tiling: std::collections::BTreeMap::new(),

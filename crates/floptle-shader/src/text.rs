@@ -365,6 +365,7 @@ impl Parser<'_> {
         self.pos += 1; // `uniform`
         let (name, nspan) = self.expect_ident("a uniform name")?;
         self.check_fresh_name(&name, nspan)?;
+        self.ir.decl_spans.insert(name.clone(), nspan);
         self.expect_punct(':')?;
         let (tyname, tspan) = self.expect_ident("a type (float | vec2 | vec3 | vec4 | color)")?;
         let (ty, is_color) = match tyname.as_str() {

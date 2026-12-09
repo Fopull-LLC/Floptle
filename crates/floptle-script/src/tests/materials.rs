@@ -811,6 +811,93 @@ fn a_part_handle_writes_its_own_shader_knobs_and_leaves_the_other_parts_alone() 
     assert!(said.iter().any(|m| m == "read back"), "{said:?}");
 }
 
+/// **A surface shader's uniform array, filled from a script.** The same call
+/// a screen shader's takes: `node:setShaderParam(name, { … })` lands on the
+/// node's Material, a list of numbers or of `{x, y, z, w}` lists; through a
+/// part's handle it lands on that part alone; on a model with no node
+/// Material it fans out to the parts that wear a shader. A second write the
+/// next frame replaces the list rather than adding to it.
+#[test]
+fn a_script_fills_a_surface_shaders_uniform_array() {
+    let dir = std::env::temp_dir().join("floptle_script_test_surface_array");
+    let _ = std::fs::create_dir_all(&dir);
+    write_script(
+        &dir,
+        "lamps",
+        concat!(
+            "frame = 0\n",
+            "function update(node, dt)\n",
+            "  frame = frame + 1\n",
+            "  if frame == 1 then\n",
+            "    find(\"Wall\"):setShaderParam(\"lights\", { {1, 2, 3, 4}, {5, 6} })\n",
+            "    find(\"Wall\"):setShaderParam(\"levels\", { 0.5, 0.25, 0.125 })\n",
+            "    find(\"Hero\"):material(\"Head#2\"):setShaderParam(\"lights\", { {7, 7, 7, 7} })\n",
+            "    find(\"Crowd\"):setShaderParam(\"lights\", { {9} })\n",
+            "  else\n",
+            "    find(\"Wall\"):setShaderParam(\"lights\", { {8, 8, 8, 8} })\n",
+            "  end\n",
+            "end\n",
+        ),
+    );
+    let shaded = || Material { shader: Some("shaders/lamps.flsl".into()), ..Default::default() };
+    let mut world = World::default();
+    let spawn = |world: &mut World, name: &str| {
+        let e = world.spawn();
+        world.insert(e, Transform::IDENTITY);
+        world.insert(e, floptle_core::Name(name.into()));
+        e
+    };
+    let wall = spawn(&mut world, "Wall");
+    world.insert(wall, shaded());
+    let hero = spawn(&mut world, "Hero");
+    world.insert(
+        hero,
+        floptle_core::ObjectMaterials(
+            [("Head#2".to_string(), shaded()), ("Torso#1".to_string(), shaded())].into_iter().collect(),
+        ),
+    );
+    let crowd = spawn(&mut world, "Crowd");
+    world.insert(
+        crowd,
+        floptle_core::ObjectMaterials(
+            [("A".to_string(), shaded()), ("B".to_string(), Material::default())].into_iter().collect(),
+        ),
+    );
+    let driver = spawn(&mut world, "Driver");
+    world.insert(
+        driver,
+        Scripts(vec![floptle_core::ScriptInst {
+            kind: "lamps".into(),
+            enabled: true,
+            params: vec![],
+            refs: vec![],
+            strs: Vec::new(),
+            pinned_bools: None,
+        }]),
+    );
+    let mut host = ScriptHost::new();
+    host.run(&mut world, &dir, 1.0 / 60.0, 0.0);
+    assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+    let m = world.get::<Material>(wall).unwrap();
+    assert_eq!(m.shader_arrays.get("lights").map(Vec::as_slice), Some(&[[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 0.0, 0.0]][..]));
+    assert_eq!(
+        m.shader_arrays.get("levels").map(Vec::as_slice),
+        Some(&[[0.5, 0.0, 0.0, 0.0], [0.25, 0.0, 0.0, 0.0], [0.125, 0.0, 0.0, 0.0]][..])
+    );
+    assert!(m.shader_params.is_empty(), "a list is not a knob");
+    let om = world.get::<floptle_core::ObjectMaterials>(hero).unwrap();
+    assert_eq!(om.0["Head#2"].shader_arrays.get("lights").map(Vec::as_slice), Some(&[[7.0; 4]][..]));
+    assert!(om.0["Torso#1"].shader_arrays.is_empty(), "the other part's list moved");
+    let om = world.get::<floptle_core::ObjectMaterials>(crowd).unwrap();
+    assert_eq!(om.0["A"].shader_arrays.get("lights").map(Vec::as_slice), Some(&[[9.0, 0.0, 0.0, 0.0]][..]));
+    assert!(om.0["B"].shader_arrays.is_empty(), "a part wearing no shader took the list");
+
+    host.run(&mut world, &dir, 1.0 / 60.0, 1.0 / 60.0);
+    assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+    let m = world.get::<Material>(wall).unwrap();
+    assert_eq!(m.shader_arrays.get("lights").map(Vec::as_slice), Some(&[[8.0; 4]][..]), "the list is replaced");
+}
+
 /// **The node-level call on a model with part overrides and no node
 /// Material** fans out to every part that wears a shader — and with none
 /// to write to, says so once rather than nothing. A part

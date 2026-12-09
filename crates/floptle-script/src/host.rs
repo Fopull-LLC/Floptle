@@ -5273,6 +5273,18 @@ impl ScriptHost {
         self.terrain_edit_feed.borrow_mut().push(edit);
     }
 
+    /// Every terrain edit recorded so far is in the copy the queries read
+    /// (`terrain.landedSerial`). Call once that copy has been written, never
+    /// before: the serial is a promise that a query reads the edit.
+    pub fn mark_terrain_edits_landed(&self) {
+        self.terrain_edit_feed.borrow_mut().mark_landed();
+    }
+
+    /// `terrain.landedSerial()`: the last edit whose ground the queries read.
+    pub fn terrain_landed_serial(&self) -> u64 {
+        self.terrain_edit_feed.borrow().landed()
+    }
+
     /// The landed terrain edits after `since`, as `terrain.editsSince` sees
     /// them, or `None` when some have already left the feed.
     pub fn terrain_edits_since(&self, since: u64) -> Option<Vec<crate::terrain_api::TerrainEdit>> {
@@ -8074,12 +8086,37 @@ impl ScriptHost {
                     );
                 }
             }
-            // `node:setShaderParam(name, { … })`: a whole uniform array, onto
-            // the screen shaders that declare one. Named like a single knob:
-            // `"waterfx.bodies"` for one pass, `"bodies"` for every pass.
+            // `node:setShaderParam(name, { … })`: a whole uniform array. It
+            // lands where a single knob would: on the screen shaders that
+            // declare one (`"waterfx.bodies"` for one pass, `"bodies"` for
+            // every pass), on one part's material through its handle, or on
+            // the node's own Material, fanning out to the parts that wear a
+            // shader when the node has none. The list a script writes every
+            // frame is the same length every frame: its storage is reused.
+            let fill = |slot: &mut Vec<[f32; 4]>, values: &[[f32; 4]]| {
+                slot.clear();
+                slot.extend_from_slice(values);
+            };
             let array_sets: Vec<_> = self.shader_array_sets.borrow_mut().drain(..).collect();
-            for (eid, name, values) in array_sets {
+            for (eid, part, name, values) in array_sets {
                 let Some(&ent) = scene.ents.get(&eid) else { continue };
+                if let Some(part) = part {
+                    let target = world
+                        .get_mut::<floptle_core::ObjectMaterials>(ent)
+                        .and_then(|om| om.0.get_mut(&part));
+                    match target {
+                        Some(m) if m.shader.is_some() => fill(m.shader_arrays.entry(name).or_default(), &values),
+                        Some(_) => shader_nowhere(
+                            &mut self.shader_warned, &self.logs, &scene.names,
+                            eid, &part, &name, "wears no .flsl shader",
+                        ),
+                        None => shader_nowhere(
+                            &mut self.shader_warned, &self.logs, &scene.names,
+                            eid, &part, &name, "has no material override",
+                        ),
+                    }
+                    continue;
+                }
                 if let Some(Matter::PostProcess { screen_shaders, .. }) = world.get_mut::<Matter>(ent) {
                     let (want, knob) = match name.split_once('.') {
                         Some((pass, knob)) => (Some(pass.to_ascii_lowercase()), knob),
@@ -8087,18 +8124,25 @@ impl ScriptHost {
                     };
                     for pass in screen_shaders.iter_mut() {
                         if want.as_ref().is_none_or(|w| *w == screen_shader_stem(&pass.shader)) {
-                            // The list a script writes every frame is the
-                            // same length every frame: reuse its storage.
-                            let slot = pass.arrays.entry(knob.to_string()).or_default();
-                            slot.clear();
-                            slot.extend_from_slice(&values);
+                            fill(pass.arrays.entry(knob.to_string()).or_default(), &values);
                         }
                     }
+                } else if let Some(mat) = world.get_mut::<floptle_core::Material>(ent) {
+                    fill(mat.shader_arrays.entry(name).or_default(), &values);
                 } else {
-                    shader_nowhere(
-                        &mut self.shader_warned, &self.logs, &scene.names,
-                        eid, "", &name, "is not a Post Processing node, and only a screen shader has uniform arrays",
-                    );
+                    let mut landed = false;
+                    if let Some(om) = world.get_mut::<floptle_core::ObjectMaterials>(ent) {
+                        for m in om.0.values_mut().filter(|m| m.shader.is_some()) {
+                            fill(m.shader_arrays.entry(name.clone()).or_default(), &values);
+                            landed = true;
+                        }
+                    }
+                    if !landed {
+                        shader_nowhere(
+                            &mut self.shader_warned, &self.logs, &scene.names,
+                            eid, "", &name, "has no Material and no part wears a shader",
+                        );
+                    }
                 }
             }
             // `node:setShaderTexture(slot, ref)`: point one of the shader's
