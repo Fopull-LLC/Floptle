@@ -741,6 +741,9 @@ pub struct CollisionChunk {
     /// A query read it since [`ChunkTerrain::release_far`] last looked: ground
     /// a script keeps casting at is kept, however far it is from a body.
     used: std::cell::Cell<bool>,
+    /// The [`floptle_field::mesh_clock`] the triangles' voxels were gathered
+    /// at ([`floptle_field::ChunkMesh::clock`]).
+    clock: u64,
 }
 
 /// The empty bucket range: every `min`/`max` folded into it gives the other.
@@ -756,7 +759,7 @@ impl CollisionChunk {
 
 impl Default for CollisionChunk {
     fn default() -> Self {
-        Self { runs: CellMap::default(), tris: Vec::new(), occupied: NO_CELLS, used: std::cell::Cell::new(true) }
+        Self { runs: CellMap::default(), tris: Vec::new(), occupied: NO_CELLS, used: std::cell::Cell::new(true), clock: 0 }
     }
 }
 
@@ -807,7 +810,7 @@ impl CollisionChunk {
         let occupied = runs.keys().fold(NO_CELLS, |(lo, hi), k| {
             ((lo.0.min(k.0), lo.1.min(k.1), lo.2.min(k.2)), (hi.0.max(k.0), hi.1.max(k.1), hi.2.max(k.2)))
         });
-        Self { runs, tris, occupied, used: std::cell::Cell::new(true) }
+        Self { runs, tris, occupied, used: std::cell::Cell::new(true), clock: m.clock }
     }
 
     fn cell(&self, k: (i32, i32, i32)) -> &[SurfaceTri] {
@@ -985,6 +988,13 @@ impl ChunkTerrain {
     /// Is chunk `c`'s collision mesh cached?
     pub fn is_meshed(&self, c: [i32; 3]) -> bool {
         self.surface.borrow().chunks.contains_key(&c)
+    }
+
+    /// The [`floptle_field::mesh_clock`] chunk `c`'s cached collision mesh
+    /// was gathered at, `None` when none is cached. Older than the ground it
+    /// stands for while `self.field.mesh_inputs_stamp(c, 1)` is higher.
+    pub fn collision_clock(&self, c: [i32; 3]) -> Option<u64> {
+        self.surface.borrow().chunks.get(&c).map(|m| m.clock)
     }
 
     /// The chunks a gather of the faces in the box `lo..hi` (anchor-relative,

@@ -421,6 +421,12 @@ fn chunk_of(i: [i32; 3]) -> [i32; 3] {
     [i[0].div_euclid(CHUNK), i[1].div_euclid(CHUNK), i[2].div_euclid(CHUNK)]
 }
 
+/// Global voxel `i`'s coordinates within its chunk.
+#[inline]
+fn local_of3(i: [i32; 3]) -> [u8; 3] {
+    i.map(|v| v.rem_euclid(CHUNK) as u8)
+}
+
 /// Index within a chunk for global voxel `i`.
 #[inline]
 fn local_of(i: [i32; 3]) -> usize {
@@ -487,6 +493,69 @@ pub struct ChunkField {
     /// Found its edits by [`Self::adopt_generation`]: what is on disk is the
     /// whole field, and the next save should replace it with the edits.
     converted: bool,
+    /// Per chunk, where and when ([`write_clock`]) its voxels last changed
+    /// after the field was made: by an edit, an undo, or ground generated in
+    /// place of a stand-in, newest last, at most [`STAMPS_KEPT`]. What a mesh
+    /// compares against the clock it was gathered at
+    /// ([`Self::mesh_inputs_stamp`]) to tell whether it is older than the
+    /// ground it draws. Where, so that a write deep inside one chunk does not
+    /// date the meshes of its neighbours, which read only a few voxels into
+    /// it. A chunk never written since has no entry.
+    stamps: HashMap<[i32; 3], Vec<Written>>,
+    /// The region being written now, not yet in `stamps`: a brush writes
+    /// thousands of voxels of one chunk between two clock ticks, and they
+    /// grow one box rather than looking the chunk up for each.
+    open: Option<([i32; 3], Written)>,
+}
+
+/// One box of a chunk's voxels, in its own voxel coordinates (inclusive),
+/// written at one [`write_clock`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Written {
+    at: u64,
+    lo: [u8; 3],
+    hi: [u8; 3],
+}
+
+impl Written {
+    fn whole(at: u64) -> Self {
+        Self { at, lo: [0; 3], hi: [CHUNK as u8 - 1; 3] }
+    }
+
+    fn union(self, o: Written) -> Written {
+        Written {
+            at: self.at.max(o.at),
+            lo: [self.lo[0].min(o.lo[0]), self.lo[1].min(o.lo[1]), self.lo[2].min(o.lo[2])],
+            hi: [self.hi[0].max(o.hi[0]), self.hi[1].max(o.hi[1]), self.hi[2].max(o.hi[2])],
+        }
+    }
+
+    /// Whether any of it lies in the global voxel box `lo..=hi`, for chunk `c`.
+    fn meets(&self, c: [i32; 3], lo: [i32; 3], hi: [i32; 3]) -> bool {
+        (0..3).all(|k| c[k] * CHUNK + self.lo[k] as i32 <= hi[k] && c[k] * CHUNK + self.hi[k] as i32 >= lo[k])
+    }
+}
+
+/// Write boxes kept per chunk: past this the two oldest merge into one, which
+/// can only make a mesh read older than it is, never newer.
+const STAMPS_KEPT: usize = 4;
+
+/// The clock chunk writes are stamped with ([`ChunkField::chunk_stamp`]).
+/// Shared by every field in the process, so a chunk copied from one field
+/// into another compares against a mesh gathered from either.
+static WRITE_CLOCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The clock a write made now is stamped with.
+pub fn write_clock() -> u64 {
+    WRITE_CLOCK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Take the clock for a mesh being gathered now: every write after this
+/// call is stamped later than the value returned, and every write before it
+/// no later. A mesh made from the voxels as they are now is current while
+/// no chunk it reads has a stamp above this.
+pub fn mesh_clock() -> u64 {
+    WRITE_CLOCK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A water surface over a field, in the field's own space: what a coarse mesh
@@ -937,7 +1006,110 @@ impl ChunkField {
             delta: false,
             spec: None,
             converted: false,
+            stamps: HashMap::new(),
+            open: None,
         }
+    }
+
+    /// Note that voxel `i` changed now. Writes the generator makes
+    /// (`quiet`) are the field as it was made, and note nothing.
+    #[inline]
+    fn stamp_voxel(&mut self, i: [i32; 3]) {
+        if self.quiet {
+            return;
+        }
+        let (c, l) = (chunk_of(i), local_of3(i));
+        let now = write_clock();
+        match &mut self.open {
+            Some((oc, w)) if *oc == c && w.at == now => *w = w.union(Written { at: now, lo: l, hi: l }),
+            _ => {
+                self.flush_stamp();
+                self.open = Some((c, Written { at: now, lo: l, hi: l }));
+            }
+        }
+    }
+
+    /// Put the region being written into `stamps`.
+    fn flush_stamp(&mut self) {
+        let Some((c, w)) = self.open.take() else { return };
+        self.push_written(c, w);
+    }
+
+    /// Note the voxels of the global box `lo..=hi` changed now.
+    fn stamp_box(&mut self, lo: [i32; 3], hi: [i32; 3]) {
+        self.flush_stamp();
+        let now = write_clock();
+        let (c0, c1) = (chunk_of(lo), chunk_of(hi));
+        for z in c0[2]..=c1[2] {
+            for y in c0[1]..=c1[1] {
+                for x in c0[0]..=c1[0] {
+                    let c = [x, y, z];
+                    let l = |k: usize, v: i32| (v - c[k] * CHUNK).clamp(0, CHUNK - 1) as u8;
+                    let w = Written { at: now, lo: [l(0, lo[0]), l(1, lo[1]), l(2, lo[2])], hi: [l(0, hi[0]), l(1, hi[1]), l(2, hi[2])] };
+                    self.push_written(c, w);
+                }
+            }
+        }
+    }
+
+    fn push_written(&mut self, c: [i32; 3], w: Written) {
+        let list = self.stamps.entry(c).or_default();
+        match list.last_mut() {
+            Some(last) if last.at == w.at => *last = last.union(w),
+            _ => list.push(w),
+        }
+        if list.len() > STAMPS_KEPT {
+            let merged = list[0].union(list[1]);
+            list.splice(0..2, [merged]);
+        }
+    }
+
+    /// Note that every voxel of chunk `c` changed now.
+    fn stamp_chunk(&mut self, c: [i32; 3]) {
+        self.flush_stamp();
+        // Newer and wider than anything kept for it: nothing else says more.
+        self.stamps.insert(c, vec![Written::whole(write_clock())]);
+    }
+
+    /// Every write box kept for chunk `c`, the one being written included.
+    fn stamps_of(&self, c: [i32; 3]) -> impl Iterator<Item = Written> + '_ {
+        let open = self.open.filter(|(oc, _)| *oc == c).map(|(_, w)| w);
+        self.stamps.get(&c).into_iter().flatten().copied().chain(open)
+    }
+
+    /// The [`write_clock`] when a voxel of chunk `c` last changed, 0 when
+    /// none has since the field was made or read.
+    pub fn chunk_stamp(&self, c: [i32; 3]) -> u64 {
+        self.stamps_of(c).map(|w| w.at).max().unwrap_or(0)
+    }
+
+    /// When a voxel a mesh of chunk `c` at `stride` reads last changed: the
+    /// newest write among the voxels [`crate::mesh_reads`] past its faces.
+    /// A mesh gathered at a [`mesh_clock`] below this is older than the
+    /// ground it draws. Costs a lookup per chunk it reads into (27 at full
+    /// detail).
+    pub fn mesh_inputs_stamp(&self, c: [i32; 3], stride: i32) -> u64 {
+        if self.stamps.is_empty() && self.open.is_none() {
+            return 0;
+        }
+        let m = crate::mesh_reads(stride);
+        let lo = [c[0] * CHUNK - m, c[1] * CHUNK - m, c[2] * CHUNK - m];
+        let hi = [c[0] * CHUNK + CHUNK - 1 + m, c[1] * CHUNK + CHUNK - 1 + m, c[2] * CHUNK + CHUNK - 1 + m];
+        let (clo, chi) = (chunk_of(lo), chunk_of(hi));
+        let mut newest = 0;
+        for z in clo[2]..=chi[2] {
+            for y in clo[1]..=chi[1] {
+                for x in clo[0]..=chi[0] {
+                    let n = [x, y, z];
+                    for w in self.stamps_of(n) {
+                        if w.meets(n, lo, hi) {
+                            newest = newest.max(w.at);
+                        }
+                    }
+                }
+            }
+        }
+        newest
     }
 
     pub fn voxel(&self) -> f32 {
@@ -1216,7 +1388,9 @@ impl ChunkField {
         let key = std::mem::size_of::<[i32; 3]>();
         m.tables = self.chunks.capacity() * (key + std::mem::size_of::<Chunk>() + 1)
             + (self.pending.capacity() + self.edited.capacity()) * (key + 1)
-            + self.fine_dirty.capacity() * (key + 8 + 1);
+            + self.fine_dirty.capacity() * (key + 8 + 1)
+            + self.stamps.capacity() * (key + std::mem::size_of::<Vec<Written>>() + 1)
+            + self.stamps.values().map(|v| v.capacity() * std::mem::size_of::<Written>()).sum::<usize>();
         m
     }
 
@@ -1412,6 +1586,20 @@ impl ChunkField {
             .filter(|(_, c)| matches!(c, Chunk::Data(_) | Chunk::Lattice(_)))
             .map(|(k, _)| *k)
             .collect()
+    }
+
+    /// What chunk `c` holds, by name: `"data"` (voxels at full detail),
+    /// `"standIn"` (put away, a coarse copy, [`Self::evict`]), `"unmade"`
+    /// (not generated yet, held as deep rock), `"solid"` or `"air"` (every
+    /// voxel the same, inside or outside the ground).
+    pub fn chunk_kind(&self, c: [i32; 3]) -> &'static str {
+        match self.chunks.get(&c) {
+            Some(Chunk::Lattice(_)) => "standIn",
+            _ if self.pending.contains(&c) => "unmade",
+            Some(Chunk::Data(_)) => "data",
+            Some(Chunk::Uniform(v)) if *v < 0.0 => "solid",
+            _ => "air",
+        }
     }
 
     /// Whether a chunk holds data — the chunks `chunk_coords` lists and a mesher meshes.
@@ -1658,6 +1846,7 @@ impl ChunkField {
     /// Widen the changed box to take in voxel `i`.
     #[inline]
     fn note_changed(&mut self, i: [i32; 3]) {
+        self.stamp_voxel(i);
         self.changed = Some(match self.changed {
             None => (i, i),
             Some((lo, hi)) => (
@@ -1997,6 +2186,20 @@ impl ChunkField {
                 Some(chunk) => self.chunks.insert(*c, chunk.clone()),
                 None => self.chunks.remove(c),
             };
+            // When and where its voxels changed is the copy's: a copy that
+            // agrees with its source dates its meshes the same way. Writes of
+            // this field's own that the copy overwrote are a change too.
+            self.flush_stamp();
+            let ours = self.chunk_stamp(*c);
+            let mut theirs: Vec<Written> = src.stamps_of(*c).collect();
+            if ours > theirs.iter().map(|w| w.at).max().unwrap_or(0) {
+                theirs = vec![Written::whole(write_clock())];
+            }
+            if theirs.is_empty() {
+                self.stamps.remove(c);
+            } else {
+                self.stamps.insert(*c, theirs);
+            }
             self.note_fine_swap(*c, old.as_ref(), src.chunks.get(c));
         }
         if src.fine_factor != 0 {
@@ -2019,6 +2222,9 @@ impl ChunkField {
         if let Some((lo, hi)) = changed {
             self.note_changed(lo);
             self.note_changed(hi);
+            // Made on the copy earlier, and changed here only now: a mesh
+            // gathered from this field in between is older than the edit.
+            self.stamp_box(lo, hi);
         }
     }
 }
@@ -2630,6 +2836,7 @@ impl ChunkField {
                     let mid = o + Vec3::splat(CHUNK as f32 * self.voxel * 0.5);
                     if box_sdf(mid, bcenter, bhalf) < -band {
                         self.chunks.insert([cx, cy, cz], Chunk::Uniform(-band));
+                        self.stamp_chunk([cx, cy, cz]);
                     }
                 }
             }
@@ -3122,6 +3329,7 @@ impl ChunkField {
             }
             self.note_changed([c[0] * CHUNK, c[1] * CHUNK, c[2] * CHUNK]);
             self.note_changed([c[0] * CHUNK + CHUNK - 1, c[1] * CHUNK + CHUNK - 1, c[2] * CHUNK + CHUNK - 1]);
+            self.stamp_chunk(c);
             touched.push(c);
         }
         // A neighbour's mesh reads a layer into a made chunk, so it changes too.
@@ -3171,6 +3379,7 @@ impl ChunkField {
         };
         for &c in coords {
             if self.pending.remove(&c) {
+                self.stamp_chunk(c);
                 match src.generate(c).0 {
                     Some(chunk) => {
                         self.chunks.insert(c, chunk);
@@ -3809,6 +4018,7 @@ impl ChunkField {
             self.note_changed([c[0] * CHUNK, c[1] * CHUNK, c[2] * CHUNK]);
             self.note_changed([c[0] * CHUNK + CHUNK - 1, c[1] * CHUNK + CHUNK - 1, c[2] * CHUNK + CHUNK - 1]);
             self.edited.insert(*c);
+            self.stamp_chunk(*c);
             let old = match ch {
                 Some(ch) => {
                     if matches!(ch, Chunk::Lattice(_)) {
@@ -4384,6 +4594,34 @@ fn chamfer_expand_air(baked: &mut crate::mesh2sdf::BakedSdf, band: f32) {
 mod tests {
     use super::*;
     use crate::terrain::Terrain;
+
+    /// **A mesh is dated by the voxels it reads, not by its whole
+    /// neighbourhood.** A chunk's mesh reads a few voxels into each
+    /// neighbour: a dig deep inside one chunk leaves the next chunk's mesh
+    /// current, and one at their shared face does not. A copy of the field
+    /// that takes the chunk dates its meshes the same way.
+    #[test]
+    fn a_mesh_is_dated_by_the_voxels_it_reads() {
+        let mut f = ChunkField::new(1.0);
+        f.fill_slab(Vec3::new(0.0, 0.0, 0.0), Vec3::new(63.0, 30.0, 31.0), 20.0, [0.5; 3]);
+        let (c, next) = ([0, 0, 0], [1, 0, 0]);
+        let t = mesh_clock();
+        assert!(f.mesh_inputs_stamp(c, 1) <= t && f.mesh_inputs_stamp(next, 1) <= t, "nothing written yet");
+        // Deep inside chunk 0: 16 voxels from its face with chunk 1.
+        f.sculpt(Brush::Lower, Vec3::new(16.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());
+        assert!(f.mesh_inputs_stamp(c, 1) > t, "the dug chunk's mesh still reads current");
+        assert!(f.mesh_inputs_stamp(next, 1) <= t, "a dig 16 voxels away dated the neighbour's mesh");
+        let mut copy = ChunkField::new(1.0);
+        copy.copy_chunks_from(&f, &[c]);
+        assert_eq!(copy.mesh_inputs_stamp(next, 1), f.mesh_inputs_stamp(next, 1), "the copy dates the neighbour otherwise");
+        assert_eq!(copy.mesh_inputs_stamp(c, 1), f.mesh_inputs_stamp(c, 1), "the copy dates the chunk otherwise");
+        // Near the face, in chunk 0 alone: voxels chunk 1's mesh reads.
+        let touched = f.sculpt(Brush::Lower, Vec3::new(27.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());
+        assert_eq!(touched, vec![c], "the fixture: the dig near the face wrote chunk 0 alone");
+        assert!(f.mesh_inputs_stamp(next, 1) > t, "a dig at the shared face left the neighbour's mesh current");
+        let t2 = mesh_clock();
+        assert!(f.mesh_inputs_stamp(next, 1) <= t2 && f.mesh_inputs_stamp(c, 1) <= t2, "a mesh gathered after the digs reads stale");
+    }
 
     /// A copy of a field shares its chunks until it writes one, and counting
     /// the two together counts each shared chunk once: the play snapshot and

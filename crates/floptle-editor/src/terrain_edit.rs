@@ -317,6 +317,11 @@ pub(crate) struct TerrainRender {
     /// the pop this exists to remove. Only a coord arriving from nothing is
     /// stamped. Entries are dropped with their slot.
     pub born: HashMap<[i32; 3], f32>,
+    /// Per drawn chunk, the [`floptle_field::mesh_clock`] its mesh's voxels
+    /// were gathered at ([`floptle_field::ChunkMesh::clock`]): what
+    /// `terrain.chunkInfo` compares with the field's stamps to tell a mesh
+    /// older than its ground. Entries go with their slot.
+    pub made_at: HashMap<[i32; 3], u64>,
     /// Chunks a worker job is in flight for: coord → (target lod, job epoch). A
     /// result is applied only if its (lod, epoch) still matches — anything else is
     /// stale (the chunk was re-dirtied, re-ringed, or the scene changed) and drops.
@@ -399,6 +404,7 @@ impl TerrainRender {
         for (_, (mid, _)) in self.slots.drain() {
             raster.free_dynamic(mid);
         }
+        self.made_at.clear();
         for (_, mid) in self.groups.drain() {
             raster.free_dynamic(mid);
         }
@@ -1090,8 +1096,10 @@ pub(crate) struct RemeshJob {
 /// landed spent 190 ms a frame (debug) on it for seconds.
 pub(crate) enum JobScratch {
     Ready(floptle_field::MeshScratch),
-    /// A copy of the field (its chunks are shared), and the stride.
-    Field(std::sync::Arc<floptle_field::ChunkField>, i32),
+    /// A copy of the field (its chunks are shared), the stride, and the
+    /// [`floptle_field::mesh_clock`] taken with the copy: the mesh is as old
+    /// as the copy, however late the worker gathers from it.
+    Field(std::sync::Arc<floptle_field::ChunkField>, i32, u64),
 }
 
 /// Drawn chunks meshed, by where their voxels were gathered: `[on a worker,
@@ -1104,7 +1112,11 @@ impl JobScratch {
     fn into_scratch(self, coord: [i32; 3]) -> floptle_field::MeshScratch {
         match self {
             JobScratch::Ready(s) => s,
-            JobScratch::Field(f, stride) => floptle_field::scratch_for_chunk(&f, coord, stride),
+            JobScratch::Field(f, stride, clock) => {
+                let mut s = floptle_field::scratch_for_chunk(&f, coord, stride);
+                s.set_clock(clock);
+                s
+            }
         }
     }
 }
@@ -1806,7 +1818,113 @@ impl Editor {
     /// ring changed (with hysteresis) re-queue; (5) queued work tops up the worker
     /// nearest-first under the in-flight cap. Called right after `sync_terrain_gpu`
     /// keeps the shadow atlas fed.
+    ///
+    /// A game's `terrain.remeshChunk` calls join the edits' chunks first, and
+    /// its `terrain.chunkInfo` calls are answered last, from what the frame
+    /// left: two empty lists taken when no script asks.
     pub(crate) fn sync_terrain_meshes(&mut self, full_rebuild: bool, cam_world: DVec3) {
+        for (t, p) in self.script_host.take_terrain_remesh_asks() {
+            if let Some(e) = self.terrain_of_ref(t) {
+                self.remesh_terrain_chunk(e, DVec3::from(p));
+            }
+        }
+        self.sync_terrain_meshes_now(full_rebuild, cam_world);
+        for ask in self.script_host.take_terrain_chunk_asks() {
+            let answer = match self.terrain_of_ref(ask.terrain) {
+                Some(e) => Ok(self.terrain_chunk_info(e, DVec3::from(ask.pos))),
+                None => Err("no terrain"),
+            };
+            ask.answer(answer);
+        }
+    }
+
+    /// The resident terrain a script call names, by node or by terrain id.
+    fn terrain_of_ref(&self, t: floptle_script::TerrainRef) -> Option<Entity> {
+        self.terrains.keys().copied().find(|&e| match t {
+            floptle_script::TerrainRef::Node(i) => e.index() == i,
+            floptle_script::TerrainRef::Id(id) => matches!(self.world.get::<Matter>(e), Some(Matter::Terrain { id: x, .. }) if *x == id),
+        })
+    }
+
+    /// The chunk of terrain `e` holding the world point `pos`.
+    fn terrain_chunk_at(&self, e: Entity, pos: DVec3) -> Option<[i32; 3]> {
+        let t = self.terrains.get(&e)?;
+        let (anchor, rot, ts) = self.terrain_world_frame_of(e);
+        let local = (rot.inverse() * (pos - anchor).as_vec3()) / ts;
+        let side = floptle_field::CHUNK as f32 * t.field.voxel();
+        let c = (local / side).floor();
+        Some([c.x as i32, c.y as i32, c.z as i32])
+    }
+
+    /// `terrain.remeshChunk`: mesh the chunk at `pos` again, drawn and
+    /// collision, as an edit there would: its coord joins the edits' dirty
+    /// chunks, and its collision mesh, if one is kept, goes to the collision
+    /// worker.
+    pub(crate) fn remesh_terrain_chunk(&mut self, e: Entity, pos: DVec3) {
+        let Some(c) = self.terrain_chunk_at(e, pos) else { return };
+        self.terrain_chunks_dirty.entry(e).or_default().push(c);
+        let Some(t) = self.terrains.get(&e) else { return };
+        let Some(col) = self.sim.as_ref().and_then(|s| s.world.colliders.iter().find(|k| k.eid == Some(e.index()))).and_then(|k| k.shape.chunk_terrain()) else {
+            return;
+        };
+        if !col.is_meshed(c) && !self.collision_pending.contains_key(&(e, c)) {
+            return; // meshed from the field when something first comes near
+        }
+        let worker = self.collision_worker.get_or_insert_with(TerrainWorker::spawn_collision);
+        self.terrain_epoch += 1;
+        self.collision_pending.insert((e, c), (self.terrain_epoch, self.collision_frame + COLLISION_MESH_FRAMES));
+        worker.send(RemeshJob {
+            entity: e,
+            coord: c,
+            lod: 0,
+            epoch: self.terrain_epoch,
+            scratch: JobScratch::Ready(floptle_field::scratch_for_chunk(&t.field, c, 1)),
+            collision: Some(t.field.voxel()),
+        });
+    }
+
+    /// `terrain.chunkInfo`: what the engine keeps for the chunk of terrain
+    /// `e` holding the world point `pos`, drawn and collision.
+    pub(crate) fn terrain_chunk_info(&self, e: Entity, pos: DVec3) -> floptle_script::ChunkInfo {
+        let c = self.terrain_chunk_at(e, pos).unwrap_or_default();
+        let id = match self.world.get::<Matter>(e) {
+            Some(Matter::Terrain { id, .. }) => *id,
+            _ => 0,
+        };
+        let mut info = floptle_script::ChunkInfo {
+            terrain: id,
+            chunk: c,
+            hidden: floptle_core::is_hidden(&self.world, e) || floptle_core::is_disabled(&self.world, e),
+            queued: self.terrain_chunks_dirty.get(&e).is_some_and(|d| d.contains(&c)),
+            collision_pending: self.collision_pending.contains_key(&(e, c)),
+            ..Default::default()
+        };
+        if let Some(t) = self.terrains.get(&e) {
+            info.voxels = t.field.chunk_kind(c);
+            info.edited = t.field.is_edited(c);
+        }
+        if let Some(r) = self.terrain_render.get(&e) {
+            info.lod = r.slots.get(&c).map(|&(_, l)| l);
+            info.far_group = info.lod == Some(FAR_LOD);
+            info.mesh_version = info.lod.and(r.made_at.get(&c).copied());
+            info.mesh_empty = r.empty.contains(&c);
+            info.pending_lod = r.pending.get(&c).map(|p| p.0);
+            info.refresh = r.stale.contains(&c);
+            info.impostor = r.impostor;
+        }
+        if let Some(t) = self.terrains.get(&e) {
+            info.voxel_version = t.field.mesh_inputs_stamp(c, 1 << info.lod.unwrap_or(0));
+        }
+        let col = self.sim.as_ref().and_then(|s| s.world.colliders.iter().find(|k| k.eid == Some(e.index()))).and_then(|k| k.shape.chunk_terrain());
+        if let Some(col) = col {
+            info.collider = true;
+            info.collision_version = col.collision_clock(c);
+            info.collision_voxel_version = Some(col.field.mesh_inputs_stamp(c, 1));
+        }
+        info
+    }
+
+    fn sync_terrain_meshes_now(&mut self, full_rebuild: bool, cam_world: DVec3) {
         self.terrain_scan_frame = self.terrain_scan_frame.wrapping_add(1);
         // Stamped onto every chunk that arrives this frame, so a wave of them
         // dissolves in together rather than each on its own schedule.
@@ -1897,6 +2015,7 @@ impl Editor {
                     if let Some((mid, _)) = render.slots.remove(&done.coord) {
                         raster.free_dynamic(mid);
                     }
+                    render.made_at.remove(&done.coord);
                     render.forget_far(done.coord);
                     render.born.remove(&done.coord);
                     render.empty.insert(done.coord);
@@ -2063,6 +2182,7 @@ impl Editor {
                         false
                     }
                 });
+                render.made_at.retain(|c, _| has.contains(c));
                 let gone: Vec<[i32; 3]> = render.far.keys().filter(|c| !has.contains(*c)).copied().collect();
                 for c in gone {
                     render.forget_far(c);
@@ -2122,6 +2242,7 @@ impl Editor {
                             if let Some((mid, _)) = render.slots.remove(&coord) {
                                 raster.free_dynamic(mid);
                             }
+                            render.made_at.remove(&coord);
                             render.forget_far(coord);
                             render.born.remove(&coord);
                             render.empty.insert(coord);
@@ -2281,9 +2402,12 @@ impl Editor {
                     coord,
                     lod,
                     epoch: self.terrain_epoch,
+                    // Nothing writes the field between its copy and this
+                    // send, so the clock now dates the copy.
                     scratch: JobScratch::Field(
                         snaps.entry(e).or_insert_with(|| std::sync::Arc::new(terrain.field.clone())).clone(),
                         1 << lod,
+                        floptle_field::mesh_clock(),
                     ),
                     collision: None,
                 });
@@ -2635,6 +2759,7 @@ fn upload_chunk(
         render.forget_far(coord);
     }
     render.stale.remove(&coord);
+    render.made_at.insert(coord, cm.clock);
     // A coarsest chunk draws in its group, from the copy above: its own slot
     // holds nothing, rather than a mesh nothing draws.
     let data = if lod == FAR_LOD {
@@ -3849,7 +3974,7 @@ impl Editor {
                 coord: c,
                 lod: 0,
                 epoch: self.terrain_epoch,
-                scratch: JobScratch::Field(snaps.entry(e).or_insert_with(|| std::sync::Arc::new(t.field.clone())).clone(), 1),
+                scratch: JobScratch::Field(snaps.entry(e).or_insert_with(|| std::sync::Arc::new(t.field.clone())).clone(), 1, floptle_field::mesh_clock()),
                 collision: Some(t.field.voxel()),
             });
         }

@@ -190,6 +190,8 @@ mod quality_change_tests;
 #[cfg(test)]
 mod scene_texture_gate_tests;
 #[cfg(test)]
+mod terrain_chunk_info_tests;
+#[cfg(test)]
 mod tick_overload_tests;
 #[cfg(test)]
 mod spring_clock_tests;

@@ -28,7 +28,7 @@ each group, and meant to be searched.
 - [game UI — text, buttons & hooks](#game-ui--text-buttons--hooks) — 79
 - [networking — net.*, synced](#networking--net-synced) — 41
 - [scenes — load, unload & persist](#scenes--load-unload--persist) — 6
-- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 40
+- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 42
 - [pathfinding — nav.*](#pathfinding--nav) — 26
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
 - [weather — wind](#weather--wind) — 6
@@ -3001,6 +3001,10 @@ terrain.busy() — is the background terrain worker already occupied? True while
 
 terrain.capacity() → how many more terrain edits the queue takes right now before it refuses them (it holds 4,096 waiting). A game sending a big batch sends at most this many a frame and the rest on the frames after, and none of them is ever refused. A refused edit answers the receipt 0 and is counted in perf.counts().terrainDropped.
 
+### `terrain.chunkInfo`
+
+terrain.chunkInfo(terrain, pos, callback) — what the engine keeps for the chunk of a terrain (a node or a terrain id) holding the world point pos: how it is drawn, whether the drawn mesh is older than the ground it draws, and its collision. A debug read for ground that looks wrong: a surface drawn where the ground was dug, or drawn without collision. callback(info) runs in the next frame pass, once the frame's terrain meshing has run; callback(nil, "no terrain") when the terrain is not loaded. info = { terrain= (its id), chunk={x,y,z} (the chunk's key in its terrain's grid), voxels= ("data", "standIn" put away as a coarse copy, "unmade" not generated yet, "solid" or "air"), standIn=, edited= (written since the field was generated), drawn=, lod= (the level the drawn mesh was made at, 0 full detail to 3; nil when nothing is drawn), farGroup= (drawn merged with its neighbours at the coarsest level), meshVersion= (when the drawn mesh's voxels were read), voxelVersion= (when a voxel the drawn mesh reads last changed), stale= (drawn from voxels that have changed since: meshVersion < voxelVersion), meshEmpty= (its last mesh came out empty), remeshPending= (a worker is making a mesh for it), pendingLod=, queued= (marked by an edit, not yet handed to a worker), refresh= (asked to be meshed again at its level), impostor= (the whole terrain drawn as its far ball), hidden=, collider= (the physics has a collider for the terrain), collisionMeshed=, collisionVersion=, collisionVoxelVersion= (the same two readings for its collision mesh, in the physics' copy of the field), collisionStale=, collisionPending= (a collision mesh being made again) }. Versions are readings of one clock: a chunk's voxels are stamped when an edit, an undo or ground generated in place of a stand-in changes them, and a mesh when its voxels are read; a drawn chunk that stays stale with no remesh pending or queued is one the engine has stopped meaning to mesh again. Nothing is kept for a chunk nobody asks about. e.g. terrain.chunkInfo(planet, player.pos, function(i) if i and i.stale then print(i.chunk.x, i.chunk.y, i.chunk.z) end end)
+
 ### `terrain.copySaveDir`
 
 terrain.copySaveDir("saves/slot1/terrain", "saves/checkpoint/terrain") — copy one save slot's terrain into another: a checkpoint of the ground as dug, and the restore that copies it back (from a menu, or with the slot released). Same narrow rules as deleteSaveDir (relative, no "..", terrain files only), and every terrain file the destination held is replaced, so ground dug after the checkpoint does not survive a restore. The destination may not be the ACTIVE saveDir while terrain streams from it. Returns a handle: h:done() once it is on disk, h:files() the count. From the active saveDir with terrain in the world, the edited fields are written back first in the background and the copy finishes a few frames later without a hitch; any other copy is done before it returns.
@@ -3095,6 +3099,10 @@ terrain.raycast(origin, dir [, maxDist]) → { pos =, normal =, distance =, exac
 ### `terrain.ready`
 
 terrain.ready(x, y, z [, r]) → whether the ground within r of the point (default 0) is made, exactly and for good. False where a terrain body that reaches it is still generating, streaming in or put away — terrain.query, height and raycast read it as open air there — and false where the ground is a stand-in: a streamed world's far ground, held as a coarse copy, and deep rock not generated yet, both made exactly when something comes near or terrain.prepare asks. What query and raycast answer where this is true does not change until the ground is edited. True over open space no terrain reaches. A body that starts streaming this frame is reported from the next.
+
+### `terrain.remeshChunk`
+
+terrain.remeshChunk(terrain, pos) — mesh the chunk of a terrain (a node or a terrain id) holding the world point pos again, drawn and collision, the way an edit there would: the drawn mesh through the edits' queue, ahead of other meshing, and the collision mesh on the collision worker if one is kept. Takes effect in the frame's terrain meshing; terrain.chunkInfo says when it has landed. For telling a chunk the engine forgot to mesh again from one it cannot mesh right.
 
 ### `terrain.saveDir`
 

@@ -1,0 +1,138 @@
+//! `terrain.chunkInfo` and `terrain.remeshChunk` through the whole editor:
+//! a script asks about the chunk under a point while the game digs it, and
+//! reads back whether what is drawn there is older than the ground.
+
+use floptle_core::math::{DVec3, Vec3};
+use floptle_core::{Entity, Matter, Name, ScriptInst, Scripts, Transform};
+
+/// Where the probe looks and digs: the top of the mound.
+const TOP: [f64; 3] = [2.0, 5.0, 2.0];
+
+const PROBE: &str = r#"
+info, want, dig, remesh = nil, false, false, false
+function update(node, dt)
+  local ground = find("Ground")
+  local p = vec3(TOP[1], TOP[2], TOP[3])
+  if dig then terrain.dig(p.x, p.y, p.z, 1.5) dig = false end
+  if remesh then terrain.remeshChunk(ground, p) remesh = false end
+  if want then terrain.chunkInfo(ground, p, function(i) info = i end) end
+end
+"#;
+
+/// A GPU editor in Play with a mound of terrain named Ground and a probe
+/// script, settled: every chunk drawn and nothing left to mesh.
+fn mound(tag: &str) -> Option<(crate::Editor, Entity, Entity, std::path::PathBuf)> {
+    use floptle_field::{Brush, BrushProfile};
+    let mut ed = crate::offscreen::test_editor_with_gpu()?;
+    let dir = std::env::temp_dir().join(format!("floptle-chunk-info-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    floptle_vfs::create_dir_all(dir.join("scripts")).unwrap();
+    let script = format!("TOP = {{ {}, {}, {} }}\n{PROBE}", TOP[0], TOP[1], TOP[2]);
+    floptle_vfs::write(dir.join("scripts/probe.lua"), script).unwrap();
+    ed.project_root = dir.clone();
+    let mut field = floptle_field::ChunkField::new(0.5);
+    for _ in 0..20 {
+        field.sculpt(Brush::Raise, Vec3::new(2.0, 0.0, 2.0), 5.0, 1.0, BrushProfile::default());
+    }
+    let ground = ed.world.spawn();
+    ed.world.insert(ground, Transform::IDENTITY);
+    ed.world.insert(ground, Name("Ground".into()));
+    ed.world.insert(ground, Matter::Terrain { id: 5, collision: Default::default() });
+    ed.terrains.insert(ground, crate::terrain_edit::EditorTerrain::new(field));
+    let probe = ed.world.spawn();
+    ed.world.insert(probe, Transform::IDENTITY);
+    ed.world.insert(probe, Name("Probe".into()));
+    ed.world.insert(probe, Matter::Empty);
+    ed.world.insert(probe, Scripts(vec![ScriptInst::new("probe")]));
+    ed.toggle_play();
+    for _ in 0..600 {
+        frame(&mut ed);
+        if ed.terrain_render.get(&ground).is_some_and(|r| !r.slots.is_empty() && r.pending.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(ed.terrain_render[&ground].pending.is_empty(), "the mound never finished meshing");
+    Some((ed, ground, probe, dir))
+}
+
+/// One frame as a game has it: the scripts and the tick, then the terrain's
+/// meshing, which answers what the scripts asked.
+fn frame(ed: &mut crate::Editor) {
+    ed.play_step(1.0 / 60.0, true);
+    assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+    ed.sync_terrain_meshes(false, DVec3::new(2.0, 9.0, 2.0));
+}
+
+/// The probe's last answer: `(drawn, stale, remesh pending or queued)`.
+fn answer(ed: &crate::Editor, probe: Entity) -> Option<(bool, bool, bool)> {
+    let env = ed.script_host.instance_env(probe.index(), "probe")?;
+    let info: mlua::Table = env.get("info").ok()?;
+    let b = |k: &str| info.get::<bool>(k).unwrap();
+    Some((b("drawn"), b("stale"), b("remeshPending") || b("queued")))
+}
+
+fn set(ed: &crate::Editor, probe: Entity, key: &str) {
+    ed.script_host.instance_env(probe.index(), "probe").unwrap().set(key, true).unwrap();
+}
+
+/// Frames until `want` holds of the probe's answer, at most a few seconds.
+fn until(ed: &mut crate::Editor, probe: Entity, what: &str, want: impl Fn((bool, bool, bool)) -> bool) -> (bool, bool, bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        frame(ed);
+        if let Some(a) = answer(ed, probe)
+            && want(a)
+        {
+            return a;
+        }
+        assert!(std::time::Instant::now() < deadline, "{what}: the probe last read {:?}", answer(ed, probe));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+/// **A dug chunk reads stale until its new mesh lands, then current.** In
+/// Play a dig goes to the meshing worker and the chunk draws its old mesh
+/// meanwhile: `terrain.chunkInfo` says so (stale, a remesh on its way), and
+/// once the new mesh is drawn it reads current, with nothing left to come.
+#[test]
+fn a_dug_chunk_reads_stale_until_its_remesh_lands() {
+    let Some((mut ed, ground, probe, dir)) = mound("dig") else { return };
+    set(&ed, probe, "want");
+    let (drawn, ..) = until(&mut ed, probe, "the settled mound reads current", |(d, s, p)| d && !s && !p);
+    assert!(drawn);
+    let c = ed.terrain_chunk_info(ground, DVec3::from(TOP)).chunk;
+    let mesh_before = ed.terrain_render[&ground].made_at[&c];
+    set(&ed, probe, "dig");
+    let stale = until(&mut ed, probe, "the dig reads stale", |(_, s, _)| s);
+    assert!(stale.2, "a stale chunk with no remesh on its way: the dig's remesh was dropped");
+    until(&mut ed, probe, "the remesh lands and the chunk reads current", |(d, s, p)| d && !s && !p);
+    assert!(ed.terrain_render[&ground].made_at[&c] > mesh_before, "the chunk read current on the mesh from before the dig");
+    let info = ed.terrain_chunk_info(ground, DVec3::from(TOP));
+    assert!(info.collider && !info.collision_stale(), "the collider is older than the ground: {info:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **A chunk the engine has stopped meaning to mesh reads stale for good,
+/// and `terrain.remeshChunk` brings it current.** The voxels under a drawn
+/// chunk are written with no remesh asked for, the shape of a bug that
+/// leaves old ground drawn: it reads stale with nothing on its way, frame
+/// after frame, until the script asks for the chunk again.
+#[test]
+fn a_forced_remesh_brings_a_forgotten_chunk_current() {
+    use floptle_field::{Brush, BrushProfile};
+    let Some((mut ed, ground, probe, dir)) = mound("forced") else { return };
+    set(&ed, probe, "want");
+    until(&mut ed, probe, "the settled mound reads current", |(d, s, p)| d && !s && !p);
+    let top = Vec3::new(TOP[0] as f32, TOP[1] as f32, TOP[2] as f32);
+    let touched = ed.terrains.get_mut(&ground).unwrap().field.sculpt(Brush::Lower, top, 1.5, 1.0, BrushProfile::default());
+    assert!(!touched.is_empty(), "the fixture: the write changed nothing");
+    until(&mut ed, probe, "the unmeshed write reads stale", |(_, s, _)| s);
+    for _ in 0..30 {
+        frame(&mut ed);
+    }
+    assert_eq!(answer(&ed, probe), Some((true, true, false)), "the forgotten chunk should stay stale with nothing coming");
+    set(&ed, probe, "remesh");
+    until(&mut ed, probe, "the forced remesh lands and the chunk reads current", |(d, s, p)| d && !s && !p);
+    let _ = std::fs::remove_dir_all(&dir);
+}

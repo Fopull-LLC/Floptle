@@ -50,6 +50,10 @@ pub struct ChunkMesh {
     /// How many of the triangles, at the end of `indices`, are skirt curtains rather
     /// than surface.
     pub skirt_tris: usize,
+    /// The [`crate::mesh_clock`] its voxels were gathered at: the mesh is
+    /// current while [`ChunkField::mesh_inputs_stamp`] of its chunk is no
+    /// higher. 0 for a mesh not made from a field's chunk.
+    pub clock: u64,
 }
 
 impl ChunkMesh {
@@ -109,6 +113,8 @@ pub struct MeshScratch {
     /// Which of the 27 chunks around this one hold data, bit `(z+1)*9 + (y+1)*3 + (x+1)`
     /// for neighbour offset `(x, y, z)`.
     meshed: u32,
+    /// The [`crate::mesh_clock`] when the voxels were gathered.
+    clock: u64,
 }
 
 impl MeshScratch {
@@ -125,7 +131,7 @@ impl MeshScratch {
         // At full detail no corner takes a minimum, so which chunks hold data
         // is never asked.
         let chunk = base.map(|v| v.div_euclid(CHUNK));
-        Self { lo, dim, dist, color, voxel: field.voxel(), band: field.band(), edge_reach: field.slot_edge_reach(), refine: field.mesh_refine(), water: Vec::new(), chunk, stride: 1, base, cells, meshed: 0 }
+        Self { lo, dim, dist, color, voxel: field.voxel(), band: field.band(), edge_reach: field.slot_edge_reach(), refine: field.mesh_refine(), water: Vec::new(), chunk, stride: 1, base, cells, meshed: 0, clock: crate::mesh_clock() }
     }
 
     fn new(field: &ChunkField, chunk: [i32; 3], stride: i32) -> Self {
@@ -168,7 +174,7 @@ impl MeshScratch {
         // of every chunk near the player for a difference no one sees.
         let refine = if field.is_edited(chunk) { field.mesh_refine() } else { 0 };
         let water = if stride > 1 { field.water_levels().to_vec() } else { Vec::new() };
-        Self { lo, dim, dist, color, voxel: field.voxel(), band: field.band(), edge_reach: field.slot_edge_reach(), refine, water, chunk, stride, base, cells, meshed }
+        Self { lo, dim, dist, color, voxel: field.voxel(), band: field.band(), edge_reach: field.slot_edge_reach(), refine, water, chunk, stride, base, cells, meshed, clock: crate::mesh_clock() }
     }
 
     /// Flat scratch index for a global voxel, without bounds checks.
@@ -627,6 +633,13 @@ fn cell_gradient(d: &[f32; 8], l: Vec3) -> Vec3 {
 }
 
 impl MeshScratch {
+    /// Say the voxels were gathered at `clock` (a [`crate::mesh_clock`]), for
+    /// a scratch gathered from a copy of a field taken earlier: the mesh is
+    /// as old as the copy, not as the gather.
+    pub fn set_clock(&mut self, clock: u64) {
+        self.clock = clock;
+    }
+
     /// Whether the chunk holding global voxel `i` is one that gets meshed. Chunks beyond
     /// the 27 this scratch knows about count as not meshed.
     fn meshed_at(&self, i: [i32; 3]) -> bool {
@@ -995,7 +1008,7 @@ pub fn mesh_scratch(s: &MeshScratch, skirt: bool) -> ChunkMesh {
     let mut sheet_of = vec![0u32; grid * grid * grid];
     // Cells whose sheet was cut in two, and where.
     let mut cuts: Vec<([i32; 3], Cut)> = Vec::new();
-    let mut m = ChunkMesh { origin: origin.to_array(), ..Default::default() };
+    let mut m = ChunkMesh { origin: origin.to_array(), clock: s.clock, ..Default::default() };
     let mut rim: Vec<bool> = Vec::new();
     // Per vertex: where it stood before settling, and the cell's facing, when
     // settling moved it.

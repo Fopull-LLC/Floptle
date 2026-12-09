@@ -2376,6 +2376,44 @@ function terrain.prepare(x, y, z, r) end
 ---@param id integer
 ---@return number?
 function terrain.viewReady(id) end
+---@class TerrainChunkInfo
+---@field terrain integer The terrain's id.
+---@field chunk { x: integer, y: integer, z: integer } The chunk's key in its terrain's grid of chunks.
+---@field voxels "data"|"standIn"|"unmade"|"solid"|"air" What the field holds there.
+---@field standIn boolean A coarse copy (put away) or not generated yet.
+---@field edited boolean Written since the field was generated.
+---@field drawn boolean A mesh is drawn for it.
+---@field lod integer? The level the drawn mesh was made at, 0 full detail to 3.
+---@field farGroup boolean Drawn merged with its neighbours at the coarsest level.
+---@field meshVersion integer? When the drawn mesh's voxels were read.
+---@field voxelVersion integer When a voxel the drawn mesh reads last changed.
+---@field stale boolean Drawn from voxels that have changed since (meshVersion < voxelVersion).
+---@field meshEmpty boolean Its last mesh came out empty.
+---@field remeshPending boolean A worker is making a mesh for it now.
+---@field pendingLod integer? The level of that mesh.
+---@field queued boolean Marked by an edit, not yet handed to a worker.
+---@field refresh boolean Asked to be meshed again at its level.
+---@field impostor boolean The whole terrain is drawn as its far ball.
+---@field hidden boolean The terrain node is hidden or switched off.
+---@field collider boolean The physics has a collider for this terrain.
+---@field collisionMeshed boolean A collision mesh is kept for it.
+---@field collisionVersion integer? When the collision mesh's voxels were read.
+---@field collisionVoxelVersion integer? When a voxel it reads last changed, in the physics' copy.
+---@field collisionStale boolean Collides with triangles older than its voxels.
+---@field collisionPending boolean A collision mesh is being made again for it.
+---What the engine keeps for the chunk of a terrain holding a world point: how
+---it is drawn, whether the drawn mesh is older than the ground, and its
+---collision. A debug read for ground that looks wrong. callback(info) runs in
+---the next frame pass; callback(nil, "no terrain") when the terrain is not loaded.
+---@param terrain table|integer A terrain node, or a terrain id.
+---@param pos vec3 A world point in the chunk.
+---@param callback fun(info: TerrainChunkInfo?, why: string?)
+function terrain.chunkInfo(terrain, pos, callback) end
+---Mesh the chunk of a terrain holding a world point again, drawn and collision,
+---as an edit there would. Takes effect in the frame's terrain meshing.
+---@param terrain table|integer A terrain node, or a terrain id.
+---@param pos vec3 A world point in the chunk.
+function terrain.remeshChunk(terrain, pos) end
 ---The first terrain surface along a ray, from the ground's own field. A miss
 ---answers nil and "air" (reached maxDist, default 1000, through open space) or
 ---nil, "unknown" and the distance at which it reached ground not made yet

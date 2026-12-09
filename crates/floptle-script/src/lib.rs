@@ -323,6 +323,7 @@ mod compute_api;
 mod file_api;
 mod write_api;
 mod terrain_stats_api;
+mod terrain_chunk_api;
 mod particles_api;
 pub mod paths;
 pub mod data_api;
@@ -334,6 +335,7 @@ pub use texture_api::TextureRequest;
 pub use capture_api::{CaptureCamera, CaptureFormat, CaptureRequest, MAX_CAPTURE_SIDE, NO_RENDERER};
 pub use compute_api::{ComputeBind, ComputeRequest};
 pub use terrain_stats_api::TerrainStats;
+pub use terrain_chunk_api::{ChunkAsk, ChunkInfo, TerrainRef};
 pub use file_api::{OpenFileAnswer, OpenFileRequest, DEFAULT_MAX_BYTES as OPEN_FILE_DEFAULT_MAX_BYTES, MAX_BYTES as OPEN_FILE_MAX_BYTES};
 pub use account_api::keep_account_signed_out;
 pub use preload_api::PreloadKind;
@@ -861,6 +863,9 @@ pub struct ScriptHost {
     /// `terrain.planetLakes` / `planetRivers` asked with a callback, waiting
     /// for the thread working each one out.
     terrain_planet: Rc<RefCell<terrain_api::PlanetQueries>>,
+    /// `terrain.chunkInfo` / `terrain.remeshChunk` calls waiting for the
+    /// engine, and the callbacks waiting for their answers.
+    terrain_chunks: Rc<RefCell<terrain_chunk_api::ChunkCalls>>,
     /// Edits the engine has taken and not yet applied (`terrain.pending()`).
     terrain_queued: Rc<std::cell::Cell<usize>>,
     /// The generator version a planet asked for without one is made by.

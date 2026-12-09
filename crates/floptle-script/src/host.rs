@@ -3413,6 +3413,10 @@ impl ScriptHost {
         if let Err(e) = crate::terrain_stats_api::install(&lua, terrain_stats.clone()) {
             floptle_say::say_err!("[lua] failed to install terrain.stats: {e}");
         }
+        let terrain_chunks: Rc<RefCell<crate::terrain_chunk_api::ChunkCalls>> = Rc::default();
+        if let Err(e) = crate::terrain_chunk_api::install(&lua, terrain_chunks.clone()) {
+            floptle_say::say_err!("[lua] failed to install terrain.chunkInfo: {e}");
+        }
         let memcats: Rc<RefCell<HashMap<String, u8>>> = Rc::default();
         if let Err(e) = crate::perf_api::install_script_memory(&lua, memcats.clone()) {
             floptle_say::say_err!("[lua] failed to install perf.scriptMemory: {e}");
@@ -3642,6 +3646,7 @@ impl ScriptHost {
             terrain_ops,
             terrain_yields,
             terrain_planet,
+            terrain_chunks,
             terrain_queued,
             terrain_generator,
             terrain_impostors,
@@ -5208,6 +5213,18 @@ impl ScriptHost {
         *self.terrain_unmade.borrow_mut() = regions;
     }
 
+    /// The `terrain.chunkInfo` calls since the last take, each answered with
+    /// [`crate::ChunkAsk::answer`] once the frame's terrain meshing has run.
+    pub fn take_terrain_chunk_asks(&self) -> Vec<crate::ChunkAsk> {
+        self.terrain_chunks.borrow_mut().take_asks()
+    }
+
+    /// The `terrain.remeshChunk` calls since the last take: a terrain and a
+    /// world point whose chunk is to be meshed again.
+    pub fn take_terrain_remesh_asks(&self) -> Vec<(crate::TerrainRef, [f64; 3])> {
+        self.terrain_chunks.borrow_mut().take_remesh()
+    }
+
     /// Publish, per terrain id, the share of its ground in the camera's view
     /// drawn at the detail it stays at, for `terrain.viewReady`. Each frame,
     /// beside [`Self::set_terrain_unmade`].
@@ -5521,6 +5538,7 @@ impl ScriptHost {
         if !playing {
             self.preloads.borrow_mut().cancel_all();
             self.terrain_planet.borrow_mut().cancel_all();
+            self.terrain_chunks.borrow_mut().cancel_all();
             self.textures.borrow_mut().reset();
             self.meshes.borrow_mut().reset();
             self.captures.borrow_mut().cancel_all();
@@ -5549,6 +5567,7 @@ impl ScriptHost {
         self.account.borrow_mut().cancel_all();
         self.preloads.borrow_mut().cancel_all();
         self.terrain_planet.borrow_mut().cancel_all();
+        self.terrain_chunks.borrow_mut().cancel_all();
         self.textures.borrow_mut().cancel_all();
         self.captures.borrow_mut().cancel_all();
         self.compute.borrow_mut().reset();
@@ -7249,6 +7268,7 @@ impl ScriptHost {
         self.part_end("callbacksTexture", t);
         let t = self.part_start();
         crate::terrain_api::drain_planet_queries(&self.lua, &self.terrain_planet, &self.logs);
+        crate::terrain_chunk_api::drain(&self.lua, &self.terrain_chunks, &self.logs);
         self.part_end("callbacksPlanet", t);
         // Pumps the platform backend's callbacks and fires
         // `steam.onPersonaChanged` — a no-op under `NullPlatform`.

@@ -308,6 +308,32 @@ digs. Meshing an edited chunk where the ground curves costs about 1×, 1.1×,
 1.9×, 4× and 8× the faceted cost at levels 0 to 4; flat ground is the same
 at every level.
 
+### When dug ground looks wrong
+
+Ground is drawn in chunks, 32 voxels a side, and each chunk is meshed again
+when its voxels change, a frame or two after a dig in a game. If a piece of
+ground stays drawn as it was (a surface the player walks through, with the
+real ground behind it), ask the engine about that chunk:
+
+```lua
+terrain.chunkInfo(planet, player.pos, function(info)
+  if info and info.stale and not (info.remeshPending or info.queued) then
+    print("drawn older than its ground, and no remesh coming", info.chunk.x, info.chunk.y, info.chunk.z, info.lod)
+  end
+end)
+```
+
+`stale` compares two readings of one clock: when a voxel the drawn mesh
+reads last changed (`voxelVersion`) and when the mesh's voxels were read
+(`meshVersion`). A chunk stale for a frame or two after a dig is the remesh
+on its way; one that stays stale with nothing pending is one the engine has
+stopped meaning to mesh again. The answer also says the level it is drawn
+at, whether its field there is a stand-in, and the same two readings for its
+collision mesh. `terrain.remeshChunk(planet, pos)` meshes that chunk again,
+drawn and collision, through the same queue a dig uses, which tells a chunk
+that was forgotten from one that meshes wrong. Both are free when nobody
+calls them.
+
 ## Example worlds
 
 Each of these is a complete `opts` table, at a size that generates in a second or two. Change `seed` for another world of the same kind.
