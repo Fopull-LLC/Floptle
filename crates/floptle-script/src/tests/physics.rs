@@ -1492,6 +1492,7 @@ fn terrain_edits_since_reports_landed_edits_on_the_body_as_it_stands() {
     host.set_colliders(vec![col], DVec3::ZERO);
     let edit = |entity: u32, body: &str, local: [f64; 3], radius: f64, kind: &'static str| crate::TerrainEdit {
         serial: 0,
+        id: 0,
         entity,
         body: body.into(),
         local,

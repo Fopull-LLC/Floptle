@@ -3157,3 +3157,87 @@ end
     let deepest = out.iter().map(|&(_, x)| x).fold(f64::MIN, f64::max);
     assert!(deepest < 600.0, "the craft went into the wall's face at 600 m, reaching {deepest:.1}: {out:?}");
 }
+
+/// **Once an edit reads as landed, no query reads the ground from before
+/// it.** A script asks for 44 digs in a row (every eleventh too big for a
+/// frame, so it is made on a worker and the ones behind it wait), keeps the
+/// id the last one answered, and reads `terrain.surfaceBelow`,
+/// `terrain.query` and `terrain.raycast` at that dig's axis every frame. The
+/// record carrying that id turns up in `terrain.editsSince`, at or under
+/// `terrain.landedSerial()`, and from the first frame it does every query
+/// reads the hole: never the slab top 5 m down, never rock 1 m under it.
+#[test]
+fn once_an_edit_reads_as_landed_no_query_reads_the_ground_from_before_it() {
+    let (mut ed, dir) = project(
+        "editlanded",
+        r#"
+local frame, serial0, last, lastId = 0, nil, nil, nil
+function update(node, dt)
+  frame = frame + 1
+  if not find("Ground") then return end
+  if frame == 2 then
+    serial0 = terrain.editSerial()
+    for i = 1, 44 do
+      local r = (i % 11 == 0) and 5 or 1.5
+      last = -15 + i * 0.6
+      lastId = terrain.dig(last, 0, 0, r, 1)
+    end
+  end
+  if not last then return end
+  local rec
+  for _, e in ipairs(terrain.editsSince(serial0)) do
+    if e.id == lastId then rec = e end
+  end
+  local landed = rec ~= nil and rec.serial <= terrain.landedSerial()
+  local below = terrain.surfaceBelow({ vec3(last, 5, 0) }, vec3(0, -1, 0), 30)[1]
+  local q = terrain.query(last, -1, 0)
+  local hit = terrain.raycast(vec3(last, 5, 0), vec3(0, -1, 0), 30)
+  log(string.format("F %d %s %s %.3f %.3f %.3f %d %d", frame, tostring(rec ~= nil), tostring(landed), below, q or -99,
+    hit and hit.distance or -1, terrain.landedSerial(), terrain.editSerial()))
+end
+"#,
+    );
+    let mut field = floptle_field::ChunkField::new(1.0);
+    field.fill_slab(Vec3::new(-30.0, -20.0, -20.0), Vec3::new(30.0, 0.0, 20.0), 0.0, [0.5, 0.5, 0.5]);
+    let g = ed.world.spawn();
+    ed.world.insert(g, Transform::IDENTITY);
+    ed.world.insert(g, Name("Ground".into()));
+    ed.world.insert(g, Matter::Terrain { id: 7, collision: Default::default() });
+    ed.terrains.insert(g, crate::terrain_edit::EditorTerrain::new(field));
+    ed.toggle_play();
+    // Frames at a game's pace, so the worker lands its edits between them
+    // as it would; the worker is waited on at the end, not every frame.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        run(&mut ed, 1);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let done = lines(&mut ed, "F").last().is_some_and(|l| l.split(' ').nth(2) == Some("true"));
+        if done {
+            run(&mut ed, 5);
+            break;
+        }
+        assert!(std::time::Instant::now() < until, "the last dig never landed: {:?}", lines(&mut ed, "F"));
+    }
+    let frames = lines(&mut ed, "F");
+    let mut landed_at = None;
+    for l in &frames {
+        let v: Vec<&str> = l.split(' ').collect();
+        let num = |k: usize| v[k].parse::<f64>().unwrap();
+        let (listed, landed, landed_serial, serial) = (v[1] == "true", v[2] == "true", num(6), num(7));
+        assert!(landed_serial <= serial, "landedSerial ran ahead of editSerial: {l}");
+        if listed && !landed {
+            // Listed and not yet in what the queries read: allowed, and
+            // never seen by a script in this engine; said if it ever is.
+            floptle_say::say_err!("listed before it landed: {l}");
+        }
+        if landed {
+            landed_at.get_or_insert(v[0].to_string());
+            // The slab top is 5 m under the axis and the dig is 5 m across.
+            assert!(num(3) > 8.0, "surfaceBelow read the ground from before the dig: {l}\n{frames:#?}");
+            assert!(num(4) > 0.0, "terrain.query read rock where the dig is: {l}");
+            assert!(num(5) > 8.0, "terrain.raycast hit the ground from before the dig: {l}");
+        }
+    }
+    assert!(landed_at.is_some(), "{frames:#?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

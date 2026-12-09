@@ -2330,8 +2330,16 @@ function terrain.capacity() end
 ---`terrain.editsSince` says what landed after. 0 before the first edit.
 ---@return integer
 function terrain.editSerial() end
+---The serial of the last terrain edit whose ground every query reads
+---(`terrain.query`, `terrain.surfaceBelow`, `terrain.raycast`). An edit
+---`terrain.editsSince` lists at or under it is never read as the ground from
+---before it. Never ahead of `terrain.editSerial`. To wait for your own edit,
+---look for the record whose `id` is what `terrain.dig` answered.
+---@return integer
+function terrain.landedSerial() end
 ---@class TerrainEditRecord
 ---@field serial integer
+---@field id integer What the `terrain.dig` (sculpt, paint, ...) call that asked for it answered; 0 for an edit no script call made.
 ---@field body string The terrain node's name.
 ---@field x number Centre in the terrain node's own frame, metres (stays true as a planet moves).
 ---@field y number

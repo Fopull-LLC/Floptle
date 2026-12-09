@@ -5256,6 +5256,18 @@ impl ScriptHost {
         self.terrain_edit_feed.borrow_mut().push(edit);
     }
 
+    /// Every terrain edit recorded so far is in the copy the queries read
+    /// (`terrain.landedSerial`). Call once that copy has been written, never
+    /// before: the serial is a promise that a query reads the edit.
+    pub fn mark_terrain_edits_landed(&self) {
+        self.terrain_edit_feed.borrow_mut().mark_landed();
+    }
+
+    /// `terrain.landedSerial()`: the last edit whose ground the queries read.
+    pub fn terrain_landed_serial(&self) -> u64 {
+        self.terrain_edit_feed.borrow().landed()
+    }
+
     /// The landed terrain edits after `since`, as `terrain.editsSince` sees
     /// them, or `None` when some have already left the feed.
     pub fn terrain_edits_since(&self, since: u64) -> Option<Vec<crate::terrain_api::TerrainEdit>> {

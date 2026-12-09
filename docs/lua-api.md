@@ -28,7 +28,7 @@ each group, and meant to be searched.
 - [game UI — text, buttons & hooks](#game-ui--text-buttons--hooks) — 79
 - [networking — net.*, synced](#networking--net-synced) — 41
 - [scenes — load, unload & persist](#scenes--load-unload--persist) — 6
-- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 40
+- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 41
 - [pathfinding — nav.*](#pathfinding--nav) — 26
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
 - [weather — wind](#weather--wind) — 6
@@ -3034,7 +3034,7 @@ terrain.editSerial() → a counter that goes up by one each time a terrain edit 
 
 ### `terrain.editsSince`
 
-terrain.editsSince(serial [, { body = name, near = vec3, radius = metres }]) → the terrain edits that landed after serial, oldest first, each { serial, body, x, y, z, r, kind, wx, wy, wz }: for things that rest on, hang from or are laid along the ground and must follow it when it is dug (a rope over an edge, tracks, cover points, props a script placed). x, y, z is the edit's centre in the terrain node's own frame, in metres, which stays true as a planet moves on its rails or turns; wx, wy, wz is where that is in the world now. r is how far from the centre it can have reached. kind is "dig", "raise", "smooth", "flatten" or "paint", so a listener for the shape of the ground skips paint. body keeps one terrain's edits; near with radius keeps those that can have reached that sphere, measured on the body as it stands now. Only edits that changed the ground are listed, never one still waiting (terrain.pending). The last 1,024 are kept: a caller further behind than that gets nil, "too old", and should look again at everything it cares about, then carry on from terrain.editSerial(). An option it does not know is an error.
+terrain.editsSince(serial [, { body = name, near = vec3, radius = metres }]) → the terrain edits that landed after serial, oldest first, each { serial, id, body, x, y, z, r, kind, wx, wy, wz }: for things that rest on, hang from or are laid along the ground and must follow it when it is dug (a rope over an edge, tracks, cover points, props a script placed). x, y, z is the edit's centre in the terrain node's own frame, in metres, which stays true as a planet moves on its rails or turns; wx, wy, wz is where that is in the world now. r is how far from the centre it can have reached. kind is "dig", "raise", "smooth", "flatten" or "paint", so a listener for the shape of the ground skips paint. id is what the terrain.dig (sculpt, paint, ...) call that asked for it answered, so a game can find its own edits; 0 for an edit no script call made, such as the editor's brush. terrain.landedSerial says which edits every query reads. body keeps one terrain's edits; near with radius keeps those that can have reached that sphere, measured on the body as it stands now. Only edits that changed the ground are listed, never one still waiting (terrain.pending). The last 1,024 are kept: a caller further behind than that gets nil, "too old", and should look again at everything it cares about, then carry on from terrain.editSerial(). An option it does not know is an error.
 
 ### `terrain.flush`
 
@@ -3051,6 +3051,10 @@ terrain.height(x, z) — world Y of the highest terrain surface under (x,z), or 
 ### `terrain.impostorAt`
 
 terrain.impostorAt(id [, { radii = n } | { pixels = n }]) — when the planet with terrain id `id` stops drawing its ground and draws as one shaded ball, one draw in the colour its ground draws: past `radii` of its own radii from the camera, or once its disc is smaller than `pixels` across on screen. Its ground loads in as much farther out as the rule keeps it drawn. With no rule it goes back to the default, sixty radii. Rules last until Play stops.
+
+### `terrain.landedSerial`
+
+terrain.landedSerial() → the serial of the last terrain edit whose ground every query reads: terrain.query, terrain.surfaceBelow and terrain.raycast. An edit terrain.editsSince lists at or under it is never read as the ground from before it; one over it is in the terrain and not yet in what the queries read. Never ahead of terrain.editSerial. To wait for one of your own edits, keep the id terrain.dig (or sculpt, paint, ...) answered and look for the record with that id: once its serial is at or under terrain.landedSerial(), the queries read the hole. An edit that changed nothing is never listed (the ground reads the same either way); terrain.pending() == 0 says every edit asked for so far has landed.
 
 ### `terrain.layersAt`
 
