@@ -174,6 +174,10 @@ end
     for _ in 0..10 {
         ed.play_step(2.0 / 60.0, true);
         assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+        // Between frames the node holds its drawn pose, blended between
+        // ticks; the tick's own pose, which the pool follows, is what the
+        // next frame puts back before its scripts.
+        ed.tick_blend.restore(&mut ed.world);
         let y = floptle_core::world_transform(&ed.world, tank).translation;
         let sim = ed.sim.as_ref().unwrap();
         let v = sim.world.water.volumes.iter().find(|v| v.entity == tank.index()).expect("the tank's water");
@@ -550,6 +554,8 @@ end
         if f == 0 {
             continue;
         }
+        // The tick pose, not the drawn one between ticks (see above).
+        ed.tick_blend.restore(&mut ed.world);
         let at = floptle_core::world_transform(&ed.world, bed).translation;
         let sim = ed.sim.as_ref().unwrap();
         let river = sim.world.water.volumes.iter().find_map(|v| match &v.shape {
