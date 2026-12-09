@@ -147,6 +147,36 @@ pub struct Globals {
     /// the texture's width: 0.5 when the texture holds both cascades, which
     /// the raster fills in itself (0 reads as the whole width).
     pub sun_near_extra: [f32; 4],
+    /// x = the debug view drawn in place of the shading ([`DebugView`]), 0
+    /// for none. The raster fills it in itself ([`Raster::set_debug_view`]).
+    pub debug: [f32; 4],
+}
+
+/// A view that draws what the surfaces are instead of how they are lit, for
+/// telling a lighting fault from a geometry one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DebugView {
+    /// The scene as it is shaded.
+    #[default]
+    Off,
+    /// Each surface coloured by its world normal: red +X, green +Y, blue +Z,
+    /// half-grey along a negative axis.
+    Normals,
+    /// Which side of each triangle the camera sees: grey for a front face
+    /// whose normal faces the camera, yellow for a front face whose normal
+    /// points away from it, magenta for a back face.
+    Faces,
+}
+
+impl DebugView {
+    /// The value the shader reads (`g.debug.x`).
+    pub fn lane(self) -> f32 {
+        match self {
+            DebugView::Off => 0.0,
+            DebugView::Normals => 1.0,
+            DebugView::Faces => 2.0,
+        }
+    }
 }
 
 impl Default for Globals {
@@ -171,6 +201,7 @@ impl Default for Globals {
             sun_near_vp: [[0.0; 4]; 4],
             sun_near: [0.0; 4],
             sun_near_extra: [0.0; 4],
+            debug: [0.0; 4],
         }
     }
 }
@@ -1484,6 +1515,8 @@ pub struct Raster {
     sun_near_casts: (usize, usize),
     /// Leave out of the sun map what lies outside its box (the default).
     sun_map_cull: bool,
+    /// What the opaque pass draws in place of the shading.
+    debug_view: DebugView,
     /// Skip a state set in a pass when the same object is already bound
     /// there (the default; see [`Bound`]). Off is a debug switch for a test
     /// that compares the two pictures.
@@ -2611,6 +2644,7 @@ impl Raster {
             sun_map_casts: (0, 0),
             sun_near_casts: (0, 0),
             sun_map_cull: true,
+            debug_view: DebugView::Off,
             elide_state: true,
             encode_frame: EncodeStats::default(),
             encode_last: EncodeStats::default(),
@@ -4549,7 +4583,8 @@ impl Raster {
     /// from where the character was last frame, so this frame's triangles
     /// depth-failed against their own stale silhouette and flickered.
     fn begin_pass(&mut self, gpu: &Gpu, globals: Globals) {
-        let globals = self.sun_map_lanes_for_texture(globals);
+        let mut globals = self.sun_map_lanes_for_texture(globals);
+        globals.debug[0] = self.debug_view.lane();
         gpu.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.upload_skin_frame(gpu);
         self.upload_mat_ext(gpu);
@@ -6883,6 +6918,17 @@ impl Raster {
     /// that makes no coverage cuts of its own (the default), or as before.
     pub fn set_use_primed_pipeline(&mut self, on: bool) {
         self.use_primed_pipeline = on;
+    }
+
+    /// Draw what the surfaces are instead of how they are lit
+    /// ([`DebugView`]), or the shading again with [`DebugView::Off`].
+    pub fn set_debug_view(&mut self, view: DebugView) {
+        self.debug_view = view;
+    }
+
+    /// The debug view drawn now.
+    pub fn debug_view(&self) -> DebugView {
+        self.debug_view
     }
 
     /// Leave out of the sun's shadow map the instances outside its box (the

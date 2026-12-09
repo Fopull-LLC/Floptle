@@ -42,6 +42,9 @@ struct RasterGlobals {
     sun_near_vp: mat4x4<f32>,
     sun_near: vec4<f32>,
     sun_near_extra: vec4<f32>,
+    // x = a debug view in place of the shading: 0 none, 1 world normals,
+    // 2 faces (see `debug_view`).
+    debug: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> g: RasterGlobals;
@@ -2820,8 +2823,31 @@ fn facing_normal(n: vec3<f32>, front: bool) -> vec3<f32> {
     return select(-n, n, front);
 }
 
+// What a surface is, drawn instead of how it is lit (`g.debug.x`). Normals:
+// the world normal as a colour. Faces: grey for a front face whose normal
+// faces the camera, yellow for a front face whose normal points away, and
+// magenta for a back face, each shaded by how squarely it faces the camera.
+fn debug_view(mode: f32, n: vec3<f32>, front: bool, view_pos: vec3<f32>) -> vec4<f32> {
+    if (mode < 1.5) {
+        return vec4<f32>(n * 0.5 + 0.5, 1.0);
+    }
+    let to_eye = normalize(-view_pos);
+    let facing = dot(n, to_eye);
+    let shade = 0.35 + 0.65 * abs(facing);
+    var c = vec3<f32>(0.8, 0.8, 0.8);
+    if (!front) {
+        c = vec3<f32>(1.0, 0.0, 1.0);
+    } else if (facing < 0.0) {
+        c = vec3<f32>(1.0, 0.9, 0.0);
+    }
+    return vec4<f32>(c * shade, 1.0);
+}
+
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (g.debug.x > 0.5) {
+        return debug_view(g.debug.x, normalize(in.normal), front, in.view_pos);
+    }
     // Which layers this surface reads, on the array build (nothing on this one).
     g1_set_layers(in.imeta);
     // Everything that needs implicit derivatives happens up here, in uniform

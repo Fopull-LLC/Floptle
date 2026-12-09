@@ -99,6 +99,10 @@ impl Antialias {
     }
 }
 
+/// The debug views `app.setDebugView` knows, in the renderer's order: what the
+/// surfaces are drawn as instead of how they are lit.
+pub const DEBUG_VIEWS: [&str; 3] = ["off", "normals", "faces"];
+
 /// What the game currently is — fed by the driver, read by `app.*`.
 #[derive(Clone, Debug, Default)]
 pub struct AppInfo {
@@ -118,6 +122,9 @@ pub struct AppInfo {
     pub render_scale: f32,
     /// How hard the upscale from a render scale below 1 sharpens, 0..=1.
     pub render_sharpness: f32,
+    /// The debug view drawn in place of the shading, by its name
+    /// ([`DEBUG_VIEWS`]): "off" for none.
+    pub debug_view: &'static str,
     /// How edges are smoothed.
     pub antialias: Antialias,
     /// Texture quality: 0 High, 1 Medium, 2 Low (see [`TEXTURE_QUALITIES`]).
@@ -220,6 +227,8 @@ pub struct AppRequests {
     pub retro_integer_scale: Option<bool>,
     pub render_scale: Option<f32>,
     pub render_sharpness: Option<f32>,
+    /// A debug view by its index in [`DEBUG_VIEWS`], from `app.setDebugView`.
+    pub debug_view: Option<usize>,
     pub antialias: Option<Antialias>,
     /// Cover the screen (borderless, on the monitor the window is on), or
     /// go back to a window.
@@ -248,6 +257,7 @@ impl AppRequests {
             && self.retro_integer_scale.is_none()
             && self.render_scale.is_none()
             && self.render_sharpness.is_none()
+            && self.debug_view.is_none()
             && self.antialias.is_none()
             && self.fullscreen.is_none()
             && self.frame_cap.is_none()
@@ -599,6 +609,31 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
     {
         let i = info.clone();
         t.set("renderSharpness", lua.create_function(move |_, ()| Ok(i.borrow().render_sharpness as f64))?)?;
+    }
+    {
+        let i = info.clone();
+        t.set("debugView", lua.create_function(move |_, ()| Ok(i.borrow().debug_view))?)?;
+    }
+    // app.setDebugView("normals" | "faces" | "off") — draw what the surfaces
+    // are instead of how they are lit, to tell a lighting fault from a
+    // geometry one.
+    {
+        let r = req.clone();
+        let i = info.clone();
+        t.set(
+            "setDebugView",
+            lua.create_function(move |_, name: String| {
+                let Some(k) = DEBUG_VIEWS.iter().position(|v| *v == name) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setDebugView(\"{name}\") — one of {}",
+                        DEBUG_VIEWS.map(|v| format!("\"{v}\"")).join(", ")
+                    )));
+                };
+                r.borrow_mut().debug_view = Some(k);
+                i.borrow_mut().debug_view = DEBUG_VIEWS[k];
+                Ok(())
+            })?,
+        )?;
     }
     // app.setRenderSharpness(0..1) — how hard the upscale from a render scale
     // below 1 sharpens. 0 is a plain bilinear stretch.
