@@ -159,6 +159,7 @@ field_diff!(RigidBody {
     restitution,
     friction,
     slope_limit,
+    ground_snap,
     gravity,
     lock_pos,
     lock_rot,

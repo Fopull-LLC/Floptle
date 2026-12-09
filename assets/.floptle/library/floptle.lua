@@ -14,6 +14,9 @@
 ---@field roll number Roll about Z, in radians.
 ---@field grounded boolean Physics (rigidbody nodes): resting on a surface this frame.
 ---@field dropThrough number|boolean Physics: fall through one-way platforms for this many seconds (true = 0.25). Write-only.
+---@field snapDelta number Physics (capsules): how far the feet moved the body along its up last tick, metres (read-only). Negative pulled down onto the ground, positive lifted out.
+---@field snapStep boolean Physics (capsules): last tick's snapDelta was a step (a riser, a kerb), not ground being followed (read-only).
+---@field skipGroundSnap boolean Physics (capsules): write true and the feet do not pull the body down onto the ground for its next tick. Write-only.
 ---@field spin number Physics: how fast a turning body spins about Z, degrees a second, anticlockwise positive. Write to set it.
 ---@field asleep boolean Physics: the solver is skipping this body. Set true to put it to sleep now, false to wake it.
 ---@field vx number Physics: body velocity X (read/write — set it to drive the body).
@@ -95,6 +98,7 @@
 ---@field distanceTo fun(self: Node, other: Node|Vec3): number Distance to a node or a world point, measured in WORLD space. distance(a, b) compares LOCAL positions, which stops being the same answer the moment one of the two is parented.
 ---@field distanceFlat fun(self: Node, other: Node|Vec3, up?: Vec3): number Distance ignoring the up axis (default +Y): the "have I arrived?" test for anything walking on ground it does not control the height of. Pass an up for a planet.
 ---@field setParent fun(self: Node, parent: Node|nil, opts?: table) Move under another node (nil = top level). Keeps the world pose unless { keepWorld = false }, which keeps the local numbers.
+---@field snap fun(self: Node) Draw the node where it stands now, not blended in from its last tick pose: call after a teleport, respawn or cut made in fixedUpdate.
 ---@field lookAt fun(self: Node, target: Node|Vec3, up?: Vec3) Point this node at another node or a world point. Sets yaw + pitch and leaves roll alone; pass an up and it sets roll too.
 ---@field setUp fun(self: Node, up: Vec3, forward?: Vec3) Turn so +Y lies along a world direction (a surface normal), any hemisphere; with a forward, -Z faces it as nearly as the up allows.
 ---@field setAngles fun(self: Node, yaw: number, pitch: number, roll: number) Set all three angles at once, composed exactly as given, canonical or not.
@@ -127,6 +131,7 @@
 ---@class RigidBodyHandle
 ---@field friction number Grip, as a coefficient: a ramp holds while tan(its angle) <= friction. 0 is ice, 1 holds exactly 45 degrees, above 1 is grippier still.
 ---@field slopeLimit number Steepest standable surface, in degrees (default 60). Past it nothing grounds the body and no grip holds it.
+---@field groundSnap number A capsule's feet pull it down onto the ground it walks over (1/0; assign true/false, default on). Off, it steps off stairs and crests and falls on its own.
 ---@field restitution number Bounciness 0..1 (0 = no bounce).
 ---@field gravity number Gravity pull on this body (1/0; assign true/false).
 ---@field kinematic number Transform-driven mode (1/0; assign true/false, live): never falls or gets pushed, but PUSHES dynamic bodies — platforms, elevators, grabbed objects. (Static mode is the Inspector dropdown — a baked collider, nothing to toggle here.)
@@ -490,6 +495,24 @@ simDt = 0.0
 ---pass, so update reads the step its positions were drawn over.
 ---@type number
 drawDt = 0.0
+
+---Wall seconds of input the pass's input covers: in update and lateUpdate the
+---measured time between the last two frames' starts (not snapped like dt), so
+---mouse motion divided by it is a steady rate; in fixedUpdate the frames' worth
+---of input the tick reads first, 0 for a later tick in the same frame.
+---@type number
+inputDt = 0.0
+
+---How far the drawn frame stands into the tick after the last one, 0 to 1:
+---the fraction bodies and nodes fixedUpdate moved are drawn at between their
+---last two tick poses. Set after the frame's ticks, so lateUpdate reads this
+---frame's; 0 inside fixedUpdate. Blend tick-rate state by it to draw it smooth.
+---@type number
+tickAlpha = 0.0
+
+---The `time` the last gameplay tick ran at; in fixedUpdate, this tick's.
+---@type number
+tickTime = 0.0
 
 ---The tunables this script declares (shown in the Inspector).
 ---@type table<string, number>
@@ -2556,7 +2579,20 @@ function overlapSphere(center, radius, opts) end
 ---@param opts? table
 ---@return table|nil
 function spherecast(origin, dir, radius, max, opts) end
+---Many sphere sweeps in one call, as raycastMany is for rays. `radii` and
+---`maxes` are one number or one per sweep; `opts` as spherecast's. One entry
+---per sweep, in order: a hit table, or false for a miss.
+---@param origins vec3[]|number[]
+---@param dirs vec3[]|number[]
+---@param radii number|number[]
+---@param maxes number|number[]
+---@param opts? table
+---@return (table|false)[]
+function spherecastMany(origins, dirs, radii, maxes, opts) end
 ---Sweep an upright capsule — the shape a character actually is — along a ray.
+---Or, with a vec3 fourth argument, the capsule from point `a` to point `b`,
+---lying any way: `capsulecast(a, b, radius, dir, max [, opts])`.
+---@overload fun(a: Vec3, b: Vec3, radius: number, dir: Vec3, max: number, opts?: table): table|nil
 ---@param origin Vec3
 ---@param dir Vec3
 ---@param radius number
@@ -2565,7 +2601,10 @@ function spherecast(origin, dir, radius, max, opts) end
 ---@param opts? table
 ---@return table|nil
 function capsulecast(origin, dir, radius, halfHeight, max, opts) end
----Sweep a box held in the XY plane — a 2D body — along a direction.
+---Sweep a box held in the XY plane — a 2D body — along a direction. Or a 3D
+---box: `boxcast(origin, dir, half, rot, max [, opts])`, half a vec3, rot nil,
+---a node or { up = vec3, forward = vec3 }.
+---@overload fun(origin: Vec3, dir: Vec3, half: Vec3, rot: Node|{up?: Vec3, forward?: Vec3}|nil, max: number, opts?: table): table|nil
 ---@param origin Vec3
 ---@param dir Vec3
 ---@param halfX number
@@ -2574,13 +2613,22 @@ function capsulecast(origin, dir, radius, halfHeight, max, opts) end
 ---@param opts? table
 ---@return table|nil
 function boxcast(origin, dir, halfX, halfY, max, opts) end
----Everything a box in the XY plane overlaps, deepest first.
+---Everything a box in the XY plane overlaps, deepest first. Or a 3D box:
+---`overlapBox(center, half, rot [, opts])`, half a vec3, rot as boxcast's.
+---@overload fun(center: Vec3, half: Vec3, rot: Node|{up?: Vec3, forward?: Vec3}|nil, opts?: table): table
 ---@param center Vec3
 ---@param halfX number
 ---@param halfY number
 ---@param opts? table
 ---@return table
 function overlapBox(center, halfX, halfY, opts) end
+---Everything the capsule from `a` to `b` overlaps, deepest first. Sensors count.
+---@param a Vec3
+---@param b Vec3
+---@param radius number
+---@param opts? table
+---@return table[]
+function overlapCapsule(a, b, radius, opts) end
 ---Reports for terrain edits that have LANDED since the last call (drained).
 ---Each entry is { id, removed, added, untextured, slots = { [slot] = volume } }
 ---in world cubic units; `removed` equals `untextured` plus the slot volumes.

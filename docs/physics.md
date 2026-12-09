@@ -422,6 +422,29 @@ an acceleration by differencing positions it reads each frame divides by
 can be several milliseconds longer than the motion it shows, and every such
 frame reads as a jolt. Spring bones measure their node's motion the same way.
 
+### What `fixedUpdate` moves is drawn between ticks
+
+A dynamic body is drawn partway between where the last two ticks left it, so
+it moves smoothly at any frame rate. Anything a script moves in `fixedUpdate`
+gets the same treatment: a kinematic walker, a door, each link of a robot arm.
+A node whose transform the fixed step wrote is drawn between its pose at the
+start of the last tick and its pose at the end of it, by the same fraction the
+bodies use. The blend is in the node's parent's frame, so a chain blends link
+by link and stays connected. Nodes the fixed step does not touch cost nothing.
+
+Only the drawing changes. `update` and `fixedUpdate` read the tick's own pose,
+so a script that builds on `node.position` never loses ground to the blend,
+and a kinematic body's collider stands at that pose. `lateUpdate`, the
+renderer, particles and attachments see the drawn pose, as they do for a
+dynamic body, so a camera following a walker moves with what is drawn. A node
+moved again from `update` or `lateUpdate` is drawn where that code put it.
+
+A teleport would glide too, so call `node:snap()` after one and the node is
+drawn where it now stands. A dynamic body's position write already snaps.
+`tickAlpha` is the fraction the frame is drawn at, and `tickTime` the `time`
+the last tick ran at: blend your own tick-rate values by `tickAlpha` and they
+draw as smoothly.
+
 A networked session ignores both and always catches up, because its clock is
 shared with the other machines and running slow would desync it.
 

@@ -1,4 +1,5 @@
-//! Shape queries: `overlapSphere`, `spherecast`, `capsulecast`.
+//! Shape queries: `overlapSphere`, `overlapCapsule`, `overlapBox`, `spherecast`,
+//! `spherecastMany`, `capsulecast` and `boxcast`.
 //!
 //! `raycast` answers "what is along this line"; a combat game asks "what is
 //! inside this volume", which a fan of rays misses for anything thinner than
@@ -417,6 +418,12 @@ pub(crate) fn install_shape_api(
                     _ => None,
                 }
             };
+            // Two points and a direction: `capsulecast(a, b, radius, dir, max
+            // [, opts])`, a capsule lying any way. A vec3 where the upright
+            // form has its half height is never an upright call.
+            if a.get(3).and_then(crate::math_api::vec3_of).is_some() {
+                return segment_capsulecast(lua, &s, &a);
+            }
             let (Some(o), Some(d), Some(radius), Some(half), Some(max)) = (
                 a.first().and_then(crate::math_api::vec3_of),
                 a.get(1).and_then(crate::math_api::vec3_of),
@@ -425,7 +432,9 @@ pub(crate) fn install_shape_api(
                 num(a.get(4)),
             ) else {
                 return Err(mlua::Error::RuntimeError(
-                    "capsulecast(origin, dir, radius, halfHeight, max [, opts])".into(),
+                    "capsulecast(origin, dir, radius, halfHeight, max [, opts]) or \
+                     capsulecast(a, b, radius, dir, max [, opts])"
+                        .into(),
                 ));
             };
             let (exclude, mask, skip) = cast_opts("capsulecast", a.get(5), &s)?;
@@ -478,6 +487,11 @@ pub(crate) fn install_shape_api(
                     _ => None,
                 }
             };
+            // Half-extents as a vec3: the 3D box, `boxcast(origin, dir, half,
+            // rot, max [, opts])`. The 2D form has a number there.
+            if a.get(2).and_then(crate::math_api::vec3_of).is_some() {
+                return oriented_boxcast(lua, &s, &a);
+            }
             let (Some(o), Some(d), Some(hx), Some(hy), Some(max)) = (
                 a.first().and_then(crate::math_api::vec3_of),
                 a.get(1).and_then(crate::math_api::vec3_of),
@@ -487,7 +501,8 @@ pub(crate) fn install_shape_api(
             ) else {
                 return Err(mlua::Error::RuntimeError(
                     "boxcast(origin, dir, halfX, halfY, max [, opts]) — origin and dir are vec3s \
-                     (or a node); halfX, halfY and max are numbers"
+                     (or a node); halfX, halfY and max are numbers. In 3D: \
+                     boxcast(origin, dir, half, rot, max [, opts]) with half a vec3"
                         .into(),
                 ));
             };
@@ -530,11 +545,18 @@ pub(crate) fn install_shape_api(
                     _ => None,
                 }
             };
+            // Half-extents as a vec3: the 3D box, `overlapBox(center, half, rot
+            // [, opts])`.
+            if a.get(1).and_then(crate::math_api::vec3_of).is_some() {
+                return oriented_overlap_box(lua, &s, &a);
+            }
             let (Some(c), Some(hx), Some(hy)) =
                 (a.first().and_then(crate::math_api::vec3_of), num(a.get(1)), num(a.get(2)))
             else {
                 return Err(mlua::Error::RuntimeError(
-                    "overlapBox(center, halfX, halfY [, opts]) — center is a vec3 (or a node)".into(),
+                    "overlapBox(center, halfX, halfY [, opts]) — center is a vec3 (or a node). In 3D: \
+                     overlapBox(center, half, rot [, opts]) with half a vec3"
+                        .into(),
                 ));
             };
             let (exclude, mask) = query_opts("overlapBox", a.get(3), &s)?;
@@ -557,4 +579,279 @@ pub(crate) fn install_shape_api(
             let _ = lua.globals().set("overlapBox", f);
         }
     }
+
+    // overlapCapsule(a, b, radius [, opts]) → everything a capsule from `a` to
+    // `b` overlaps, deepest first. Sensors count, as they do for
+    // overlapSphere: a hitbox wants to know it swept a trigger.
+    {
+        let s = shared.clone();
+        if let Ok(f) = lua.create_function(move |lua, args: mlua::MultiValue| {
+            let a: Vec<Value> = args.into_iter().collect();
+            let (Some(p), Some(q), Some(radius)) = (
+                a.first().and_then(crate::math_api::vec3_of),
+                a.get(1).and_then(crate::math_api::vec3_of),
+                a.get(2).and_then(crate::math_api::num_of),
+            ) else {
+                return Err(mlua::Error::RuntimeError(
+                    "overlapCapsule(a, b, radius [, opts]) — a and b are the ends of its axis \
+                     (vec3s or nodes), radius is a number"
+                        .into(),
+                ));
+            };
+            let (exclude, mask) = query_opts("overlapCapsule", a.get(3), &s)?;
+            let origin = *s.sim_origin.borrow();
+            let (centre, shape) = capsule_between(p, q, radius, origin);
+            let hits = floptle_physics::shape_overlap(
+                &s.colliders.borrow(),
+                &s.hulls.borrow(),
+                centre,
+                shape,
+                &exclude,
+                mask,
+                true,
+            );
+            hits_table(lua, &hits, origin)
+        }) {
+            let _ = lua.globals().set("overlapCapsule", f);
+        }
+    }
+
+    // spherecastMany(origins, dirs, radii, maxes [, opts]) → one entry per
+    // sweep, in order: spherecast's hit table, or false for a miss. The
+    // batch raycastMany is for rays: a foot or stair probe's several sweeps
+    // pay for crossing into the engine once.
+    {
+        let s = shared.clone();
+        type Args = (Table, Table, Value, Value, Option<Value>);
+        if let Ok(f) = lua.create_function(move |lua, (origins, dirs, radii, maxes, opts): Args| {
+            const WHO: &str = "spherecastMany";
+            let os = crate::host::ray_points(&origins, "origins", WHO)?;
+            let ds = crate::host::ray_points(&dirs, "dirs", WHO)?;
+            if os.len() != ds.len() {
+                return Err(mlua::Error::runtime(format!(
+                    "{WHO}: {} origins and {} dirs — one of each per sweep",
+                    os.len(),
+                    ds.len()
+                )));
+            }
+            let each = |v: &Value, i: usize, what: &str| -> mlua::Result<f64> {
+                match v {
+                    Value::Number(n) => Ok(*n),
+                    Value::Integer(n) => Ok(*n as f64),
+                    Value::Table(t) => t.raw_get::<f64>(i + 1).map_err(|_| {
+                        mlua::Error::runtime(format!("{WHO}: `{what}[{}]` is not a number", i + 1))
+                    }),
+                    _ => Err(mlua::Error::runtime(format!(
+                        "{WHO}: `{what}` is a number, or a list of one per sweep"
+                    ))),
+                }
+            };
+            let (exclude, mask, skip) = cast_opts(WHO, opts.as_ref(), &s)?;
+            let origin = *s.sim_origin.borrow();
+            let out = lua.create_table_with_capacity(os.len(), 0)?;
+            let timer = s.profile.borrow().enabled().then(floptle_core::profile::Span::new);
+            {
+                let (cols, hus) = (s.colliders.borrow(), s.hulls.borrow());
+                for (i, (o, d)) in os.iter().zip(&ds).enumerate() {
+                    let hit = floptle_physics::spherecast(
+                        &cols,
+                        &hus,
+                        (*o - origin).as_vec3(),
+                        d.as_vec3(),
+                        each(&radii, i, "radii")? as f32,
+                        each(&maxes, i, "maxes")? as f32,
+                        &exclude,
+                        mask,
+                        skip,
+                    );
+                    let v = match hit {
+                        Some(h) => Value::Table(shape_hit_table(lua, &h, origin)?),
+                        None => Value::Boolean(false),
+                    };
+                    out.raw_set(i + 1, v)?;
+                }
+            }
+            if let Some(t) = timer {
+                let ms = t.ms();
+                let mut p = s.profile.borrow_mut();
+                p.record_sweeps(os.len() as u64, ms);
+                if let Some((_, kind)) = s.current.borrow().as_ref() {
+                    p.record_call(kind, WHO, os.len() as u64, ms);
+                }
+            }
+            Ok(out)
+        }) {
+            let _ = lua.globals().set("spherecastMany", f);
+        }
+    }
+}
+
+/// A list of hits as the Lua array every overlap returns.
+fn hits_table(lua: &Lua, hits: &[floptle_physics::ShapeHit], origin: glam::DVec3) -> mlua::Result<Table> {
+    let out = lua.create_table_with_capacity(hits.len(), 0)?;
+    for (i, h) in hits.iter().enumerate() {
+        out.raw_set(i + 1, shape_hit_table(lua, h, origin)?)?;
+    }
+    Ok(out)
+}
+
+/// The capsule from world point `p` to `q`, as a sim-frame centre and the
+/// shape around it. Measured from its middle, so a capsule far out in the
+/// world keeps its precision.
+fn capsule_between(
+    p: glam::DVec3,
+    q: glam::DVec3,
+    radius: f64,
+    origin: glam::DVec3,
+) -> (glam::Vec3, floptle_physics::QueryShape) {
+    let mid = (p + q) * 0.5;
+    let shape = floptle_physics::QueryShape::Capsule {
+        a: (p - mid).as_vec3(),
+        b: (q - mid).as_vec3(),
+        radius: radius.max(0.0) as f32,
+    };
+    ((mid - origin).as_vec3(), shape)
+}
+
+/// A query box's rotation: `nil` for none, a node for that node's world
+/// rotation (written this pass included), or `{ up = vec3, forward = vec3 }`
+/// for the box whose +Y is `up` and whose −Z faces `forward`, either one
+/// alone allowed, the axes `node:setUp` takes.
+fn rotation_of(who: &str, v: Option<&Value>, s: &QueryShared) -> mlua::Result<glam::Quat> {
+    let bad = || {
+        mlua::Error::RuntimeError(format!(
+            "{who}: rot is nil, a node (its world rotation) or {{ up = vec3, forward = vec3 }}"
+        ))
+    };
+    let t = match v {
+        None | Some(Value::Nil) => return Ok(glam::Quat::IDENTITY),
+        Some(Value::Table(t)) => t,
+        Some(_) => return Err(bad()),
+    };
+    if let Ok(e) = t.raw_get::<u32>("__id") {
+        let scene = s.scene.borrow();
+        return Ok(crate::api::world_transform_of_handle(&scene, t, e).rotation);
+    }
+    crate::opts::check_keys(t, ROT_KEYS, who)?;
+    let axis = |k: &str| -> mlua::Result<Option<glam::DVec3>> {
+        match t.get::<Value>(k)? {
+            Value::Nil => Ok(None),
+            v => crate::math_api::vec3_of(&v)
+                .filter(|v| v.length_squared() > 1e-24 && v.is_finite())
+                .map(Some)
+                .ok_or_else(bad),
+        }
+    };
+    let (up, forward) = (axis("up")?, axis("forward")?);
+    let q = match (up, forward) {
+        (None, None) => glam::DQuat::IDENTITY,
+        (Some(u), f) => crate::api::up_rotation(u, f, glam::DQuat::IDENTITY),
+        // Facing only: level, turned to face it.
+        (None, Some(f)) => crate::api::up_rotation(glam::DVec3::Y, Some(f), glam::DQuat::IDENTITY),
+    };
+    Ok(q.as_quat())
+}
+
+/// The keys a box rotation table reads.
+pub(crate) const ROT_KEYS: &[&str] = &["up", "forward"];
+
+/// A 3D box's half-extents from a vec3, never negative.
+fn half_of(v: Option<&Value>) -> Option<glam::Vec3> {
+    v.and_then(crate::math_api::vec3_of).map(|h| h.abs().as_vec3())
+}
+
+/// `capsulecast(a, b, radius, dir, max [, opts])`: a capsule lying any way.
+fn segment_capsulecast(lua: &Lua, s: &QueryShared, a: &[Value]) -> mlua::Result<Value> {
+    let (Some(p), Some(q), Some(radius), Some(d), Some(max)) = (
+        a.first().and_then(crate::math_api::vec3_of),
+        a.get(1).and_then(crate::math_api::vec3_of),
+        a.get(2).and_then(crate::math_api::num_of),
+        a.get(3).and_then(crate::math_api::vec3_of),
+        a.get(4).and_then(crate::math_api::num_of),
+    ) else {
+        return Err(mlua::Error::RuntimeError(
+            "capsulecast(a, b, radius, dir, max [, opts]) — a and b are the ends of its axis, dir a vec3, \
+             radius and max numbers"
+                .into(),
+        ));
+    };
+    let (exclude, mask, skip) = cast_opts("capsulecast", a.get(5), s)?;
+    let origin = *s.sim_origin.borrow();
+    let (centre, shape) = capsule_between(p, q, radius, origin);
+    let hit = s.swept("capsulecast", || {
+        floptle_physics::shape_cast(
+            &s.colliders.borrow(),
+            &s.hulls.borrow(),
+            centre,
+            shape,
+            d.as_vec3(),
+            max as f32,
+            &exclude,
+            mask,
+            skip,
+        )
+    });
+    match hit {
+        Some(h) => Ok(Value::Table(shape_hit_table(lua, &h, origin)?)),
+        None => Ok(Value::Nil),
+    }
+}
+
+/// `boxcast(origin, dir, half, rot, max [, opts])`: a box at any rotation.
+fn oriented_boxcast(lua: &Lua, s: &QueryShared, a: &[Value]) -> mlua::Result<Value> {
+    let (Some(o), Some(d), Some(half), Some(max)) = (
+        a.first().and_then(crate::math_api::vec3_of),
+        a.get(1).and_then(crate::math_api::vec3_of),
+        half_of(a.get(2)),
+        a.get(4).and_then(crate::math_api::num_of),
+    ) else {
+        return Err(mlua::Error::RuntimeError(
+            "boxcast(origin, dir, half, rot, max [, opts]) — origin, dir and half are vec3s, rot is nil, \
+             a node or { up =, forward = }, max is a number"
+                .into(),
+        ));
+    };
+    let rot = rotation_of("boxcast", a.get(3), s)?;
+    let (exclude, mask, skip) = cast_opts("boxcast", a.get(5), s)?;
+    let origin = *s.sim_origin.borrow();
+    let hit = s.swept("boxcast", || {
+        floptle_physics::shape_cast(
+            &s.colliders.borrow(),
+            &s.hulls.borrow(),
+            (o - origin).as_vec3(),
+            floptle_physics::QueryShape::Box { half, rot },
+            d.as_vec3(),
+            max as f32,
+            &exclude,
+            mask,
+            skip,
+        )
+    });
+    match hit {
+        Some(h) => Ok(Value::Table(shape_hit_table(lua, &h, origin)?)),
+        None => Ok(Value::Nil),
+    }
+}
+
+/// `overlapBox(center, half, rot [, opts])`: everything a 3D box overlaps.
+/// Sensors do not count, as for the 2D box.
+fn oriented_overlap_box(lua: &Lua, s: &QueryShared, a: &[Value]) -> mlua::Result<Table> {
+    let (Some(c), Some(half)) = (a.first().and_then(crate::math_api::vec3_of), half_of(a.get(1))) else {
+        return Err(mlua::Error::RuntimeError(
+            "overlapBox(center, half, rot [, opts]) — center and half are vec3s".into(),
+        ));
+    };
+    let rot = rotation_of("overlapBox", a.get(2), s)?;
+    let (exclude, mask) = query_opts("overlapBox", a.get(3), s)?;
+    let origin = *s.sim_origin.borrow();
+    let hits = floptle_physics::shape_overlap(
+        &s.colliders.borrow(),
+        &s.hulls.borrow(),
+        (c - origin).as_vec3(),
+        floptle_physics::QueryShape::Box { half, rot },
+        &exclude,
+        mask,
+        false,
+    );
+    hits_table(lua, &hits, origin)
 }

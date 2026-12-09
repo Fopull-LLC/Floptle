@@ -803,12 +803,12 @@ fn cast_ray(
 
 /// `raycastMany`'s point lists: an array of vec3s (or anything `vec3_of`
 /// reads), or a flat `{x1,y1,z1, x2,...}` array.
-fn ray_points(t: &Table, what: &str) -> mlua::Result<Vec<glam::DVec3>> {
+pub(crate) fn ray_points(t: &Table, what: &str, who: &str) -> mlua::Result<Vec<glam::DVec3>> {
     let n = t.raw_len();
     if matches!(t.raw_get::<Value>(1)?, Value::Number(_) | Value::Integer(_)) {
         if !n.is_multiple_of(3) {
             return Err(mlua::Error::runtime(format!(
-                "raycastMany: a flat `{what}` list is x,y,z triples, but this one has {n} numbers"
+                "{who}: a flat `{what}` list is x,y,z triples, but this one has {n} numbers"
             )));
         }
         return (0..n / 3)
@@ -821,7 +821,7 @@ fn ray_points(t: &Table, what: &str) -> mlua::Result<Vec<glam::DVec3>> {
     (1..=n)
         .map(|i| {
             crate::math_api::vec3_of(&t.raw_get::<Value>(i)?).ok_or_else(|| {
-                mlua::Error::runtime(format!("raycastMany: `{what}[{i}]` is not a vec3 or {{x,y,z}}"))
+                mlua::Error::runtime(format!("{who}: `{what}[{i}]` is not a vec3 or {{x,y,z}}"))
             })
         })
         .collect()
@@ -956,8 +956,8 @@ fn install_world_queries(
         let prof = profile.clone();
         type Args = (Table, Table, Value, Option<Value>);
         if let Ok(f) = lua.create_function(move |lua, (origins, dirs, maxes, opts): Args| {
-            let os = ray_points(&origins, "origins")?;
-            let ds = ray_points(&dirs, "dirs")?;
+            let os = ray_points(&origins, "origins", "raycastMany")?;
+            let ds = ray_points(&dirs, "dirs", "raycastMany")?;
             if os.len() != ds.len() {
                 return Err(mlua::Error::runtime(format!(
                     "raycastMany: {} origins and {} dirs — one of each per ray",
@@ -3149,7 +3149,9 @@ impl ScriptHost {
             body_height_changes: Rc::new(RefCell::new(HashMap::new())),
             body_sleep_changes: Rc::new(RefCell::new(HashMap::new())),
             body_drop_changes: Rc::new(RefCell::new(HashMap::new())),
+            body_snap_skips: Rc::new(RefCell::new(Default::default())),
             body_spin_changes: Rc::new(RefCell::new(HashMap::new())),
+            snap_requests: Rc::new(RefCell::new(Default::default())),
             body_pos_changes: Rc::new(RefCell::new(HashMap::new())),
             carry: Rc::new(RefCell::new(HashMap::new())),
             sprite_draws: Rc::new(RefCell::new(HashMap::new())),
@@ -3630,7 +3632,9 @@ impl ScriptHost {
             body_height_changes: shared.body_height_changes.clone(),
             body_sleep_changes: shared.body_sleep_changes.clone(),
             body_drop_changes: shared.body_drop_changes.clone(),
+            body_snap_skips: shared.body_snap_skips.clone(),
             body_spin_changes: shared.body_spin_changes.clone(),
+            snap_requests: shared.snap_requests.clone(),
             body_pos_changes: shared.body_pos_changes.clone(),
             carry: shared.carry.clone(),
             sprite_draws: shared.sprite_draws.clone(),
@@ -6490,6 +6494,9 @@ impl ScriptHost {
 
     /// Set the player input for the frame's scripts (call before [`run`](Self::run)).
     pub fn set_input(&self, snapshot: InputSnapshot) {
+        // `inputDt` rides the snapshot it describes: whichever input a pass
+        // reads, the interval beside it is that input's.
+        let _ = self.lua.globals().raw_set("inputDt", snapshot.interval as f64);
         *self.input.borrow_mut() = snapshot;
     }
 
@@ -6846,8 +6853,32 @@ impl ScriptHost {
         std::mem::take(&mut *self.body_spin_changes.borrow_mut())
     }
 
+    /// Drain the `node:snap()` calls (entity indices): nodes the driver draws
+    /// at their pose now, not blended in from where the last tick left them.
+    pub fn take_snap_requests(&self) -> std::collections::HashSet<u32> {
+        std::mem::take(&mut *self.snap_requests.borrow_mut())
+    }
+
+    /// `tickAlpha` and `tickTime`: how far the drawn frame stands into the
+    /// gameplay tick after the last one (0..1, what every blended pose is
+    /// drawn at), and the `time` that last tick ran at. Set as each tick
+    /// runs (alpha 0: a tick pass stands on its own tick) and once a frame
+    /// after the ticks, so `lateUpdate` and the next `update` read the
+    /// fraction the frame is drawn at.
+    pub fn set_tick_clock(&self, alpha: f32, tick_time: f64) {
+        let g = self.lua.globals();
+        let _ = g.raw_set("tickAlpha", alpha as f64);
+        let _ = g.raw_set("tickTime", tick_time);
+    }
+
     pub fn take_body_drop_changes(&self) -> HashMap<u32, f32> {
         std::mem::take(&mut *self.body_drop_changes.borrow_mut())
+    }
+
+    /// Drain the `node.skipGroundSnap = true` writes: entity indices whose
+    /// bodies skip the ground snap for their next tick.
+    pub fn take_body_snap_skips(&self) -> std::collections::HashSet<u32> {
+        std::mem::take(&mut *self.body_snap_skips.borrow_mut())
     }
 
     /// Drain cross-node position writes on body entities — the driver teleports
@@ -7597,6 +7628,12 @@ impl ScriptHost {
         let g = self.lua.globals();
         let _ = g.raw_set("time", time as f64);
         let _ = g.raw_set("dt", dt as f64);
+        // Before the driver has run a tick, the tick clock still reads as
+        // numbers: no blend yet, and no tick.
+        if matches!(g.raw_get::<Value>("tickAlpha"), Ok(Value::Nil)) {
+            let _ = g.raw_set("tickAlpha", 0.0);
+            let _ = g.raw_set("tickTime", 0.0);
+        }
         // The pass's own wall clock, and what of it went to the hooks (each
         // script's figure). The rest is the engine between them: skips,
         // sleepers, the transform write-back. Named, so the script bucket's
@@ -10149,6 +10186,9 @@ impl ScriptHost {
         let node = self.refresh_node(eid, tr, body, slot)?;
 
         let pre = node_pre(tr);
+        // World reads during the hook see what it has written to its own
+        // node so far (`node:worldForward()` right after `node:lookAt`).
+        let live = crate::api::live_node_scope(eid, node.clone(), pre);
         let ran = (|| -> mlua::Result<bool> {
             match pass {
                 Pass::Fixed => {
@@ -10191,6 +10231,7 @@ impl ScriptHost {
             }
             Ok(true)
         })();
+        drop(live);
         // Record what the table holds now, whatever happened — an errored hook's partial
         // writes are discarded (the read-back below is skipped), so they must not read as
         // pending writes on the next hook either.

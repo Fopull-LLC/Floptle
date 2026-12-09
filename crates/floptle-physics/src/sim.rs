@@ -60,6 +60,10 @@ pub struct Sim {
     /// Each compound's (CoM pos, orient) at the start of the last gameplay
     /// tick — the interpolation anchor, like `tick_prev` for bodies.
     tick_prev_c: Vec<(Vec3, Quat)>,
+    /// Seconds the frame about to be written back covers: how far the
+    /// align-to-gravity tilt eases toward the body's up in one writeback
+    /// ([`Self::set_writeback_dt`]). A sixtieth until a driver says.
+    writeback_dt: f32,
     /// Scripted forces held on compounds for the current tick (re-armed each
     /// substep, cleared at tick end). World-frame; converted per substep.
     held: Vec<HeldForce>,
@@ -241,6 +245,11 @@ pub struct BodyReport {
     /// and on a wheel joint's wheel the load its tyre carries. Zero off the
     /// ground.
     pub contact_force: f32,
+    /// What the capsule's feet moved the body along `up` in the last tick
+    /// (`Body::snap_delta`), and whether that was a step
+    /// (`Body::snap_step`).
+    pub snap_delta: f32,
+    pub snap_step: bool,
 }
 
 /// One row of [`Sim::compound_impacts`]: `(root entity index, part = shape_id,
@@ -397,6 +406,7 @@ impl Sim {
             map,
             cmap,
             tick_prev_c: Vec::new(),
+            writeback_dt: 1.0 / 60.0,
             held: Vec::new(),
             coasting: std::collections::HashSet::new(),
             crossings: Default::default(),
@@ -1108,6 +1118,7 @@ impl Sim {
         b.restitution = rb.restitution;
         b.friction = rb.friction;
         b.slope_limit = rb.slope_limit.clamp(0.0, 90.0).to_radians();
+        b.ground_snap = rb.ground_snap;
         b.use_gravity = rb.gravity;
         b.mass = rb.mass.max(1e-4);
         b.lock_pos = rb.locks_pos();
@@ -1584,6 +1595,7 @@ impl Sim {
         // How far into the next step real time has progressed (0..1): render that
         // fraction of the way from each body's previous step position to its current.
         let alpha = (self.accum / self.fixed_dt).clamp(0.0, 1.0);
+        self.writeback_dt = if real_dt.is_finite() { real_dt.clamp(0.0, 0.25) } else { 0.0 };
         self.writeback_transforms(ecs, alpha);
     }
 
@@ -1636,6 +1648,9 @@ impl Sim {
         let mut tick_kin: Vec<(usize, u32, Vec3, Vec3)> = Vec::new();
         self.tick_cc.clear();
         let tick_began = self.water_t;
+        // One tick, however many substeps: the feet report sums over them and
+        // a one-tick snap skip lasts through them all.
+        self.world.begin_tick();
         for i in 0..n {
             // Each substep floats things on the swell as it stands then.
             self.swell_clock(tick_began + i as f64 * self.fixed_dt as f64);
@@ -1667,6 +1682,7 @@ impl Sim {
             tick_kin.extend(self.world.kin_contacts.iter().copied());
             self.tick_cc.extend(self.world.compound_contacts.iter().copied());
         }
+        self.world.end_tick();
         self.held.clear();
         self.detect_touches(&tick_contacts, &tick_kin);
         // What crossed the surface crossed it where the tick left it.
@@ -2528,6 +2544,14 @@ impl Sim {
         bodies.map(|l| l.entity.index()).chain(compounds.map(|l| l.entity.index()))
     }
 
+    /// Seconds the next [`Self::writeback_interpolated`] covers: the frame's
+    /// length. What eases between frames (an align-to-gravity body's tilt)
+    /// eases by time, not by frame, so it settles as fast at 144 fps as at
+    /// 30. Not a number, or below zero, is a frame that took no time.
+    pub fn set_writeback_dt(&mut self, dt: f32) {
+        self.writeback_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+    }
+
     /// Write interpolated body transforms to the ECS: `alpha` in `[0,1)` is how far
     /// render time has progressed into the current gameplay tick, so each body renders
     /// `lerp(tick_start, tick_end, alpha)`. Pair with [`Self::step_tick`]; frames where
@@ -2859,10 +2883,12 @@ impl Sim {
             *tp = self.world.bodies[bi].pos;
         }
         let n = tick_substeps(tick_dt, self.fixed_dt);
+        self.world.bodies[bi].begin_tick();
         for i in 0..n {
             self.swell_clock(self.water_t + i as f64 * self.fixed_dt as f64);
             self.world.step_body(bi, self.fixed_dt);
         }
+        self.world.bodies[bi].end_tick();
         // The next body replayed in this tick begins where this one did.
         self.swell_clock(self.water_t);
     }
@@ -2982,6 +3008,8 @@ impl Sim {
                 wake: b.wake,
                 ang_vel: b.ang_vel,
                 contact_force: if self.world.last_dt > 0.0 { b.pressed / self.world.last_dt } else { 0.0 },
+                snap_delta: b.snap_delta,
+                snap_step: b.snap_step,
             }
         })
     }
@@ -3321,6 +3349,15 @@ impl Sim {
         self.world.note_level_edit(&regions);
     }
 
+    /// Skip body `eid`'s ground snap for its next tick (`Body::skip_snap`):
+    /// its feet push it up out of the ground as ever, but do not pull it
+    /// down onto ground it is walking over. One call is one tick.
+    pub fn skip_body_ground_snap(&mut self, eid: u32) {
+        if let Some(l) = self.map.iter().find(|l| l.entity.index() == eid) {
+            self.world.bodies[l.body].skip_snap = true;
+        }
+    }
+
     /// Put the body on node `eid` to sleep now, or wake it.
     ///
     /// Asleep, the solver skips it — no gravity, no contacts against the
@@ -3487,6 +3524,7 @@ impl Sim {
                 b.restitution = rb.restitution;
                 b.friction = rb.friction;
                 b.slope_limit = rb.slope_limit.clamp(0.0, 90.0).to_radians();
+                b.ground_snap = rb.ground_snap;
                 b.use_gravity = rb.gravity;
                 b.mass = rb.mass.max(1e-4);
                 b.lock_pos = rb.locks_pos();
@@ -3760,7 +3798,7 @@ impl Sim {
                 let cur = (t.rotation * Vec3::Y).normalize_or_zero();
                 if cur != Vec3::ZERO && cur.dot(up) < 0.99995 {
                     let target = Quat::from_rotation_arc(cur, up) * t.rotation;
-                    t.rotation = t.rotation.slerp(target, 0.35).normalize();
+                    t.rotation = t.rotation.slerp(target, align_up_ease(self.writeback_dt)).normalize();
                 }
                 return;
             }
@@ -3787,6 +3825,18 @@ impl Sim {
 /// single unit cube.
 fn is_tilemap(ecs: &World, e: Entity) -> bool {
     matches!(ecs.get::<floptle_core::Matter>(e), Some(floptle_core::Matter::Tilemap { .. }))
+}
+
+/// How fast an align-to-gravity body's tilt closes on its up, per second:
+/// `1 - exp(-k dt)` of the gap goes in a frame of `dt`. Chosen so a 60 fps
+/// frame closes 35% of it, which is what every frame closed when the ease
+/// was counted in frames, so a game at 60 fps looks as it always did.
+/// `-ln(0.65) * 60`.
+const ALIGN_UP_RATE: f32 = 25.846_975;
+
+/// The fraction of the tilt gap one writeback of `dt` seconds closes.
+fn align_up_ease(dt: f32) -> f32 {
+    1.0 - (-ALIGN_UP_RATE * dt.max(0.0)).exp()
 }
 
 /// Most substeps one tick runs: a 1/120 s substep under a whole second's
@@ -4572,6 +4622,46 @@ mod runtime_body_tests {
         ecs.get_mut::<RigidBody>(body).unwrap().align_up = false;
         run(&mut sim, &mut ecs, 30);
         assert!(up(&ecs) > 0.999, "turned off, it went back toward its spawn tilt: its +Y is {:.3} up", up(&ecs));
+    }
+
+    /// **An align-to-gravity body stands up as fast at any frame rate.** The
+    /// tilt eases toward the body's up a fraction a writeback; counted per
+    /// frame, a 144 fps game stood up 2.4 times faster than a 60 fps one and
+    /// a 30 fps one half as fast. Eased by time, a tenth of a second leaves
+    /// the same tilt whatever the frames it was drawn over, and at 60 fps the
+    /// frame closes the 35% of the gap it always did.
+    #[test]
+    fn align_up_eases_by_time_not_by_frame() {
+        assert!((align_up_ease(1.0 / 60.0) - 0.35).abs() < 1e-5, "60 fps keeps its 0.35 a frame");
+        let tilt_after = |fps: u32| -> f32 {
+            let mut ecs = World::default();
+            let body = ecs.spawn();
+            ecs.insert(body, Transform { rotation: Quat::from_rotation_x(0.6), ..Transform::from_translation(DVec3::new(0.0, 3.0, 0.0)) });
+            ecs.insert(body, RigidBody { gravity: false, align_up: true, ..Default::default() });
+            let mut sim = Sim::build_layered(
+                &ecs,
+                &[],
+                GravityField::uniform(Vec3::new(0.0, -10.0, 0.0)),
+                DVec3::ZERO,
+                floptle_core::Layers::default(),
+            );
+            sim.step_tick(1.0 / 60.0, None);
+            // A tenth of a second of frames, writeback only: the tilt is the
+            // writeback's alone.
+            sim.set_writeback_dt(1.0 / fps as f32);
+            for _ in 0..(fps / 10) {
+                sim.writeback_interpolated(&mut ecs, 1.0);
+            }
+            (ecs.get::<Transform>(body).unwrap().rotation * Vec3::Y).y.clamp(-1.0, 1.0).acos()
+        };
+        let (at30, at60, at150) = (tilt_after(30), tilt_after(60), tilt_after(150));
+        assert!(at60 > 0.01 && at60 < 0.6, "a tenth of a second leaves some tilt to close: {at60}");
+        for (fps, t) in [(30, at30), (150, at150)] {
+            assert!(
+                (t - at60).abs() < 1e-3,
+                "at {fps} fps a tenth of a second left {t:.4} rad of tilt, at 60 fps {at60:.4}: the ease counts frames"
+            );
+        }
     }
 }
 

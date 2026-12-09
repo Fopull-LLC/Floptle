@@ -34,6 +34,8 @@ pub(crate) fn body_state(r: &floptle_physics::BodyReport) -> floptle_script::Bod
         wake: r.wake.name(),
         spin: r.ang_vel.z.to_degrees(),
         contact_force: r.contact_force,
+        snap_delta: r.snap_delta,
+        snap_step: r.snap_step,
     }
 }
 
@@ -751,6 +753,7 @@ impl Editor {
         self.project_physics_into(&mut sim);
         self.kin_between_ticks_warned.clear();
         self.kin_tick_poses.clear();
+        self.tick_blend.clear(&mut self.world);
         self.script_host.set_layers(sim.layers().clone());
         // …and the tilesets this scene's tilemaps reference, so `tm:solid` /
         // `tm:tags` / `tm:autotile` can answer. Lent rather than loaded by the
@@ -1354,6 +1357,7 @@ impl Editor {
             self.tick_keys_released.clear();
             self.tick_buttons_pressed = [false; 3];
             self.tick_mouse_delta = (0.0, 0.0);
+            self.tick_input_span = 0.0;
             self.tick_scroll = 0.0;
             // G1/G2 residency: if the terrain under the player is still cold,
             // the run holds (auto-paused) while it streams in the background —

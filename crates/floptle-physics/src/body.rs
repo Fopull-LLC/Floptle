@@ -331,6 +331,29 @@ pub struct Body {
     /// it drops through the ledge it stands on. Counts down each step; a
     /// script starts it (`node.dropThrough`) when the player presses down.
     pub drop_through: f32,
+    /// The feet may pull the body down onto ground it is walking over
+    /// (`RigidBody::ground_snap`). On by default: a capsule standing on a
+    /// crest or walking down stairs is held to the ground beneath it. Off,
+    /// the feet still push the body up out of walkable ground, but never
+    /// pull it down: it walks off a step and falls the riser, coasts off a
+    /// crest and lands, as anything without feet would. See
+    /// [`crate::PhysicsWorld::step_body`].
+    pub ground_snap: bool,
+    /// Skip the feet's pull down for the current tick only. Set by a
+    /// controller (`node.skipGroundSnap`) and cleared when the tick ends, so
+    /// one write is exactly one tick without the pull, whatever the
+    /// substeps. A bare [`crate::PhysicsWorld::step`] is a tick of its own.
+    pub skip_snap: bool,
+    /// What the feet moved the body along `up` this tick, summed over its
+    /// substeps: positive up out of the ground, negative down onto it.
+    /// Includes the small push that holds a body against gravity on flat
+    /// ground every tick; [`Self::snap_step`] tells a step from that.
+    pub snap_delta: f32,
+    /// This tick's [`Self::snap_delta`] was a step: more than the ground's
+    /// own slope accounts for over how far the body moved across it, as a
+    /// stair riser or a kerb is. Ground followed on a ramp, a crest, or the
+    /// push against gravity is not a step.
+    pub snap_step: bool,
     /// The solver turns this body: contacts off its centre spin it, so a
     /// crate tips off a ledge, a ball rolls and a plank see-saws. Off, the
     /// body keeps its orientation however it is hit, which is what a
@@ -349,6 +372,17 @@ pub struct Body {
 }
 
 impl Body {
+    /// A tick begins: what the feet did in the last one is forgotten.
+    pub fn begin_tick(&mut self) {
+        self.snap_delta = 0.0;
+        self.snap_step = false;
+    }
+
+    /// A tick ends: a one-tick skip of the ground snap is spent.
+    pub fn end_tick(&mut self) {
+        self.skip_snap = false;
+    }
+
     /// Wake it for `why`: the next step simulates it in full, and its
     /// count toward sleep starts again.
     pub fn wake_for(&mut self, why: WakeReason) {
@@ -397,6 +431,10 @@ impl Body {
             wake: WakeReason::Settling,
             feet: false,
             drop_through: 0.0,
+            ground_snap: true,
+            skip_snap: false,
+            snap_delta: 0.0,
+            snap_step: false,
             rotates: false,
             orient: Quat::IDENTITY,
             prev_orient: Quat::IDENTITY,

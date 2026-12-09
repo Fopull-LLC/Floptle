@@ -551,6 +551,11 @@ pub struct RigidBodyDoc {
     /// every scene written before it existed loads meaning exactly what it did.
     #[serde(default = "slope_limit_f32", skip_serializing_if = "is_default_slope")]
     pub slope_limit: f32,
+    /// The feet pull the capsule down onto the ground it walks over
+    /// (`RigidBody::ground_snap`). Omitted while on, its default, so every
+    /// scene written before it existed loads with the snap it always had.
+    #[serde(default = "true_bool", skip_serializing_if = "is_true")]
+    pub ground_snap: bool,
     #[serde(default = "true_bool")]
     pub gravity: bool,
     #[serde(default)]
@@ -665,6 +670,7 @@ impl RigidBodyDoc {
             restitution: self.restitution,
             friction: self.friction,
             slope_limit: self.slope_limit.clamp(0.0, 90.0),
+            ground_snap: self.ground_snap,
             gravity: self.gravity,
             lock_pos: self.lock_pos,
             lock_rot: self.lock_rot,
@@ -689,6 +695,7 @@ impl RigidBodyDoc {
             restitution: rb.restitution,
             friction: rb.friction,
             slope_limit: rb.slope_limit,
+            ground_snap: rb.ground_snap,
             gravity: rb.gravity,
             lock_pos: rb.lock_pos,
             lock_rot: rb.lock_rot,
@@ -6280,6 +6287,7 @@ mod tests {
                         restitution: 0.2,
                         friction: 0.5,
                         slope_limit: 42.0, // exercise the slope-limit round-trip
+                        ground_snap: false, // exercise the ground-snap round-trip
                         gravity: false,    // exercise the gravity-flag round-trip
                         lock_pos: [false, false, true],
                         lock_rot: [true, false, true],
@@ -7161,6 +7169,26 @@ mod tests {
             .expect("parses");
             assert_eq!(wild.to_light().shadow_steps, want);
         }
+    }
+
+    /// A body's ground snap round-trips, and a scene that names none keeps it
+    /// on: every capsule written before the switch was snapped, and an old
+    /// project must walk down its stairs exactly as it did.
+    #[test]
+    fn ground_snap_round_trips_and_an_old_body_keeps_its_snap() {
+        let off = floptle_core::RigidBody { ground_snap: false, ..Default::default() };
+        let ron = ron::ser::to_string(&RigidBodyDoc::from_rigidbody(&off)).expect("serializes");
+        let back: RigidBodyDoc = ron::from_str(&ron).expect("parses");
+        assert!(!back.to_rigidbody().ground_snap, "switched off stays off: {ron}");
+
+        let old: RigidBodyDoc =
+            ron::from_str("(capsule: true, radius: 0.4, height: 1.8)").expect("an old body loads");
+        assert!(old.to_rigidbody().ground_snap, "an old body keeps the snap it always had");
+        let plain = RigidBodyDoc::from_rigidbody(&floptle_core::RigidBody::default());
+        assert!(
+            !ron::ser::to_string(&plain).expect("serializes").contains("ground_snap"),
+            "the default is omitted"
+        );
     }
 
     /// A body's slope limit round-trips, and a scene that names none gets 60°:

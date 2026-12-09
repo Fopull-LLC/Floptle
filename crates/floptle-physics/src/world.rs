@@ -280,6 +280,11 @@ pub struct PhysicsWorld {
     /// (the momentum its contacts took in a step) into a force. Zero before
     /// the first step.
     pub last_dt: f32,
+    /// A tick driver ([`crate::Sim::step_tick`]) has opened a tick that
+    /// several steps make up: the bodies' per-tick feet report sums over
+    /// them, and a one-tick snap skip lasts through all of them. Closed, each
+    /// [`Self::step`] is a tick of its own.
+    pub in_tick: bool,
     /// How slippery each node's surface is (`floptle_core::SurfaceFriction`),
     /// by the node's entity index: what touches one of its colliders grips by
     /// its own friction times this. A node not here grips by 1. Set by the
@@ -462,6 +467,7 @@ impl Default for PhysicsWorld {
             water: crate::water::WaterField::default(),
             single_wheel_friction: false,
             last_dt: 0.0,
+            in_tick: false,
             surface_friction: std::collections::HashMap::new(),
             colliders: Vec::new(),
             bodies: Vec::new(),
@@ -1745,7 +1751,38 @@ impl PhysicsWorld {
         t.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0)
     }
 
+    /// Open a tick made of several [`Self::step`]s: each body's feet report
+    /// starts again from nothing, and sums over the steps until
+    /// [`Self::end_tick`]. A driver-stepped body is left to its driver.
+    pub fn begin_tick(&mut self) {
+        self.in_tick = true;
+        for b in self.bodies.iter_mut().filter(|b| !b.driven) {
+            b.begin_tick();
+        }
+    }
+
+    /// Close the tick [`Self::begin_tick`] opened: a one-tick snap skip is
+    /// spent.
+    pub fn end_tick(&mut self) {
+        self.in_tick = false;
+        for b in self.bodies.iter_mut().filter(|b| !b.driven) {
+            b.end_tick();
+        }
+    }
+
     pub fn step(&mut self, dt: f32) {
+        // Called on its own, a step is a whole tick.
+        let own_tick = !self.in_tick;
+        if own_tick {
+            self.begin_tick();
+        }
+        self.step_inner(dt);
+        if own_tick {
+            self.end_tick();
+        }
+    }
+
+    fn step_inner(&mut self, dt: f32) {
         let dt = sane_dt(dt); // guard against a huge stalled frame
         self.last_dt = dt;
         let timed = self.timing.is_some();
@@ -3399,6 +3436,38 @@ impl PhysicsWorld {
         centres[..n].iter().all(|c| self.colliders[ci].distance(*c - delta) > r - 0.05)
     }
 
+    /// Add one step's feet move to body `bi`'s report for the tick
+    /// (`Body::snap_delta`), and decide whether it was a step.
+    ///
+    /// A body that stood on the ground at the start of the step and stands
+    /// on it at the end has risen or fallen by however much the ground under
+    /// it did. Ground that is only being followed changes by what its slope
+    /// rises or falls over the distance the body moved across it; a stair
+    /// riser or a kerb changes by its whole height however little the body
+    /// moved, and that is a step. A tenth of the radius is the slack, so the
+    /// facets of a terrain and the push that holds a body against gravity do
+    /// not read as steps. A landing is never one: nothing stood on the ground
+    /// before it.
+    fn note_feet(&mut self, bi: usize, moved: f32, was_grounded: bool, floor: Option<Vec3>, prev_floor: Option<Vec3>) {
+        let b = &mut self.bodies[bi];
+        b.snap_delta += moved;
+        if !was_grounded {
+            return;
+        }
+        let up = b.up;
+        let tan_of = |n: Vec3| {
+            let c = n.dot(up).clamp(1e-3, 1.0);
+            (1.0 - c * c).max(0.0).sqrt() / c
+        };
+        let slope = floor.map_or(0.0, tan_of).max(prev_floor.map_or(0.0, tan_of));
+        let travel = b.pos - b.prev_pos;
+        let across = (travel - up * travel.dot(up)).length();
+        let slack = (0.1 * b.radius).max(0.01);
+        if travel.dot(up).abs() > across * slope + slack {
+            b.snap_step = true;
+        }
+    }
+
     fn foot_probe(
         &self,
         bi: usize,
@@ -4331,6 +4400,10 @@ impl PhysicsWorld {
                 self.rub(bi, (-g.dot(n)).max(0.0) * dt, n);
             }
             let v = self.bodies[bi].vel;
+            // What the feet move the body along up this step, over every
+            // pass, and the steepest ground they stood it on.
+            let mut feet_moved = 0.0f32;
+            let mut feet_floor: Option<Vec3> = None;
             let t = self.timing.is_some().then(floptle_core::time::Instant::now);
             let swept = self.swept_move(bi, v * dt);
             if let Some(tm) = self.timing.as_mut() {
@@ -4420,7 +4493,12 @@ impl PhysicsWorld {
                     }));
                     let foot = self.foot_probe(bi, &feet, row);
                     self.cand_feet = feet;
-                    foot
+                    // Snap off, for good or this tick: ground below the reach
+                    // of the bottom sphere is not the feet's, so they neither
+                    // pull the body down to it nor catch a body falling onto
+                    // it. They still stand it out of ground it has sunk into.
+                    let b = &self.bodies[bi];
+                    foot.filter(|&(t, _, _)| (b.ground_snap && !b.skip_snap) || t < b.radius)
                 };
                 let cos_walk = self.bodies[bi]
                     .slope_limit
@@ -4542,9 +4620,19 @@ impl PhysicsWorld {
                     // but leaves the new, steeper floor beneath.
                     let floor = prev_ground.unwrap_or(up);
                     let leaving = vel.dot(floor) > 0.1 && vel.dot(up) > 0.1;
-                    let snap = was_grounded && !leaving;
+                    // The pull down is the body's to switch off, for good
+                    // (`ground_snap`) or for this tick (`skip_snap`): a
+                    // controller smoothing its own descent, or one that wants
+                    // the body to leave the ground on its own. The push up out
+                    // of the ground stays, or the body would sink.
+                    let b = &self.bodies[bi];
+                    let snap = was_grounded && !leaving && b.ground_snap && !b.skip_snap;
                     if pen > 0.0 || snap {
                         self.bodies[bi].pos += up * pen;
+                        feet_moved += pen;
+                        if feet_floor.is_none_or(|f| n.dot(up) < f.dot(up)) {
+                            feet_floor = Some(n);
+                        }
                     }
                     let vn = vel.dot(n);
                     if let Some(ci) = ci {
@@ -4612,6 +4700,10 @@ impl PhysicsWorld {
                         self.kin_contacts.push((bi, hull.eid, c - n * radius, n));
                     }
                 }
+            }
+
+            if feet_moved != 0.0 {
+                self.note_feet(bi, feet_moved, was_grounded, feet_floor, prev_ground);
             }
 
             // Resting on the ground without pressing into it — the speed a
@@ -5940,6 +6032,192 @@ mod feet {
             (x + 0.15).abs() < 1e-2,
             "the capsule's middle must be pushed out of the wall, centre x = {x}"
         );
+    }
+
+    /// A flight of stairs going down in +x from a landing whose top is y = 0:
+    /// treads `TREAD` deep, each `RISER` below the last.
+    const TREAD: f32 = 0.6;
+    const RISER: f32 = 0.2;
+    fn stairs(w: &mut PhysicsWorld) {
+        w.add_collider(Box::new(BoxShape::new(Vec3::new(-5.0, -2.5, 0.0), Vec3::new(5.0, 2.5, 3.0), Quat::IDENTITY)));
+        for i in 1..8 {
+            let top = -RISER * i as f32;
+            let x0 = TREAD * (i - 1) as f32;
+            w.add_collider(Box::new(BoxShape::new(
+                Vec3::new(x0 + TREAD * 0.5, top - 2.5, 0.0),
+                Vec3::new(TREAD * 0.5, 2.5, 3.0),
+                Quat::IDENTITY,
+            )));
+        }
+    }
+
+    /// Walk a capsule from the landing down the stairs at a held 1.5 m/s,
+    /// one step a tick, and keep each tick's `(snap_delta, snap_step,
+    /// grounded, how far the body dropped)`.
+    fn walk_down(snap: bool) -> Vec<(f32, bool, bool, f32)> {
+        let mut w = world();
+        stairs(&mut w);
+        let mut b = capsule(Vec3::new(-0.6, 2.0, 0.0), true);
+        b.ground_snap = snap;
+        w.add_body(b);
+        settle(&mut w, 1.5);
+        assert!(w.bodies[0].grounded, "snap={snap}: standing on the landing first");
+        w.bodies[0].friction = 0.0;
+        let mut out = Vec::new();
+        for _ in 0..(1.6 / DT) as usize {
+            let v = w.bodies[0].vel;
+            w.bodies[0].vel = Vec3::new(1.5, v.y, 0.0);
+            let y = w.bodies[0].pos.y;
+            w.step(DT);
+            let b = &w.bodies[0];
+            out.push((b.snap_delta, b.snap_step, b.grounded, y - b.pos.y));
+        }
+        assert!(feet_of(&w.bodies[0]).y < -2.0 * RISER, "snap={snap}: must have gone down the stairs");
+        out
+    }
+
+    #[test]
+    fn snap_delta_reports_each_stair_riser_as_a_step() {
+        let ticks = walk_down(true);
+        let steps: Vec<f32> = ticks.iter().filter(|t| t.1).map(|t| t.0).collect();
+        // The pull down each riser is the riser, less the hair of gravity
+        // the same tick's push gives back.
+        assert!(steps.len() >= 2, "walking down several risers reports several steps: {ticks:?}");
+        for d in &steps {
+            assert!((d + RISER).abs() < 0.03, "a step's snapDelta is the riser's drop, got {d}: {steps:?}");
+        }
+        // Walking the flat of a tread is no step. The feet move the body by
+        // the push that holds it against gravity, and by a couple of
+        // centimetres the tick the bottom sphere's back leaves the riser's
+        // corner above (which pushes it up, the feet holding it down); never
+        // by anything like a riser.
+        let flat: Vec<f32> = ticks.iter().filter(|t| !t.1).map(|t| t.0).collect();
+        assert!(flat.len() > steps.len() * 5, "most ticks are treads: {ticks:?}");
+        for d in &flat {
+            assert!(d.abs() < RISER * 0.2, "a tread tick moved the feet {d}: {ticks:?}");
+        }
+        assert!(ticks.iter().all(|t| t.2), "snapped, the body stands on a tread every tick");
+    }
+
+    #[test]
+    fn ground_snap_off_leaves_a_body_to_fall_down_the_stairs() {
+        let ticks = walk_down(false);
+        // Never pulled down: the feet only ever push.
+        let pulled = ticks.iter().map(|t| t.0).fold(0.0f32, f32::min);
+        assert!(pulled > -1e-4, "snap off, the feet pulled the body down {pulled}");
+        // So it goes down each riser on its own, sliding off the rim and
+        // falling, over many ticks; snapped, it drops a whole riser in one.
+        let most = ticks.iter().map(|t| t.3).fold(0.0f32, f32::max);
+        assert!(most < RISER * 0.5, "snap off, no tick drops the body more than a fall does: {most}");
+        let snapped = walk_down(true).iter().map(|t| t.3).fold(0.0f32, f32::max);
+        assert!(snapped > RISER * 0.75, "snap on, a tick drops the body the riser: {snapped}");
+        // …and a landing is not a step: nothing stood on the ground before it.
+        assert!(ticks.iter().all(|t| !t.1), "a landing reported as a step: {ticks:?}");
+    }
+
+    #[test]
+    fn following_a_ramp_down_is_not_a_step() {
+        // The crest of `a_capsule_follows_the_ground_over_a_crest`, run
+        // down at a steady 10 m/s: the feet pull the body down every tick, by
+        // what the slope drops over the tick's travel, and none of it is a
+        // step. At that speed each tick's drop (about 5 cm) is more than the
+        // slack, so it is the slope that has to account for it.
+        let mut w = world();
+        w.add_collider(Box::new(BoxShape::new(Vec3::new(-5.0, -0.5, 0.0), Vec3::new(5.0, 0.5, 5.0), Quat::IDENTITY)));
+        let rot = Quat::from_rotation_z(-30f32.to_radians());
+        let slab = BoxShape::new(rot * Vec3::X * 5.0 - rot * Vec3::Y * 0.5, Vec3::new(5.0, 0.5, 5.0), rot);
+        w.add_collider(Box::new(slab));
+        w.add_body(capsule(Vec3::new(-0.5, 3.0, 0.0), true));
+        settle(&mut w, 2.0);
+        w.bodies[0].friction = 0.0;
+        let mut pulled = 0.0f32;
+        for _ in 0..(0.6 / DT) as usize {
+            w.bodies[0].vel = Vec3::new(10.0, 0.0, 0.0);
+            w.step(DT);
+            let b = &w.bodies[0];
+            assert!(b.grounded, "on the ramp every tick");
+            assert!(!b.snap_step, "following the ramp is not a step: delta {}", b.snap_delta);
+            pulled = pulled.min(b.snap_delta);
+        }
+        assert!(w.bodies[0].pos.x > 1.0, "down the ramp, x = {}", w.bodies[0].pos.x);
+        assert!(pulled < -0.04, "the feet held the body to the ramp, pulling it down {pulled} at most");
+    }
+
+    #[test]
+    fn a_snap_skip_lasts_exactly_one_tick_of_substeps() {
+        // Standing on a floor, then lifted 15 mm: within the skin that still
+        // counts as standing, so the next substep's feet pull it back down.
+        // A tick is two substeps here. Skipped, neither substep pulls; the
+        // tick after, the first one does.
+        let run = |skip: bool| {
+            let mut w = world();
+            w.add_collider(Box::new(Plane::ground(0.0)));
+            w.add_body(capsule(Vec3::new(0.0, 2.0, 0.0), true));
+            settle(&mut w, 1.5);
+            assert!(w.bodies[0].grounded);
+            w.bodies[0].pos.y += 0.015;
+            w.bodies[0].vel = Vec3::ZERO;
+            w.bodies[0].wake_for(crate::body::WakeReason::Script);
+            let tick = |w: &mut PhysicsWorld| {
+                w.begin_tick();
+                w.step(DT);
+                w.step(DT);
+                w.end_tick();
+                (w.bodies[0].snap_delta, w.bodies[0].skip_snap)
+            };
+            w.bodies[0].skip_snap = skip;
+            let first = tick(&mut w);
+            let second = tick(&mut w);
+            (first, second)
+        };
+        let ((d0, left0), (d1, _)) = run(true);
+        assert!(!left0, "the skip is spent when its tick ends");
+        assert!(d0.abs() < 1e-6, "neither substep of the skipped tick pulled the body down: moved {d0}");
+        assert!(d1 < -0.01, "the next tick snaps again: moved {d1}");
+        let ((n0, _), _) = run(false);
+        assert!(n0 < -0.01, "unskipped, the same tick pulls the body back down: moved {n0}");
+    }
+
+    #[test]
+    fn snap_off_keeps_a_slow_rise_the_snap_would_take() {
+        // A body standing on a floor is nudged up slower than a jump: not
+        // leaving the ground, so the snap keeps it on the floor by taking
+        // the rise out of its speed. Snap off, nothing holds it down: the
+        // rise is the body's own.
+        let rise = |snap: bool| {
+            let mut w = world();
+            w.add_collider(Box::new(Plane::ground(0.0)));
+            let mut b = capsule(Vec3::new(0.0, 2.0, 0.0), true);
+            b.ground_snap = snap;
+            w.add_body(b);
+            settle(&mut w, 1.5);
+            assert!(w.bodies[0].grounded, "snap={snap}: standing first");
+            w.bodies[0].pos.y -= 0.01; // sunk a hair, as a body pressed into the floor is
+            w.bodies[0].vel = Vec3::new(0.0, 0.09, 0.0);
+            w.bodies[0].wake_for(crate::body::WakeReason::Script);
+            w.step(DT);
+            w.bodies[0].vel.y
+        };
+        let (on, off) = (rise(true), rise(false));
+        assert!(on.abs() < 1e-4, "snapped, the rise is taken out: {on}");
+        assert!(off > 0.004, "snap off, the body keeps rising: {off}");
+    }
+
+    #[test]
+    fn a_skip_set_before_a_bare_step_is_that_steps_alone() {
+        let mut w = world();
+        w.add_collider(Box::new(Plane::ground(0.0)));
+        w.add_body(capsule(Vec3::new(0.0, 2.0, 0.0), true));
+        settle(&mut w, 1.5);
+        w.bodies[0].pos.y += 0.015;
+        w.bodies[0].vel = Vec3::ZERO;
+        w.bodies[0].wake_for(crate::body::WakeReason::Script);
+        w.bodies[0].skip_snap = true;
+        w.step(DT);
+        assert!(w.bodies[0].snap_delta.abs() < 1e-6, "skipped: {}", w.bodies[0].snap_delta);
+        assert!(!w.bodies[0].skip_snap, "a bare step is a tick of its own, and spends the skip");
+        w.step(DT);
+        assert!(w.bodies[0].snap_delta < -0.01, "then the snap is back: {}", w.bodies[0].snap_delta);
     }
 
     #[test]
