@@ -29,7 +29,36 @@ impl TranspileError {
 /// Hard caps (proposal §6.2): keeps the generated bind group comfortably under
 /// every backend's per-stage limits.
 pub const MAX_TEXTURE_SLOTS: usize = 8;
-pub const MAX_UNIFORMS: usize = 32;
+
+/// The most uniforms a shader with a param block of its own can expose: a
+/// surface (its material's block), a screen pass and a UI face. A uniform is
+/// one 16-byte lane, and the block is sized to the shader, so the cost is the
+/// shader's own: at the cap, with every texture slot's tiling, the most array
+/// elements and the water's swell, a block is 7,024 bytes, under half the
+/// 16 KiB a uniform binding is guaranteed even in a browser (WebGL2's floor;
+/// 64 KiB elsewhere). It was 32, which a surface with a few dozen knobs ran
+/// into; a longer list of like values is a uniform array.
+pub const MAX_UNIFORMS: usize = 128;
+
+/// The most uniforms a sky or a distance-field shader can expose. Theirs
+/// ride the raymarch pass's shared globals rather than a block of their own,
+/// so they did not grow with [`MAX_UNIFORMS`].
+pub const MAX_GLOBAL_UNIFORMS: usize = 32;
+
+/// One uniform too many: the count, and the first that does not fit, at the
+/// line that declares it rather than at the top of the file.
+fn uniform_cap(ir: &ShaderIr, max: usize) -> Result<(), TranspileError> {
+    let Some(first) = ir.uniforms.get(max) else { return Ok(()) };
+    Err(TranspileError::new(
+        format!(
+            "a shader can expose at most {max} uniforms, and this one declares {}: `{}` is the first past the limit \
+             (a list of like values fits in one uniform array, such as `uniform lights: vec4[8]`)",
+            ir.uniforms.len(),
+            first.name
+        ),
+        ir.decl_span(&first.name),
+    ))
+}
 
 /// A fragment-stage shader compiled to a WGSL chunk, ready for the renderer.
 #[derive(Clone, Debug)]
@@ -43,6 +72,10 @@ pub struct CompiledFragment {
     /// The shader's exposed uniforms, in param-block slot order (one vec4
     /// slot each — see [`param_block_size`]).
     pub uniforms: Vec<ir::Uniform>,
+    /// Uniform arrays, in param-block order: after the uniforms and the
+    /// texture slots' tiling lanes, one vec4 per element. A script fills them
+    /// (`node:setShaderParam(name, { … })`); an array nobody filled is zeros.
+    pub arrays: Vec<ir::UniformArray>,
     /// Texture slot names, in group(3) binding order (binding 1+2i / 2+2i).
     pub textures: Vec<String>,
     /// Each slot's default image path, aligned with [`Self::textures`] — what
@@ -82,13 +115,22 @@ pub struct TilingPack {
     pub b: [f32; 4],
 }
 
+/// vec4 lanes a fragment param block holds ahead of its swell: one per
+/// uniform, two per texture slot's tiling, one per array element (never
+/// zero, so an empty block still binds 16 bytes). A shader without arrays
+/// lays its block out exactly as it did before there were any.
+fn fragment_lanes(uniforms: usize, textures: usize, arrays: &[ir::UniformArray]) -> usize {
+    (uniforms + 2 * textures + arrays.iter().map(|a| a.len as usize).sum::<usize>()).max(1)
+}
+
 impl CompiledFragment {
-    /// Size in bytes of the group(3) params UBO: one vec4 slot per uniform +
-    /// two per texture slot's tiling (never zero — an empty block still binds
-    /// a 16-byte buffer).
+    /// Size in bytes of the group(3) params UBO: one vec4 slot per uniform,
+    /// two per texture slot's tiling, one per array element, and the swell's
+    /// lanes for a shader that reads it (never zero — an empty block still
+    /// binds a 16-byte buffer).
     pub fn param_block_size(&self) -> u64 {
         let swell = if self.swell_offset.is_some() { SWELL_LANES } else { 0 };
-        (((self.uniforms.len() + 2 * self.textures.len()).max(1) + swell) * 16) as u64
+        ((fragment_lanes(self.uniforms.len(), self.textures.len(), &self.arrays) + swell) * 16) as u64
     }
 
     /// Write the water's swell into packed param-block bytes: `lanes` is
@@ -108,10 +150,23 @@ impl CompiledFragment {
 
     /// Pack this shader's uniform values (material overrides where given,
     /// declared defaults otherwise) + per-slot tiling into param-block bytes.
+    /// Every array element is zero: see [`Self::pack_params_with`].
     pub fn pack_params(
         &self,
         overrides: &dyn Fn(&str) -> Option<[f32; 4]>,
         tiling: &dyn Fn(&str) -> Option<TilingPack>,
+    ) -> Vec<u8> {
+        self.pack_params_with(overrides, tiling, &|_| None)
+    }
+
+    /// [`Self::pack_params`], with the uniform arrays a script filled.
+    /// `arrays(name)` is that array's elements in order; elements it does not
+    /// reach are zero and elements past the declared length are dropped.
+    pub fn pack_params_with<'a>(
+        &self,
+        overrides: &dyn Fn(&str) -> Option<[f32; 4]>,
+        tiling: &dyn Fn(&str) -> Option<TilingPack>,
+        arrays: &dyn Fn(&str) -> Option<&'a [[f32; 4]]>,
     ) -> Vec<u8> {
         let mut out = vec![0u8; self.param_block_size() as usize];
         let mut write = |slot: usize, v: [f32; 4]| {
@@ -127,6 +182,15 @@ impl CompiledFragment {
             let t = tiling(name).unwrap_or_default();
             write(self.uniforms.len() + 2 * i, t.a);
             write(self.uniforms.len() + 2 * i + 1, t.b);
+        }
+        let mut base = self.uniforms.len() + 2 * self.textures.len();
+        for a in &self.arrays {
+            if let Some(vals) = arrays(&a.name) {
+                for (i, v) in vals.iter().take(a.len as usize).enumerate() {
+                    write(base + i, *v);
+                }
+            }
+            base += a.len as usize;
         }
         out
     }
@@ -152,18 +216,13 @@ pub fn transpile_fragment(ir: &ShaderIr, ck: &Checked) -> Result<CompiledFragmen
             Span::default(),
         ));
     }
-    if ir.uniforms.len() > MAX_UNIFORMS {
-        return Err(TranspileError::new(
-            format!("a shader can expose at most {MAX_UNIFORMS} uniforms"),
-            Span::default(),
-        ));
-    }
+    uniform_cap(ir, MAX_UNIFORMS)?;
 
     let mut w = Writer::new(ir, ck, EmitCtx::Fragment);
 
     w.line(format!("// generated from shader `{}` — edit the .flsl, not this", ir.name), None);
     w.line("struct FlslParams {".into(), None);
-    if ir.uniforms.is_empty() && ir.textures.is_empty() {
+    if ir.uniforms.is_empty() && ir.textures.is_empty() && ir.arrays.is_empty() {
         w.line("    _pad: vec4<f32>,".into(), None);
     }
     for (i, u) in ir.uniforms.iter().enumerate() {
@@ -172,6 +231,9 @@ pub fn transpile_fragment(ir: &ShaderIr, ck: &Checked) -> Result<CompiledFragmen
     for (i, name) in ir.textures.iter().enumerate() {
         w.line(format!("    t{i}a: vec4<f32>, // {name} tiling: count.xy, offset.xy"), None);
         w.line(format!("    t{i}b: vec4<f32>, // {name} tiling: mode, rot, scale, blend"), None);
+    }
+    for (i, a) in ir.arrays.iter().enumerate() {
+        w.line(format!("    a{i}: array<vec4<f32>, {}>, // {}", a.len, a.name), None);
     }
     let swell = reads_swell(ir);
     if swell {
@@ -233,6 +295,7 @@ pub fn transpile_fragment(ir: &ShaderIr, ck: &Checked) -> Result<CompiledFragmen
         blend: ir.blend,
         chunk: w.out,
         uniforms: ir.uniforms.clone(),
+        arrays: ir.arrays.clone(),
         textures: ir.textures.clone(),
         texture_defaults: ir
             .textures
@@ -242,7 +305,7 @@ pub fn transpile_fragment(ir: &ShaderIr, ck: &Checked) -> Result<CompiledFragmen
         texture_data: ir.textures.iter().map(|t| ir.texture_data.contains(t)).collect(),
         line_map: w.line_map,
         displaced,
-        swell_offset: swell.then(|| (ir.uniforms.len() + 2 * ir.textures.len()).max(1) * 16),
+        swell_offset: swell.then(|| fragment_lanes(ir.uniforms.len(), ir.textures.len(), &ir.arrays) * 16),
     })
 }
 
@@ -674,8 +737,14 @@ impl<'a> Writer<'a> {
                 }
             }
             ExprKind::Index(a, i) => {
-                if !matches!(self.ctx, EmitCtx::Post) {
-                    return Err(TranspileError::new("uniform arrays are for screen shaders (`stage post`)", e.span));
+                // The stages whose param block is the shader's own (`P`): a
+                // surface, in both its stages, and a screen pass. A preview
+                // binds its knobs at `P` too.
+                if !matches!(self.ctx, EmitCtx::Post | EmitCtx::Fragment | EmitCtx::Vertex) {
+                    return Err(TranspileError::new(
+                        "uniform arrays are for surface and screen shaders (`stage fragment`, `stage post`)",
+                        e.span,
+                    ));
                 }
                 let arr = &self.ir.arrays[*a];
                 let access = match arr.ty {
@@ -1028,12 +1097,7 @@ pub fn transpile_sdf(ir: &ShaderIr, ck: &Checked, slot: usize) -> Result<Compile
             Span::default(),
         ));
     }
-    if ir.uniforms.len() > MAX_UNIFORMS {
-        return Err(TranspileError::new(
-            format!("a shader can expose at most {MAX_UNIFORMS} uniforms"),
-            Span::default(),
-        ));
-    }
+    uniform_cap(ir, MAX_GLOBAL_UNIFORMS)?;
 
     let mut w = Writer::new(ir, ck, EmitCtx::Sdf { slot });
     let lets = |w: &mut Writer| -> Result<(), TranspileError> {
@@ -1101,12 +1165,7 @@ pub fn transpile_sky(ir: &ShaderIr, ck: &Checked) -> Result<CompiledSky, Transpi
             Span::default(),
         ));
     }
-    if ir.uniforms.len() > MAX_UNIFORMS {
-        return Err(TranspileError::new(
-            format!("a shader can expose at most {MAX_UNIFORMS} uniforms"),
-            Span::default(),
-        ));
-    }
+    uniform_cap(ir, MAX_GLOBAL_UNIFORMS)?;
     let mut w = Writer::new(ir, ck, EmitCtx::Sky);
     w.line("fn flsl_sky(dir: vec3<f32>, t: f32) -> vec3<f32> {".into(), None);
     for (i, (name, root)) in ir.lets.iter().enumerate() {
@@ -1172,12 +1231,7 @@ pub fn transpile_ui(ir: &ShaderIr, ck: &Checked) -> Result<CompiledUi, Transpile
             Span::default(),
         ));
     }
-    if ir.uniforms.len() > MAX_UNIFORMS {
-        return Err(TranspileError::new(
-            format!("a shader can expose at most {MAX_UNIFORMS} uniforms"),
-            Span::default(),
-        ));
-    }
+    uniform_cap(ir, MAX_UNIFORMS)?;
 
     let mut w = Writer::new(ir, ck, EmitCtx::Ui);
     w.line(format!("// generated from shader `{}` — edit the .flsl, not this", ir.name), None);
@@ -1352,12 +1406,7 @@ pub fn transpile_post(ir: &ShaderIr, ck: &Checked) -> Result<CompiledPost, Trans
             Span::default(),
         ));
     }
-    if ir.uniforms.len() > MAX_UNIFORMS {
-        return Err(TranspileError::new(
-            format!("a shader can expose at most {MAX_UNIFORMS} uniforms"),
-            Span::default(),
-        ));
-    }
+    uniform_cap(ir, MAX_UNIFORMS)?;
 
     let mut w = Writer::new(ir, ck, EmitCtx::Post);
     w.line(format!("// generated from shader `{}` — edit the .flsl, not this", ir.name), None);

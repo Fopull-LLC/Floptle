@@ -806,9 +806,107 @@ mod screen_pass_tests {
             let err = crate::compile_post(&src).expect_err(body);
             assert!(err.contains(says), "{body}: {err}");
         }
-        let err = crate::compile_fragment("shader s {\n  stage fragment\n  uniform a: vec4[4]\n  output color = a[0]\n}\n")
-            .expect_err("arrays are for screen shaders");
-        assert!(err.contains("screen shaders"), "{err}");
+        // A sky reads its knobs out of the engine's shared globals: no room
+        // for a list, and said at the line that declares one.
+        let err = crate::compile_sky("shader s {\n  stage sky\n  uniform a: vec4[4]\n  output color = a[0].rgb\n}\n")
+            .expect_err("arrays are for surface and screen shaders");
+        assert!(err.starts_with("3:11:") && err.contains("surface and screen shaders"), "{err}");
+    }
+
+    /// **A surface shader reads a list a script fills, as a screen shader
+    /// does.** The same syntax: `uniform lights: vec4[4]` is four elements
+    /// after the uniforms and the texture slots' tiling, ahead of the water's
+    /// swell, and `lights[i]` reads one, rounded down and held in range, in
+    /// the pixel stage and in an `output offset`. naga accepts the module.
+    #[test]
+    fn a_surface_shader_reads_a_uniform_array() {
+        let src = "shader lamps {\n  stage fragment\n  uniform gain: float = 2\n  uniform lights: vec4[4]\n  \
+                   uniform levels: float[3]\n  texture ramp\n  \
+                   let near = lights[0].xyz - lights[uv.x * 4].xyz\n  \
+                   output color = sample(ramp, uv).rgb * levels[2] * gain + near + waterSwell(objectPos)\n  \
+                   output offset = normal * levels[0]\n}\n";
+        let c = crate::compile_fragment(src).expect("a surface shader may declare arrays");
+        assert_eq!(c.arrays.len(), 2);
+        assert!(c.chunk.contains("a0: array<vec4<f32>, 4>"), "{}", c.chunk);
+        assert!(c.chunk.contains("P.a0[u32(clamp((in.uv.x * 4.0), 0.0, 3.0))].xyz"), "{}", c.chunk);
+        assert!(c.chunk.contains("P.a1[u32(clamp(0.0, 0.0, 2.0))].x"), "the offset reads it per vertex: {}", c.chunk);
+        // The headless prelude has no vertex stage; the pixel half is checked
+        // here, and the render tests build the whole pipeline.
+        let pixel = crate::compile_fragment(&src.replace("  output offset = normal * levels[0]\n", "")).expect("compiles");
+        crate::transpile::validate(crate::transpile::TEST_PRELUDE, &pixel.chunk)
+            .unwrap_or_else(|e| panic!("naga rejects: {}\n{}", e.message, pixel.chunk));
+
+        // One uniform, two tiling lanes, four lights, three levels, then the swell.
+        let lanes = 1 + 2 + 4 + 3;
+        assert_eq!(c.swell_offset, Some(lanes * 16), "the swell follows the arrays");
+        assert_eq!(c.param_block_size(), ((lanes + crate::transpile::SWELL_LANES) * 16) as u64);
+        let lights = [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]];
+        let levels = [[9.0, 0.0, 0.0, 0.0]; 5];
+        let p: Vec<f32> = c
+            .pack_params_with(&|_| None, &|_| None, &|name| match name {
+                "lights" => Some(&lights[..]),
+                "levels" => Some(&levels[..]),
+                _ => None,
+            })
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(p[0], 2.0, "the uniform first");
+        assert_eq!(&p[12..20], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], "the lights after the tiling lanes");
+        assert!(p[20..28].iter().all(|v| *v == 0.0), "elements nobody wrote are zero");
+        assert_eq!(&p[28..40], &[9.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0], "a longer list is cut");
+        assert!(p[40..].iter().all(|v| *v == 0.0), "the swell's lanes are the swell's");
+        // Without a list, the arrays read zero and the rest packs as before.
+        assert_eq!(c.pack_params(&|_| None, &|_| None), c.pack_params_with(&|_| None, &|_| None, &|_| None));
+
+        // The text round-trips, so a graph edit (which re-prints) keeps it.
+        let ir = crate::parse(src).expect("parses");
+        let printed = crate::print(&ir);
+        assert!(crate::parse(&printed).expect("re-parses").same_shader(&ir), "{printed}");
+        // And the graph's preview builds with it.
+        let ck = crate::ir::check(&ir).expect("checks");
+        let targets: Vec<_> = crate::preview::preview_targets(&ir, &crate::graph::build_view(&ir, Some(&ck)))
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        let pv = crate::preview::transpile_preview(&ir, &ck, &targets).expect("the preview builds");
+        assert!(pv.wgsl.contains("a0: array<vec4<f32>, 4>"), "{}", pv.wgsl);
+
+        // The example docs/subsystems/shaders.md gives.
+        let doc = "shader lamps {\n  stage fragment\n  uniform lights: vec4[4]\n  \
+                   let d0 = length(worldPos - lights[0].xyz) / lights[0].w\n  \
+                   let d1 = length(worldPos - lights[1].xyz) / lights[1].w\n  \
+                   output color = litSurface(vec3(0.8), normal) + vec3(1.0, 0.8, 0.5) * saturate(1 - min(d0, d1))\n}\n";
+        let c = crate::compile_fragment(doc).expect("the documented example compiles");
+        crate::transpile::validate(crate::transpile::TEST_PRELUDE, &c.chunk)
+            .unwrap_or_else(|e| panic!("naga rejects the documented example: {}", e.message));
+    }
+
+    /// **A surface shader can expose many more uniforms than it could, and
+    /// one too many is said where it is.** 128 compile, as 32 did; the 129th
+    /// is an error naming the count and the one past the limit, at the line
+    /// that declares it, not at 1:1. A shader without arrays lays its block
+    /// out exactly as before: one lane a uniform, then the tiling.
+    #[test]
+    fn a_surface_shader_exposes_up_to_128_uniforms_and_the_next_is_named_at_its_line() {
+        let knobs = |n: usize| -> String { (0..n).map(|i| format!("  uniform k{i}: float = {i}\n")).collect() };
+        let shader = |n: usize| format!("shader many {{\n  stage fragment\n{}  output color = vec3(k0, k1, k{})\n}}\n", knobs(n), n - 1);
+        let c = crate::compile_fragment(&shader(128)).expect("128 uniforms compile");
+        assert_eq!(c.param_block_size(), 128 * 16);
+        crate::transpile::validate(crate::transpile::TEST_PRELUDE, &c.chunk)
+            .unwrap_or_else(|e| panic!("naga rejects: {}", e.message));
+        let p = c.pack_params(&|_| None, &|_| None);
+        assert_eq!(f32::from_le_bytes(p[127 * 16..127 * 16 + 4].try_into().unwrap()), 127.0);
+
+        let err = crate::compile_fragment(&shader(129)).expect_err("129 is one too many");
+        // `uniform k128` is on line 2 + 129 = 131; its name starts at column 11.
+        assert!(err.starts_with("131:11:"), "not placed at the 129th uniform: {err}");
+        assert!(err.contains("at most 128 uniforms") && err.contains("declares 129") && err.contains("`k128`"), "{err}");
+        // The other stages with a block of their own take as many.
+        let post = format!("shader many {{\n  stage post\n{}  output color = vec3(k0)\n}}\n", knobs(128));
+        crate::compile_post(&post).expect("a screen shader takes 128 too");
     }
 
     /// `sceneWaterDepth()` is a screen op: a number, with nothing to pass it.

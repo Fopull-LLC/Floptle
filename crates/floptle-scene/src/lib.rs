@@ -4292,6 +4292,11 @@ pub struct MaterialDoc {
     pub shader: Option<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub shader_params: std::collections::BTreeMap<String, [f32; 4]>,
+    /// Uniform arrays by name. Usually a script's to fill, and saved only
+    /// when the material holds some, so a material without any writes the
+    /// same file it always did.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shader_arrays: std::collections::BTreeMap<String, Vec<[f32; 4]>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub shader_textures: std::collections::BTreeMap<String, String>,
     /// The base texture's tiling block + per-shader-slot tiling (proposal §8).
@@ -4703,6 +4708,7 @@ impl MaterialDoc {
             alpha: self.alpha,
             shader: self.shader.clone(),
             shader_params: self.shader_params.clone(),
+            shader_arrays: self.shader_arrays.clone(),
             shader_textures: self.shader_textures.clone(),
             tiling: self.tiling.map(TilingDoc::to_tiling),
             shader_tiling: self
@@ -4763,6 +4769,7 @@ impl MaterialDoc {
             alpha: m.alpha,
             shader: m.shader.clone(),
             shader_params: m.shader_params.clone(),
+            shader_arrays: m.shader_arrays.clone(),
             shader_textures: m.shader_textures.clone(),
             tiling: m.tiling.map(TilingDoc::from_tiling),
             shader_tiling: m

@@ -371,9 +371,10 @@ impl Editor {
         let plan_of = |cache: &FlslCache, e: Entity, m: &Material| -> Option<MaterialPlan> {
             let rel = m.shader.as_deref().unwrap_or_default();
             let (compiled, shader) = cache.get(rel).and_then(|en| en.compiled.as_ref())?;
-            let mut params = compiled.pack_params(
+            let mut params = compiled.pack_params_with(
                 &|name| m.shader_params.get(name).copied(),
                 &|slot| m.shader_tiling.get(slot).map(tiling_pack),
+                &|name| m.shader_arrays.get(name).map(Vec::as_slice),
             );
             // A shader that reads the water's swell takes it from the water
             // its node lies on.

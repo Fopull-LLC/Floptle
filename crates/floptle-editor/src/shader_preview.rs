@@ -347,9 +347,14 @@ impl ShaderGraphPreview {
         gpu.queue.write_buffer(&bufs.pv, 0, &f32_bytes(&pv));
         // P: knob defaults + neutral tiling (fragment + sky stages both read it).
         if matches!(compiled.stage, Stage::Fragment | Stage::Sky | Stage::Ui) {
-            let mut p = [0f32; 128];
-            for (i, u) in compiled.uniforms.iter().enumerate().take(16) {
-                p[i * 4..i * 4 + 4].copy_from_slice(&u.default);
+            // Sized for the most a block can hold, so a shader with many
+            // knobs or arrays binds as one with few does (it was 32 lanes, a
+            // block of 33 failed validation and the preview went blank).
+            let mut p = vec![0f32; (floptle_shader::preview::PREVIEW_PARAM_BYTES / 4) as usize];
+            for (i, u) in compiled.uniforms.iter().enumerate() {
+                if let Some(lanes) = p.get_mut(i * 4..i * 4 + 4) {
+                    lanes.copy_from_slice(&u.default);
+                }
             }
             // Each slot's two tiling lanes follow the knobs (the generated
             // `t{i}a`/`t{i}b` fields). All-zero is not neutral: it reads as a
@@ -357,7 +362,7 @@ impl ShaderGraphPreview {
             // turns any sampleTriplanar preview into noise. Spell out the
             // identity transform instead: no rotation (mode 0), one tile,
             // world-unit triplanar scale, the usual axis blend.
-            let base = compiled.uniforms.len().min(16);
+            let base = compiled.uniforms.len();
             for i in 0..compiled.textures.len().min(8) {
                 let a = (base + 2 * i) * 4;
                 let b = a + 4;
@@ -425,7 +430,7 @@ impl ShaderGraphPreview {
                 g: mk("pv-g", 640),
                 globals: mk("pv-globals", 1056),
                 pv: mk("pv-pv", 1040),
-                p: mk("pv-p", 512),
+                p: mk("pv-p", floptle_shader::preview::PREVIEW_PARAM_BYTES),
             });
         }
         if self.checker.is_none() {

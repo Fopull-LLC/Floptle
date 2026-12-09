@@ -346,8 +346,9 @@ post:setShaderParam("waterfx.bodies", { {x, y, z, r}, {x2, y2, z2, r2} })
   list of numbers for a `float[n]`, or a list of `{x, y, z, w}` lists; lanes
   and elements it leaves out are zero. Writing it every frame is one uniform
   buffer write; nothing is rebuilt.
-- Arrays are for screen shaders only. A surface shader takes per-object data
-  through its uniforms and `vertexColor`.
+- A surface shader declares arrays the same way, filled with the same call on
+  the node or one of its parts ([`./shaders.md`](./shaders.md), §5). A sky or
+  a distance-field shader cannot.
 
 ### An underwater pass of your own
 
