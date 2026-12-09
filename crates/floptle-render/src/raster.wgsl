@@ -1041,6 +1041,23 @@ fn probe_radiance(i: u32, p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
         * max(G.probe_pos[i].w, 0.0);
 }
 
+// How much of the sky a reflection toward `r` from `p` can see, where the
+// scene's sky cache is on: the same cells `skyOcclusion` reads, taken as a
+// cone of open sky and tested against the reflection's own cone
+// (`sky_specular_visibility`), so the ground beside a reflection of the
+// horizon does not dim it. 1 where the cache is off or holds nothing there.
+//
+// **Why.** The sky picture has no idea what stands between a surface and the
+// sky. A wheel hub under a truck body reflected the whole bright sky as if it
+// stood in the open, and on a world whose ambient is near black, that pale
+// sheen was most of what a painted surface in shade showed: paint read washed
+// out at home and right on an airless moon. Only the baked answer is read
+// (eight cells, no march), so it costs next to nothing; a vehicle that parks
+// is baked in after half a second.
+fn env_sky_visibility(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, rough: f32) -> f32 {
+    return sky_specular_visibility(p, n, r, rough);
+}
+
 // The environment this surface sits in: the probes whose rooms it stands in,
 // and the sky for whatever is left over.
 //
@@ -1048,8 +1065,10 @@ fn probe_radiance(i: u32, p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
 // answer entirely — a sealed room lit by daylight through its own ceiling — and
 // outdoors there are no probes, so the weights sum to zero and this returns the
 // sky exactly as it did before probes existed.
-fn env_radiance_probed(p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
-    let sky = env_radiance(r, rough);
+fn env_radiance_probed(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
+    // The sky alone is dimmed by what blocks it: a probe already captured its
+    // room as it is.
+    let sky = env_radiance(r, rough) * env_sky_visibility(p, n, r, rough);
     let dims = textureDimensions(probe_tex, 0);
     let count = min(u32(G.probe_meta.x), 4u);
     if (count == 0u || dims.x <= 1u || dims.y <= 1u) {
@@ -1074,12 +1093,33 @@ fn env_radiance_probed(p: vec3<f32>, r: vec3<f32>, rough: f32) -> vec3<f32> {
     return mix(sky, acc / wsum, min(wsum, 1.0));
 }
 
-fn env_specular(p: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, rough: f32, pix: vec2<u32>) -> vec3<f32> {
+// Specular occlusion from an ambient-occlusion value (Lagarde & de Rousiers,
+// "Moving Frostbite to PBR"): how much of a reflection's lobe a crevice of
+// this AO lets out. Grazing and rough lobes are damped hardest, as their wide
+// cone meets more of what is around them; a mirror seen head-on keeps most.
+fn specular_occlusion(ndv: f32, ao: f32, rough: f32) -> f32 {
+    return clamp(pow(ndv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+}
+
+// The environment's reflection: the screen where the march finds it, the
+// probes or the sky where it does not. `ao` is the material's AO map (1 for
+// none). It damps what the reflection could not see past a crease, as it damps
+// the ambient: before, a panel's baked crevices shaded its diffuse and left its
+// sheen untouched. A screen-space hit is not damped: it is what is really there.
+//
+// `geo_n` is the surface's own normal, before any normal map. A strong map
+// tilts the normal far enough that the reflection points back THROUGH the
+// surface, into the sky below the horizon or the inside of the object, which
+// it cannot see. Such a reflection fades out (horizon occlusion, as Filament
+// does it): `1 + r·geo_n`, squared. An unmapped surface always reflects in
+// front of itself, so it reads exactly as before.
+fn env_specular(p: vec3<f32>, n: vec3<f32>, geo_n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, rough: f32, pix: vec2<u32>, ao: f32) -> vec3<f32> {
     let r = reflect(-v, n);
-    let sky = env_radiance_probed(p, r, rough);
-    let s = ssr_trace(p, n, r, rough, pix);
-    let radiance = mix(sky, s.color, s.hit);
     let ndv = max(dot(n, v), 1e-4);
+    let sky = env_radiance_probed(p, n, r, rough) * specular_occlusion(ndv, ao, rough);
+    let s = ssr_trace(p, n, r, rough, pix);
+    let horizon = clamp(1.0 + dot(r, geo_n), 0.0, 1.0);
+    let radiance = mix(sky, s.color, s.hit) * (horizon * horizon);
     return radiance * env_brdf(f0, rough, ndv);
 }
 
@@ -2971,8 +3011,8 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // covered in grey smudges.
     // The baked bounce, where a light probe volume covers this fragment; the
     // scene's flat ambient where none does.
-    let ambient = gi_ambient(in.view_pos, n, g.ambient.rgb)
-        * select(in.params.w * mix(1.0, ao_s, clamp(ext.ostr, 0.0, 1.0)), t_rim.w * t_pbr.z, terrain_surfaced);
+    let ao_mat = select(mix(1.0, ao_s, clamp(ext.ostr, 0.0, 1.0)), t_pbr.z, terrain_surfaced);
+    let ambient = gi_ambient(in.view_pos, n, g.ambient.rgb) * select(in.params.w, t_rim.w, terrain_surfaced) * ao_mat;
 
     // RETRO — per-vertex (Gouraud) lighting: use what `vs` interpolated and stop.
     // No shadow march, no SDF AO, no normal map; see `VsOut.vlit`.
@@ -3019,7 +3059,7 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
         // wall, floor and ceiling pixel it had.
         let refl = ext.reflect * gi_only_gate();
         if (refl > 0.0) {
-            lit += env_specular(in.view_pos, n, v, f0, rough, pix) * refl;
+            lit += env_specular(in.view_pos, n, geo_n, v, f0, rough, pix, ao_mat) * refl;
         }
         // …and what comes through from behind. Weighted by what the surface did
         // NOT reflect: a pane seen face-on is mostly window, the same pane seen
@@ -3100,8 +3140,8 @@ fn surface_pbr(in: VsOut, front: bool, albedo: vec3<f32>, normal: vec3<f32>) -> 
     let v = normalize(-in.view_pos);
     let pix = vec2<u32>(u32(in.clip.x), u32(in.clip.y));
     let occ = scene_ao(in.view_pos, n);
-    let ambient =
-        gi_ambient(in.view_pos, n, g.ambient.rgb) * in.params.w * mix(1.0, ao_s, clamp(ext.ostr, 0.0, 1.0));
+    let ao_mat = mix(1.0, ao_s, clamp(ext.ostr, 0.0, 1.0));
+    let ambient = gi_ambient(in.view_pos, n, g.ambient.rgb) * in.params.w * ao_mat;
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
     let diffuse_albedo = albedo * (1.0 - metal);
     let kl = key_light_ggx(in.view_pos, n, v, f0, rough, pix);
@@ -3110,7 +3150,7 @@ fn surface_pbr(in: VsOut, front: bool, albedo: vec3<f32>, normal: vec3<f32>) -> 
     lit += diffuse_albedo * pl.diffuse + pl.spec;
     let refl = ext.reflect * gi_only_gate();
     if (refl > 0.0) {
-        lit += env_specular(in.view_pos, n, v, f0, rough, pix) * refl;
+        lit += env_specular(in.view_pos, n, geo_n, v, f0, rough, pix, ao_mat) * refl;
     }
     let rim_f = pow(1.0 - max(dot(n, v), 0.0), 2.0) * in.params.y;
     lit += in.rim.rgb * rim_f;

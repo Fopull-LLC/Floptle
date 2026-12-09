@@ -144,3 +144,160 @@ fn a_gltfs_own_maps_draw_like_the_same_maps_set_by_hand() {
     let corner = at(&file, 64, 64);
     assert!(corner[0] > corner[1].saturating_add(60), "no red glow where the emissive map has it: {corner:?}");
 }
+
+/// **A material's AO map shades its reflection, not only its ambient.** Lit by
+/// the sky alone (no sun, no ambient), a rough painted panel shows nothing but
+/// its reflection. Its AO map is full in the top half and 70/255 in the bottom
+/// half. Before, the map multiplied only the ambient, which is zero here, so
+/// both halves reflected the whole bright sky alike: a crease or a shaded
+/// recess wore the open sky's sheen, the "washed-out paint" of Solar's home
+/// world. Now the occluded half reflects less.
+#[test]
+fn an_ao_map_damps_the_sky_reflection() {
+    let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("floptle-ao-reflection-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_maps(&dir);
+    write_gltf(&dir);
+    ed.project_root = dir.clone();
+    assert!(ed.import_model("models/panel.gltf"), "the fixture model did not import");
+    let panel = ed.world.spawn();
+    ed.world.insert(panel, Transform::IDENTITY);
+    ed.world.insert(panel, Matter::Mesh { asset_path: "models/panel.gltf".into() });
+    let mut om = std::collections::BTreeMap::new();
+    om.insert(
+        "Hull".to_string(),
+        floptle_core::Material {
+            shading: floptle_core::Shading::Physical,
+            color: [0.8, 0.8, 0.8],
+            metallic: 0.0,
+            roughness: 0.5,
+            ao_map: Some("textures/ao.png".into()),
+            ..Default::default()
+        },
+    );
+    ed.world.insert(panel, floptle_core::ObjectMaterials(om));
+    // No sun and no ambient: the sky's reflection is the only light.
+    let sun = ed.world.spawn();
+    ed.world.insert(sun, Transform::IDENTITY);
+    ed.world.insert(sun, floptle_core::Light { intensity: 0.0, ambient: [0.0; 3], ..Default::default() });
+    let sky = ed.world.spawn();
+    ed.world.insert(sky, Transform::IDENTITY);
+    ed.world.insert(
+        sky,
+        Matter::Skybox { color: [0.9, 0.95, 1.0], size: 500.0, texture: None, tint: [1.0; 3], shader: None, shader_params: Default::default() },
+    );
+    // Seen at a slant, where a reflection is strongest.
+    let cam = RenderCamera::new(
+        DVec3::new(0.0, 0.0, 2.6),
+        Quat::from_rotation_y(0.0),
+        Projection::of_camera(1.0, false, 6.0, 0.05, 1000.0),
+    );
+    let _ = crate::shot::render_frame_pixels(&mut ed, &cam, None, 96, 96, !0, false);
+    let Some(px) = crate::shot::render_frame_pixels(&mut ed, &cam, None, 96, 96, !0, false) else { return };
+    if let Ok(out) = std::env::var("IMPORTED_MAPS_PNG") {
+        let _ = image::RgbaImage::from_raw(96, 96, px.clone()).map(|im| im.save(format!("{out}_ao_reflection.png")));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // The panel fills the middle of the frame; its texture's top rows (full AO)
+    // are the upper half on screen.
+    let mean = |y0: u32, y1: u32| {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in y0..y1 {
+            for x in 36..60u32 {
+                let i = ((y * 96 + x) * 4) as usize;
+                sum += px[i] as f64 + px[i + 1] as f64 + px[i + 2] as f64;
+                n += 3.0;
+            }
+        }
+        sum / n
+    };
+    let (open, creased) = (mean(30, 44), mean(52, 66));
+    assert!(open > 4.0, "the fixture: the panel reflects no sky at all ({open:.1})");
+    assert!(
+        creased < open * 0.85,
+        "the AO map's occluded half reflected {creased:.1} against {open:.1} for the open half: the map leaves the reflection untouched"
+    );
+}
+
+
+/// **A normal map cannot make a surface reflect through itself.** Tilted far
+/// enough, a mapped normal reflects the view back behind the panel, into a sky
+/// the panel cannot see. A mirror-white metal panel, seen head-on under a
+/// bright sky with no other light: its map's left half leans 64 degrees, so
+/// the reflection points behind the surface, and its right half leans 20, so
+/// the reflection stays in front. Before, the two halves reflected the sky
+/// alike.
+#[test]
+fn a_normal_map_cannot_reflect_through_its_own_surface() {
+    let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("floptle-horizon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    write_maps(&dir);
+    write_gltf(&dir);
+    let enc = |n: [f32; 3]| {
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        n.map(|c| ((c / l * 0.5 + 0.5) * 255.0).round() as u8)
+    };
+    let (steep, gentle) = (enc([0.9, 0.0, 0.44]), enc([0.34, 0.0, 0.94]));
+    let mut im = image::RgbaImage::new(16, 16);
+    for (x, _, p) in im.enumerate_pixels_mut() {
+        let c = if x < 8 { steep } else { gentle };
+        *p = image::Rgba([c[0], c[1], c[2], 255]);
+    }
+    im.save(dir.join("textures/tilt.png")).unwrap();
+    ed.project_root = dir.clone();
+    assert!(ed.import_model("models/panel.gltf"), "the fixture model did not import");
+    let panel = ed.world.spawn();
+    ed.world.insert(panel, Transform::IDENTITY);
+    ed.world.insert(panel, Matter::Mesh { asset_path: "models/panel.gltf".into() });
+    let mut om = std::collections::BTreeMap::new();
+    om.insert(
+        "Hull".to_string(),
+        floptle_core::Material {
+            shading: floptle_core::Shading::Physical,
+            color: [1.0, 1.0, 1.0],
+            metallic: 1.0,
+            roughness: 0.1,
+            normal_map: Some("textures/tilt.png".into()),
+            ..Default::default()
+        },
+    );
+    ed.world.insert(panel, floptle_core::ObjectMaterials(om));
+    let sun = ed.world.spawn();
+    ed.world.insert(sun, Transform::IDENTITY);
+    ed.world.insert(sun, floptle_core::Light { intensity: 0.0, ambient: [0.0; 3], ..Default::default() });
+    let sky = ed.world.spawn();
+    ed.world.insert(sky, Transform::IDENTITY);
+    ed.world.insert(
+        sky,
+        Matter::Skybox { color: [0.9, 0.95, 1.0], size: 500.0, texture: None, tint: [1.0; 3], shader: None, shader_params: Default::default() },
+    );
+    let cam = RenderCamera::new(DVec3::new(0.0, 0.0, 2.6), Quat::IDENTITY, Projection::of_camera(1.0, false, 6.0, 0.05, 1000.0));
+    let _ = crate::shot::render_frame_pixels(&mut ed, &cam, None, 96, 96, !0, false);
+    let Some(px) = crate::shot::render_frame_pixels(&mut ed, &cam, None, 96, 96, !0, false) else { return };
+    if let Ok(out) = std::env::var("IMPORTED_MAPS_PNG") {
+        let _ = image::RgbaImage::from_raw(96, 96, px.clone()).map(|im| im.save(format!("{out}_horizon.png")));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    let mean = |x0: u32, x1: u32| {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in 30..66u32 {
+            for x in x0..x1 {
+                let i = ((y * 96 + x) * 4) as usize;
+                sum += px[i] as f64 + px[i + 1] as f64 + px[i + 2] as f64;
+                n += 3.0;
+            }
+        }
+        sum / n
+    };
+    let (left, right) = (mean(20, 42), mean(54, 76));
+    let (through, front) = (left.min(right), left.max(right));
+    assert!(front > 40.0, "the fixture: the panel's gentle half reflects no sky ({front:.1})");
+    assert!(
+        through < front * 0.75,
+        "the half whose map points the reflection behind the panel reflected {through:.1} against {front:.1} for the half that reflects in front"
+    );
+}

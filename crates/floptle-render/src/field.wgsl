@@ -2665,6 +2665,203 @@ fn sky_cached(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(1.0, 0.0);
 }
 
+// The cache's six axis answers round camera-relative `p`, the point pushed
+// off its surface along `n` as `sky_cached` pushes it: `pos` holds the
+// +x, +y, +z cones, `neg` the -x, -y, -z, each 0..1 and 1 for a lobe no
+// cell there could answer for; `served` is false where the cache holds
+// nothing for the point and the caller should leave the sky alone.
+struct SkyCube {
+    pos: vec3<f32>,
+    neg: vec3<f32>,
+    served: bool,
+};
+
+// Level `l`'s six lobes for `p` (`sky_cached_cube`), and how many cells in
+// from the window's usable edge the point is (in `edge`); `ok` false where
+// the window does not hold all eight filled cells round the point or too
+// few of them can answer.
+struct SkyCubeLevel {
+    pos: vec3<f32>,
+    neg: vec3<f32>,
+    edge: f32,
+    ok: bool,
+    // All eight filled and too few can answer: as `sky_cached`, stop here.
+    stop: bool,
+};
+
+fn skyc_level_cube(l: u32, p: vec3<f32>, n: vec3<f32>) -> SkyCubeLevel {
+    var out = SkyCubeLevel(vec3<f32>(1.0), vec3<f32>(1.0), 0.0, false, false);
+    let o = SKYC_LEVEL + l * SKYC_LEVEL_WORDS;
+    let cell = skyc_f(o + 3u);
+    let q = p + n * (0.25 * cell);
+    let u = (q - skyc_corner(l)) / cell - vec3<f32>(0.5);
+    let base = floor(u);
+    let top = f32(SKYC_DIMS) - 2.0;
+    if (any(base < vec3<f32>(0.0)) || any(base > vec3<f32>(top))) {
+        return out;
+    }
+    let lo = min(u, vec3<f32>(top + 1.0) - u);
+    out.edge = min(lo.x, min(lo.y, lo.z));
+    let f = u - base;
+    let b = vec3<u32>(base);
+    let m = skyc_mod(l);
+    let low = skyc_word(o + 7u);
+    let epoch = skyc_word(o + 8u);
+    var acc = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var wt = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    var filled = 0u;
+    var usable = 0.0;
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let corner = vec3<u32>(k & 1u, (k >> 1u) & 1u, (k >> 2u) & 1u);
+        let off = b + corner;
+        let c = skyc_cell(l, (off + m) % vec3<u32>(SKYC_DIMS));
+        if ((c.y & (1u << 24u)) == 0u || any(c.zw != skyc_place(low, epoch, off))) {
+            continue;
+        }
+        filled = filled + 1u;
+        if ((c.y & (2u << 24u)) == 0u) {
+            continue;
+        }
+        let t = mix(vec3<f32>(1.0) - f, f, vec3<f32>(corner));
+        let w = t.x * t.y * t.z;
+        usable = usable + w;
+        // +x, +y, +z, then -x, -y, -z. A lobe the cell could not answer for
+        // (`SKYC_UNSURE`) adds nothing to its axis.
+        var bytes = array<u32, 6>(
+            c.x & 255u, (c.x >> 16u) & 255u, c.y & 255u,
+            (c.x >> 8u) & 255u, (c.x >> 24u) & 255u, (c.y >> 8u) & 255u,
+        );
+        for (var i = 0u; i < 6u; i = i + 1u) {
+            if (bytes[i] != SKYC_UNSURE) {
+                acc[i] = acc[i] + w * f32(bytes[i]) / 254.0;
+                wt[i] = wt[i] + w;
+            }
+        }
+    }
+    if (filled < 8u || usable < 0.3) {
+        out.stop = filled == 8u;
+        return out;
+    }
+    var v = array<f32, 6>(1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    for (var i = 0u; i < 6u; i = i + 1u) {
+        if (wt[i] > 1e-4) {
+            v[i] = acc[i] / wt[i];
+        }
+    }
+    out.pos = vec3<f32>(v[0], v[1], v[2]);
+    out.neg = vec3<f32>(v[3], v[4], v[5]);
+    out.ok = true;
+    return out;
+}
+
+fn sky_cached_cube(p: vec3<f32>, n: vec3<f32>) -> SkyCube {
+    for (var l = 0u; l < SKYC_LEVELS; l = l + 1u) {
+        let r = skyc_level_cube(l, p, n);
+        if (r.stop) {
+            break;
+        }
+        if (!r.ok) {
+            continue;
+        }
+        if (r.edge < 2.0 && l + 1u < SKYC_LEVELS) {
+            let next = skyc_level_cube(l + 1u, p, n);
+            if (next.ok) {
+                let k = r.edge * 0.5;
+                return SkyCube(mix(next.pos, r.pos, k), mix(next.neg, r.neg, k), true);
+            }
+        }
+        return SkyCube(r.pos, r.neg, true);
+    }
+    return SkyCube(vec3<f32>(1.0), vec3<f32>(1.0), false);
+}
+
+// The share of a cone of half-angle acos(cos_s) that falls inside a cone of
+// half-angle acos(cos_v), their axes acos(cos_b) apart, over the first cone's
+// own size (Oat & Sander, "Ambient Aperture Lighting").
+fn caps_overlap(cos_v: f32, cos_s: f32, cos_b: f32) -> f32 {
+    let r1 = acos(clamp(cos_v, -1.0, 1.0));
+    let r2 = acos(clamp(cos_s, -1.0, 1.0));
+    let d = acos(clamp(cos_b, -1.0, 1.0));
+    var area = 0.0;
+    if (min(r1, r2) <= max(r1, r2) - d) {
+        area = 1.0 - max(cos_v, cos_s);
+    } else if (r1 + r2 > d) {
+        let delta = abs(r1 - r2);
+        let x = 1.0 - clamp((d - delta) / max(r1 + r2 - delta, 1e-4), 0.0, 1.0);
+        area = x * x * (3.0 - 2.0 * x) * (1.0 - max(cos_v, cos_s));
+    }
+    return clamp(area / max(1.0 - cos_s, 1e-5), 0.0, 1.0);
+}
+
+// The cache's six answers read along unit `d`, blended across the axes as
+// `skyc_lobes` blends them (an ambient cube).
+fn sky_cube_along(c: SkyCube, d: vec3<f32>) -> f32 {
+    return dot(d * d, select(c.neg, c.pos, d >= vec3<f32>(0.0)));
+}
+
+// How much of the sky a reflection toward `r` sees, from camera-relative `p`
+// on a surface facing `n` with roughness `rough`, out of the sky cache: 1
+// where the cache is off or holds nothing for the point.
+//
+// **Why not the cache's answer toward `r`.** Each cell answers for a wide,
+// cosine-weighted cone, a diffuse surface's view of the sky. A reflection's
+// lobe is far narrower. Toward the horizon over open flat ground, the cone
+// takes in the ground below the horizon: 20 degrees up read 0.77 where that
+// direction is wide open (0.95 along the ray), so a car door lost a quarter
+// of the horizon's bright band on every flat world.
+//
+// So where the open sky makes one cap, the six answers are read as that cap
+// (Jimenez et al., "Practical Real-Time Strategies for Accurate Indirect
+// Occlusion"): the way the open sky leans (each axis pair's difference) and
+// how much of it there is (their mean) make a cone of visible sky, and the
+// reflection's own cone, from its roughness, is tested against it. Open
+// ground gives the upper hemisphere, and a reflection above the horizon sees
+// all of it.
+//
+// Outside that cap and below its horizon is ground, which outdoors the sun
+// lights: those directions keep the sky picture's own lower half.
+//
+// A cap is only there if the sky is open along its own axis. Under a truck
+// body the ground below reads more closed than the body above, so the lean
+// points up, but up is closed too: the open sky is a ring round the edges,
+// which one cap cannot hold. There, and wherever the cover is all round,
+// the cache's answer toward `r` stands.
+fn sky_specular_visibility(p: vec3<f32>, n: vec3<f32>, r: vec3<f32>, rough: f32) -> f32 {
+    if (skyc_word(SKYC_ON) == 0u) {
+        return 1.0;
+    }
+    let c = sky_cached_cube(p, n);
+    if (!c.served) {
+        return 1.0;
+    }
+    let d = r / max(length(r), 1e-6);
+    let toward = sky_cube_along(c, d);
+    let lean = c.pos - c.neg;
+    let len = length(lean);
+    if (len < 1e-3) {
+        return toward;
+    }
+    let axis = lean / len;
+    let open = (c.pos.x + c.pos.y + c.pos.z + c.neg.x + c.neg.y + c.neg.z) / 6.0;
+    // The cone holding that share of the whole sphere.
+    let cos_v = clamp(1.0 - 2.0 * open, -1.0, 1.0);
+    // The reflection's cone: GGX alpha is roughness squared; never narrower
+    // than the cache's cells can tell apart.
+    let a = clamp(rough, 0.0, 1.0) * clamp(rough, 0.0, 1.0);
+    let cos_s = min(exp2(-3.32193 * a * a), 0.985);
+    let cone = caps_overlap(cos_v, cos_s, dot(axis, d));
+    // Below the open sky's horizon, under a cap that is really there, is the
+    // ground the sky lights. The sky picture's own lower half (a skybox's
+    // ground, the haze under a planet's horizon) stands in for it better than
+    // darkness does: a chrome ball on an open field lost a tenth of its lower
+    // half to black. Under cover the ground is in shade, and stays dark.
+    let ground = smoothstep(0.05, -0.25, dot(axis, d));
+    let trust = smoothstep(0.15, 0.5, len) * smoothstep(0.75, 0.95, sky_cube_along(c, axis));
+    // Never darker than the cache's own answer: the cap only opens up what
+    // the wide cone's blend hid.
+    return max(toward, mix(toward, max(cone, ground), trust));
+}
+
 // Level `l`'s answer for `p` facing `n` (`sky_cached`): (the answer, the
 // weight of the cells that held it, how many cells in from the window's
 // usable edge the point is). No weight where the window does not hold all
