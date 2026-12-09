@@ -213,6 +213,11 @@ pub fn transpile_fragment(ir: &ShaderIr, ck: &Checked) -> Result<CompiledFragmen
     // authored surface, so every custom material stays scene-coherent.
     w.line("@fragment".into(), None);
     w.line("fn fs_flsl(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {".into(), None);
+    // The scene's debug view (`app.setDebugView`) draws this surface's faces
+    // in place of its shader, as it does every other surface's.
+    w.line("    if (surface_debug_on()) {".into(), None);
+    w.line("        return surface_debug(in, front);".into(), None);
+    w.line("    }".into(), None);
     w.line("    let c = flsl_surface(in, front);".into(), None);
     w.line("    let pix = vec2<u32>(u32(in.clip.x), u32(in.clip.y));".into(), None);
     // The material's near fade cuts the same pixels here as in the depth
@@ -1577,6 +1582,8 @@ fn sky_visibility(p: vec3<f32>, n: vec3<f32>, flat_ambient: vec3<f32>) -> f32 { 
 fn sky_occlusion(p: vec3<f32>, n: vec3<f32>, reach: f32) -> f32 { return 1.0; }
 fn flsl_local_light(pos_rel: vec3<f32>, n: vec3<f32>, pix: vec2<u32>) -> vec3<f32> { return vec3<f32>(0.0); }
 fn surface_fade_cut(in: VsOut, pix: vec2<u32>) -> bool { return false; }
+fn surface_debug_on() -> bool { return false; }
+fn surface_debug(in: VsOut, front: bool) -> vec4<f32> { return vec4<f32>(0.0); }
 fn map_d(p: vec3<f32>) -> f32 { return 1e9; }
 fn flsl_surface_gap(p: vec3<f32>) -> f32 { return 1e9; }
 fn base_texel(in: VsOut) -> vec4<f32> { return textureSample(tex, samp, in.uv); }

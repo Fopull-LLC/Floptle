@@ -2843,6 +2843,16 @@ fn debug_view(mode: f32, n: vec3<f32>, front: bool, view_pos: vec3<f32>) -> vec4
     return vec4<f32>(c * shade, 1.0);
 }
 
+// The debug view for a surface its own shader draws (`fs_flsl`), so a water
+// or glass shader shows its faces too. Asked first, from the globals alone, so
+// the branch on it stays uniform for the shader's texture reads after it.
+fn surface_debug_on() -> bool {
+    return g.debug.x > 0.5;
+}
+fn surface_debug(in: VsOut, front: bool) -> vec4<f32> {
+    return debug_view(g.debug.x, normalize(in.normal), front, in.view_pos);
+}
+
 @fragment
 fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (g.debug.x > 0.5) {
