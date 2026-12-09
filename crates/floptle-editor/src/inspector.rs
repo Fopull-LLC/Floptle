@@ -7107,6 +7107,18 @@ impl EditorTabViewer<'_> {
                                  a cliff face however grippy its boots are.",
                             )
                             .changed();
+                        if rb.kind == floptle_core::BodyKind::Capsule {
+                            cmd.inspector_changed |= crate::responsive::check(ui, &mut rb.ground_snap, "ground snap")
+                                .on_hover_text(
+                                    "The capsule's feet pull it down onto the ground it walks \
+                                     over: held to a crest, and down stairs a riser at a time. \
+                                     Off, the feet still lift it out of the ground but never \
+                                     pull it down, so it steps off a stair or a crest and falls \
+                                     on its own. Scripts read node.snapDelta for what the feet \
+                                     did each tick.",
+                                )
+                                .changed();
+                        }
                         cmd.inspector_changed |= crate::responsive::check(ui, &mut rb.gravity, "affected by gravity")
                             .on_hover_text("off = floats (still collides; a script can still move it)")
                             .changed();

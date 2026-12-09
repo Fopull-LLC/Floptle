@@ -145,16 +145,72 @@ fn ao_mode_of(v: f64) -> floptle_core::AoMode {
 /// A node's transform composed all the way up the parent chain — the same
 /// composition `floptle_core::world_transform` performs, against the script
 /// host's live mirror (which carries this frame's writes; the ECS does not yet).
+///
+/// The node whose hook is running is read through its own table (see
+/// [`live_node_scope`]), so a write it made earlier in the hook — `lookAt`, a
+/// yaw, a position — is in every world read in the same hook: its own axes,
+/// and those of everything under it.
 pub(crate) fn world_transform_of(s: &crate::SceneMirror, e: u32) -> floptle_core::Transform {
-    let mut w = s.transforms.get(&e).copied().unwrap_or(floptle_core::Transform::IDENTITY);
+    let Some(mut w) = local_of(s, e) else { return floptle_core::Transform::IDENTITY };
     let mut cur = e;
     for _ in 0..MAX_PARENT_DEPTH {
         let Some(&up) = s.parent.get(&cur) else { break };
-        let Some(ptr) = s.transforms.get(&up) else { break };
+        let Some(ptr) = local_of(s, up) else { break };
         w = ptr.mul_transform(&w);
         cur = up;
     }
     w
+}
+
+/// The node table of the script whose hook is running, and the values it was
+/// stamped with: what a world read composes for that node instead of the
+/// mirror, which only takes the hook's writes once the hook has returned.
+struct LiveNode {
+    eid: u32,
+    table: Table,
+    pre: crate::env::NodePre,
+}
+
+thread_local! {
+    static LIVE_NODE: std::cell::RefCell<Option<LiveNode>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Puts back the node that was live before [`live_node_scope`] when dropped.
+pub(crate) struct LiveNodeScope(Option<LiveNode>);
+
+impl Drop for LiveNodeScope {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        LIVE_NODE.with(|l| *l.borrow_mut() = prev);
+    }
+}
+
+/// While the returned scope lives, node `eid`'s transform is read from its own
+/// hook table `table` (stamped with `pre`), exactly as the read-back after the
+/// hook will apply it: the fields the script changed, over the mirror.
+///
+/// Without it a script's own writes sat in its table until the hook
+/// returned, and `node:lookAt(t)` followed by `node:worldForward()` answered
+/// with the rotation from before the turn — a frame stale, off by the turn.
+pub(crate) fn live_node_scope(eid: u32, table: Table, pre: crate::env::NodePre) -> LiveNodeScope {
+    let prev = LIVE_NODE.with(|l| l.borrow_mut().replace(LiveNode { eid, table, pre }));
+    LiveNodeScope(prev)
+}
+
+/// A node's local transform as a world read should see it: the mirror's, with
+/// the running hook's own writes over it when it is that hook's node.
+fn local_of(s: &crate::SceneMirror, e: u32) -> Option<floptle_core::Transform> {
+    let mirror = s.transforms.get(&e).copied();
+    LIVE_NODE.with(|l| match l.borrow().as_ref() {
+        Some(live) if live.eid == e => {
+            let mut t = mirror.unwrap_or(floptle_core::Transform::IDENTITY);
+            match crate::env::apply_node(&live.table, &mut t, &live.pre) {
+                Ok(()) => Some(t),
+                Err(_) => mirror,
+            }
+        }
+        _ => mirror,
+    })
 }
 
 /// The composed world transform of `e`'s parent (identity when it has none) —
@@ -186,14 +242,29 @@ pub(crate) fn parent_world_of(s: &crate::SceneMirror, e: u32) -> floptle_core::T
 /// `node.x = node.x + 1` a plain table write), so the mirror is a frame behind
 /// for the duration of a hook. Reading world space without this rule is how
 /// `node.pos = p; log(node.worldX)` answers about where the node used to be.
+///
+/// The whole transform, not only the position: a rotation or scale written
+/// this hook is as live as a position, and `node:lookAt(t)` followed by
+/// `node:worldForward()` must face the target. A handle with no raw fields
+/// (any other node's) reads the mirror unchanged.
 fn live_local_of(s: &crate::SceneMirror, this: &Table, e: u32) -> floptle_core::Transform {
-    let mut t = s.transforms.get(&e).copied().unwrap_or(floptle_core::Transform::IDENTITY);
-    if let (Ok(x), Ok(y), Ok(z)) =
-        (this.raw_get::<f64>("x"), this.raw_get::<f64>("y"), this.raw_get::<f64>("z"))
-    {
-        t.translation = glam::DVec3::new(x, y, z);
+    let is_live = LIVE_NODE.with(|l| {
+        l.borrow().as_ref().is_some_and(|live| live.eid == e && live.table.to_pointer() == this.to_pointer())
+    });
+    // The running hook's own table, or a plain handle with no fields of its
+    // own (`findNode` of the script's own node among them): the node as the
+    // hook has it so far.
+    if is_live || matches!(this.raw_get::<Value>("x"), Ok(Value::Nil)) {
+        return local_of(s, e).unwrap_or(floptle_core::Transform::IDENTITY);
     }
-    t
+    let mirror = s.transforms.get(&e).copied().unwrap_or(floptle_core::Transform::IDENTITY);
+    let mut t = mirror;
+    // Against the mirror's own values: a field that still reads what the
+    // mirror holds was not written, and keeps the mirror's exact value.
+    match crate::env::apply_node(this, &mut t, &crate::env::node_pre(&mirror)) {
+        Ok(()) => t,
+        Err(_) => mirror,
+    }
 }
 
 /// [`world_transform_of`], but honouring a handle's live local position.
@@ -1420,6 +1491,10 @@ pub fn mirror_components(world: &World, e: Entity) -> HashMap<String, HashMap<St
                 // Degrees. The steepest surface this body can stand on: past it
                 // there is no ground under it and no grip holds it.
                 ("slopeLimit".to_string(), rb.slope_limit as f64),
+                // 1/0. A capsule's feet pull it down onto ground it walks
+                // over; off, it steps off stairs and crests and falls on its
+                // own. `node.skipGroundSnap = true` skips it for one tick.
+                ("groundSnap".to_string(), b(rb.ground_snap)),
                 ("restitution".to_string(), rb.restitution as f64),
                 ("gravity".to_string(), b(rb.gravity)),
                 // Kinematic (1/0): transform-driven, never falls/pushed, but
@@ -2347,6 +2422,7 @@ pub fn apply_component_field(world: &mut World, ent: Entity, comp: &str, field: 
                     // body that any touch flings out of the world.
                     "mass" => rb.mass = (val as f32).max(1e-3),
                     "slopeLimit" => rb.slope_limit = (val as f32).clamp(0.0, 90.0),
+                    "groundSnap" => rb.ground_snap = val != 0.0,
                     "restitution" => rb.restitution = val as f32,
                     "gravity" => rb.gravity = val != 0.0,
                     // Live Dynamic ↔ Kinematic (the sim re-reads the mode each
@@ -4822,7 +4898,12 @@ let node_mt = lua.create_table()?;
             // on anything with a transform. −Z forward matches the camera
             // convention (`floptle_render::camera`), +X right, +Y local up.
             "forward" | "right" | "localUp" => {
-                let rot = scene.borrow().transforms.get(&e).map(|t| t.rotation);
+                // The handle's live rotation: a turn written earlier in this
+                // hook already faces the new way.
+                let rot = {
+                    let s = scene.borrow();
+                    s.transforms.contains_key(&e).then(|| live_local_of(&s, &this, e).rotation)
+                };
                 return Ok(match rot {
                     Some(r) => {
                         let v = match key.as_str() {
@@ -4841,6 +4922,16 @@ let node_mt = lua.create_table()?;
                 return Ok(Value::Boolean(
                     bodies.borrow().get(&e).map(|b| b.grounded).unwrap_or(false),
                 ));
+            }
+            // What the capsule's feet moved the body along its up last tick,
+            // and whether that was a step rather than ground being followed:
+            // a controller eases its camera or model by exactly the pop
+            // instead of guessing at one from positions.
+            "snapDelta" => {
+                return Ok(Value::Number(bodies.borrow().get(&e).map(|b| b.snap_delta as f64).unwrap_or(0.0)));
+            }
+            "snapStep" => {
+                return Ok(Value::Boolean(bodies.borrow().get(&e).is_some_and(|b| b.snap_step)));
             }
             // How hard the ground pushes back, as a force: a wheel's tyre
             // load, read beside `grounded` and `groundNormal`.
@@ -4938,6 +5029,7 @@ let node_mt = lua.create_table()?;
     let body_height = shared.body_height_changes.clone();
     let body_sleep = shared.body_sleep_changes.clone();
     let body_drop = shared.body_drop_changes.clone();
+    let body_snap_skip = shared.body_snap_skips.clone();
     let body_spin = shared.body_spin_changes.clone();
     let body_pos = shared.body_pos_changes.clone();
     let model_changes = shared.model_changes.clone();
@@ -5173,6 +5265,25 @@ let node_mt = lua.create_table()?;
                 body_sleep.borrow_mut().insert(e, on);
                 if let Some(b) = bodies.borrow_mut().get_mut(&e) {
                     b.asleep = on;
+                }
+                return Ok(());
+            }
+            // `node.skipGroundSnap = true` — the feet do not pull the body
+            // down onto the ground for its next tick: a controller lifting it
+            // off a step, or easing a descent of its own, for that one tick.
+            "skipGroundSnap" => {
+                match val {
+                    Value::Boolean(true) => {
+                        body_snap_skip.borrow_mut().insert(e);
+                    }
+                    Value::Boolean(false) | Value::Nil => {
+                        body_snap_skip.borrow_mut().remove(&e);
+                    }
+                    _ => {
+                        return Err(mlua::Error::RuntimeError(
+                            "node.skipGroundSnap takes true (skip the next tick's snap) or false".into(),
+                        ))
+                    }
                 }
                 return Ok(());
             }
@@ -8955,7 +9066,8 @@ fn node_motion_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlua::Res
             name,
             lua.create_function(move |lua, this: Table| {
                 let e: u32 = this.raw_get("__id")?;
-                let r = world_transform_of(&scene.borrow(), e).rotation * axis;
+                // Through the handle, so a turn this hook made is in it.
+                let r = world_transform_of_handle(&scene.borrow(), &this, e).rotation * axis;
                 crate::math_api::LuaVec3(
                     glam::DVec3::new(r.x as f64, r.y as f64, r.z as f64),
                 ).into_lua(lua)

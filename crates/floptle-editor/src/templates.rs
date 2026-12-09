@@ -408,6 +408,8 @@ mod tests {
                         wake: "settling",
                         spin: 0.0,
                         contact_force: 0.8,
+                        snap_delta: 0.0,
+                        snap_step: false,
                     },
                 );
                 host.set_bodies(bodies);

@@ -14,13 +14,13 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 239
-- [node — transform & body fields](#node--transform--body-fields) — 45
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 236
+- [node — transform & body fields](#node--transform--body-fields) — 48
 - [node — methods & handles](#node--methods--handles) — 42
 - [vectors, directions & easing](#vectors-directions--easing) — 51
-- [scene lookups & raycast](#scene-lookups--raycast) — 18
+- [scene lookups & raycast](#scene-lookups--raycast) — 23
 - [references — wire nodes in the Inspector](#references--wire-nodes-in-the-inspector) — 3
-- [input — keyboard & mouse](#input--keyboard--mouse) — 49
+- [input — keyboard & mouse](#input--keyboard--mouse) — 50
 - [drawing — draw.*](#drawing--draw) — 19
 - [compute — gpu.* & compute.run](#compute--gpu--computerun) — 13
 - [the web — http.*, json.*](#the-web--http-json) — 15
@@ -42,7 +42,7 @@ each group, and meant to be searched.
 - [persistence — save.*](#persistence--save) — 11
 - [timers — after, every, tween](#timers--after-every-tween) — 4
 - [space — orbits & time-warp](#space--orbits--time-warp) — 21
-- [components — getcomponent](#components--getcomponent) — 131
+- [components — getcomponent](#components--getcomponent) — 132
 - [animation — node:animator](#animation--nodeanimator) — 34
 - [particles — effects from script](#particles--effects-from-script) — 16
 - [audio — sounds & the mixer](#audio--sounds--the-mixer) — 42
@@ -302,10 +302,6 @@ app.vsync() → the current frame pacing as a name: "On", "Adaptive" or "Off" �
 ### `app.wallClock`
 
 app.wallClock() → seconds on a monotonic wall clock (from an arbitrary start; only differences mean anything). For timing and time-slicing your own work, e.g. stop generating once 2 ms of this frame are spent. os.clock is CPU time summed over every thread of the engine, which runs faster than the wall, and `time` stands still within a frame.
-
-### `boxcast`
-
-boxcast(origin, dir, halfX, halfY, max [, opts]) → the first hit, or nil — sweep a box held in the XY plane, the shape a 2D body is, along a direction: "will my player fit through there", "is there a ledge a step ahead". The box is swept by its edges, so a low step a ray from its middle would pass over is still met, and a box resting on the floor can sweep along it without hitting it. The hit has the same fields as spherecast's: point, normal, distance, node. opts: ignore = {nodes}, layers = {names}, ignoreStart = true.
 
 ### `cloud`
 
@@ -576,10 +572,6 @@ function onTriggerEnter(node, other, hit) — fires the tick a body enters a TRI
 
 function onTriggerExit(node, other, hit) — fires the tick a body leaves the trigger.
 
-### `overlapBox`
-
-overlapBox(center, halfX, halfY [, opts]) — everything a box in the XY plane overlaps, deepest first: the level's colliders and other bodies, each once. A hitbox, a "can I stand up here", a trigger zone made on the spot. opts: ignore = {nodes}, layers = {names}, ignoreChildren = true (raycast says how).
-
 ### `params`
 
 This instance's tunables, a table seeded from `defaults` (params.speed, …). NUMBERS and STRINGS both work — a string default (destination = "arena") becomes an Inspector text field, so two portals can share one script with different destinations. TWO-WAY: writing a declared key persists across frames, shows live in the Inspector during Play, and is readable by other scripts through a handle (Stop reverts it). Undeclared keys stay frame-local; reference params (noderef & friends) never round-trip.
@@ -593,10 +585,6 @@ end
 ### `perf`
 
 Where YOUR frame time goes — per subsystem and per script, readable from Lua so a game can assert its own budget in a smoke test rather than filing an engine ticket. Off by default and free while off: call perf.enable(true) first. Every getter RAISES while collection is off rather than answering 0, because a budget assertion that passes on no data is worse than no assertion.
-
-### `raycastMany`
-
-raycastMany(origins, dirs, maxes [, opts]) — many rays in one call: origins and dirs are arrays of vec3s (or flat {x1,y1,z1, ...} arrays), one of each per ray; maxes is one distance or a list of one per ray; opts are raycast's ({ ignore=, layers= }). Returns one entry per ray, in order: raycast's hit table, or false for a miss, so #hits is the ray count. For probes known up front: a decal's corners, a ragdoll's contacts. Refuses: origins and dirs of different lengths, a flat list that is not x,y,z triples, an unknown option or layer.
 
 ### `script`
 
@@ -1182,6 +1170,18 @@ Every script on this node as an array of handles, in the order they were attache
 
 The node's whole scale as a vec3 (read/write). `node.scale` stays the uniform-scale shortcut, and also accepts a vec3 when you want all three axes at once.
 
+### `node.skipGroundSnap`
+
+Write true and the capsule's feet do not pull the body down onto the ground for its next tick, every substep of it; the tick after, they do again (write-only). Their push up out of the ground is kept. For a controller that lifts a body off a step or eases a descent of its own, one tick at a time; rb.groundSnap switches the pull off for good.
+
+### `node.snapDelta`
+
+How far a capsule's feet moved the body along its up during the last tick, in metres (read-only): negative pulling it down onto the ground (a stair going down, a crest), positive lifting it out (a step up, a kerb, a landing). Ground being stood on reads a few tenths of a millimetre each tick, the push that holds the body against gravity. 0 for a body without feet. With node.snapStep it says exactly how much of a height change was a pop, so a controller can ease its camera or model through it rather than guess from positions: `if node.snapStep then eyeOffset = eyeOffset - node.snapDelta end`, then ease eyeOffset to 0.
+
+### `node.snapStep`
+
+True when the last tick's node.snapDelta was a step: more than the slope under the body accounts for over how far it moved across it, as a stair riser or a kerb is (read-only). Following a ramp, a crest or the ground's small facets is not a step, and nor is a landing. The slack is a tenth of the capsule's radius.
+
 ### `node.spin`
 
 How fast a turning body spins about Z, in degrees a second, anticlockwise positive. Write it to set the spin: a wheel kicked into motion, a thrown axe. A body that does not turn (its Rigidbody's rotates is off) ignores it.
@@ -1660,7 +1660,7 @@ node:turnTowards(node.vel, 6 * dt)   -- or: face where you're going
 
 ### `node:worldForward`
 
-node:worldForward() — the node's forward AFTER the parent chain. node.forward is the LOCAL one: a gun barrel parented to a swinging arm points where the ARM says, so shooting along node.forward misses. Also node:worldRight() and node:worldUp().
+node:worldForward() — the node's forward AFTER the parent chain. node.forward is the LOCAL one: a gun barrel parented to a swinging arm points where the ARM says, so shooting along node.forward misses. Also node:worldRight() and node:worldUp(). Read after a write in the same hook (node:lookAt, a yaw, node:setUp), they already face the new way, and so do the world axes and positions of the node's children.
 
 ### `node:worldRight`
 
@@ -1818,9 +1818,13 @@ local heading = math.deg(yawOf(node.vel))
 
 ## scene lookups & raycast
 
+### `boxcast`
+
+boxcast(origin, dir, halfX, halfY, max [, opts]) → the first hit, or nil — sweep a box held in the XY plane, the shape a 2D body is, along a direction: "will my player fit through there", "is there a ledge a step ahead". The box is swept by its edges, so a low step a ray from its middle would pass over is still met, and a box resting on the floor can sweep along it without hitting it. boxcast(origin, dir, half, rot, max [, opts]) — a 3D box: half is a vec3 of half-extents (which is what tells the two apart), rot is nil (axis-aligned), a node (that node's world rotation) or { up = vec3, forward = vec3 } (the box whose +Y is up and whose -Z faces forward, either one alone allowed). The hit has the same fields as spherecast's: point, normal, distance, node. opts: ignore = {nodes}, layers = {names}, ignoreStart = true.
+
 ### `capsulecast`
 
-capsulecast(origin, dir, radius, halfHeight, max [, opts]) — the player-shaped sweep: "can I actually move there", asked with the shape that will be moving. Upright along the capsule's own axis, matching how the solver keeps a capsule body aligned, so the cast and the move agree. Same hit fields as raycast, hit.material included. opts: ignore, layers, and ignoreStart = true, so a capsule standing on a floor can cast along it: surfaces it starts against do not count, only one it moves into.
+capsulecast(origin, dir, radius, halfHeight, max [, opts]) — the player-shaped sweep: "can I actually move there", asked with the shape that will be moving. Upright along the capsule's own axis, matching how the solver keeps a capsule body aligned, so the cast and the move agree. capsulecast(a, b, radius, dir, max [, opts]) — the capsule from point a to point b, lying any way: a prone or crawling body, a log, the room along a ledge. Told apart by the fourth argument, a number (the upright half height) or a vec3 (the direction). Same hit fields as raycast, hit.material included; hit.distance is how far the capsule travelled. opts: ignore, layers, and ignoreStart = true, so a capsule standing on a floor can cast along it: surfaces it starts against do not count, only one it moves into.
 
 ### `find`
 
@@ -1889,6 +1893,14 @@ Contact point Y (world).
 
 Contact point Z (world).
 
+### `overlapBox`
+
+overlapBox(center, halfX, halfY [, opts]) — everything a box in the XY plane overlaps, deepest first: the level's colliders and other bodies, each once. overlapBox(center, half, rot [, opts]) — the same for a 3D box, half a vec3 of half-extents and rot as boxcast takes it (nil, a node, or { up =, forward = }); hit.distance is how deep the box is in it. A hitbox, a "can I stand up here", a trigger zone made on the spot. Sensors do not count. opts: ignore = {nodes}, layers = {names}, ignoreChildren = true (raycast says how).
+
+### `overlapCapsule`
+
+overlapCapsule(a, b, radius [, opts]) — everything the capsule from point a to point b overlaps, deepest first, as hit tables ({x,y,z, nx,ny,nz, distance, node, material}): the point on what it overlaps nearest the capsule's axis, its normal, and how deep the capsule is in it. Static geometry and other bodies; sensors count, as for overlapSphere. "Is there room to stand up", "would a prone body fit here", a sword's swept blade. opts: ignore = node or {nodes}, layers = {names}, ignoreChildren = true.
+
 ### `overlapSphere`
 
 overlapSphere(center, radius [, opts]) — everything inside a sphere, DEEPEST overlap first, as hit tables ({x,y,z, nx,ny,nz, distance, node, material}) — the same fields raycast returns. Reports static geometry AND body hulls. opts takes { ignore = node or {nodes}, layers = {"Enemies"} }. The blast-radius / "what is in this area" query.
@@ -1902,9 +1914,17 @@ local hit = raycast(node.pos, vec3(0, -1, 0), params.ground_ray)
 if hit then log("ground at " .. hit.y) end
 ```
 
+### `raycastMany`
+
+raycastMany(origins, dirs, maxes [, opts]) — many rays in one call: origins and dirs are arrays of vec3s (or flat {x1,y1,z1, ...} arrays), one of each per ray; maxes is one distance or a list of one per ray; opts are raycast's ({ ignore=, layers= }). Returns one entry per ray, in order: raycast's hit table, or false for a miss, so #hits is the ray count. For probes known up front: a decal's corners, a ragdoll's contacts. Refuses: origins and dirs of different lengths, a flat list that is not x,y,z triples, an unknown option or layer.
+
 ### `spherecast`
 
 spherecast(origin, dir, radius, max [, opts]) — the first thing a moving BALL of that radius would hit, or nil. A raycast that can't slip through a gap narrower than the thing you are actually moving. The hit carries the same fields raycast's does, hit.material included — the usual ground check for a footstep. opts: ignore, layers, and ignoreStart = true (surfaces the ball starts against do not count, only one it moves into).
+
+### `spherecastMany`
+
+spherecastMany(origins, dirs, radii, maxes [, opts]) — many sphere sweeps in one call, as raycastMany is for rays: origins and dirs are arrays of vec3s (or flat {x1,y1,z1, ...} arrays), one of each per sweep; radii and maxes are each one number or a list of one per sweep; opts are spherecast's ({ ignore=, layers=, ignoreStart= }). Returns one entry per sweep, in order: spherecast's hit table, or false for a miss, so #hits is the sweep count. For a foot, stair or ledge probe's several sweeps a tick, which then cross into the engine once. Refuses: origins and dirs of different lengths, a flat list that is not x,y,z triples, an unknown option or layer.
 
 ## references — wire nodes in the Inspector
 
@@ -2129,6 +2149,10 @@ input.typed() — the CHARACTERS entered this frame, as a string, resolved by th
 ### `input.unlockMouse`
 
 input.unlockMouse() — release the cursor back to the desktop and show it again.
+
+### `inputDt`
+
+Wall seconds of input the input a pass reads covers (number). In update and lateUpdate, the time between the starts of the last two frames as it was measured, not snapped to the display's refresh like dt: the span the frame's mouse motion was gathered over, so input.mouse_delta() / inputDt is a turn rate that does not spike when dt is snapped or a frame is slow. In fixedUpdate, the frames' worth of input the tick is the first to read, and 0 for a later tick in the same frame, whose mouse motion is 0 too: divide only when it is above 0. Keeps running while paused, as the mouse does.
 
 ## drawing — draw.*
 
@@ -4539,6 +4563,10 @@ Grip, as a coefficient: a ramp holds while tan(its angle) <= friction. 0 is ice,
 ### `rb.gravity`
 
 Gravity pull on this body (1/0; assign true/false).
+
+### `rb.groundSnap`
+
+Whether a capsule's feet pull it down onto the ground it walks over (1/0; assign true/false, live; default on, the Inspector's ground snap). On, it is held to a crest it walks across and taken down stairs a riser per tick. Off, the feet still lift it out of ground it sinks into but never pull it down or catch it falling, so it leaves a step or a crest and falls on its own: for a controller that eases its own descent, or a body that should drop off ledges. To skip it for one tick only, write node.skipGroundSnap.
 
 ### `rb.half_x`
 

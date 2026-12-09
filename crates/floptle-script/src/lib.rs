@@ -479,6 +479,14 @@ pub struct InputSnapshot {
     /// `input.touches()`. A finger that lifted this frame is still listed,
     /// once, as `ended` or `cancelled`.
     pub touches: Vec<TouchPoint>,
+    /// Wall seconds of input this snapshot covers (`inputDt`): from the
+    /// sample before to this one. For a frame, the time between the starts of
+    /// the last two frames, as measured rather than smoothed to the display's
+    /// refresh; for a tick, the frames' worth of input it is the first to
+    /// read, and 0 for a later tick in the same frame, which reads none.
+    /// Mouse motion divided by it is a rate that does not jump when a frame
+    /// is snapped, slowed or dropped. 0 where no sample was timed.
+    pub interval: f32,
 }
 
 /// One finger, as `input.touches()` reports it.
@@ -814,6 +822,9 @@ pub struct ScriptHost {
     body_sleep_changes: Rc<RefCell<HashMap<u32, bool>>>,
     /// `node.dropThrough = …` writes this frame (entity index → seconds).
     body_drop_changes: Rc<RefCell<HashMap<u32, f32>>>,
+    /// `node.skipGroundSnap = true` writes this frame: bodies whose feet skip
+    /// the pull onto the ground for their next tick.
+    body_snap_skips: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// `node.spin = …` writes this frame (entity index → degrees a second).
     body_spin_changes: Rc<RefCell<HashMap<u32, f32>>>,
     /// `node:snap()` calls since the driver last drained them: nodes to draw
@@ -2854,6 +2865,7 @@ struct Shared {
     body_height_changes: Rc<RefCell<HashMap<u32, f32>>>,
     body_sleep_changes: Rc<RefCell<HashMap<u32, bool>>>,
     body_drop_changes: Rc<RefCell<HashMap<u32, f32>>>,
+    body_snap_skips: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// `node.spin = …` writes this frame (entity index → degrees a second).
     body_spin_changes: Rc<RefCell<HashMap<u32, f32>>>,
     /// `node:snap()` calls since the driver last drained them: nodes to draw
@@ -3102,6 +3114,13 @@ pub struct BodyState {
     /// a force (`node.contactForce`): its weight at rest, a landing while it
     /// lasts, a wheel's tyre load. Zero off the ground.
     pub contact_force: f32,
+    /// What the capsule's feet moved the body along its up over the last
+    /// tick (`node.snapDelta`): positive lifting it out of the ground,
+    /// negative pulling it down onto it.
+    pub snap_delta: f32,
+    /// That move was a step, a riser or a kerb, rather than ground being
+    /// followed (`node.snapStep`).
+    pub snap_step: bool,
 }
 
 impl Default for BodyState {
@@ -3118,6 +3137,8 @@ impl Default for BodyState {
             wake: "settling",
             spin: 0.0,
             contact_force: 0.0,
+            snap_delta: 0.0,
+            snap_step: false,
         }
     }
 }
@@ -3241,6 +3262,8 @@ mod shipped_script_tests {
                     wake: "settling",
                     spin: 0.0,
                     contact_force: 0.8,
+                    snap_delta: 0.0,
+                    snap_step: false,
                 },
             );
             host.set_bodies(bodies);

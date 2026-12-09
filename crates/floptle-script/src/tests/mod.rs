@@ -17,6 +17,7 @@ mod input;
 mod logs;
 mod materials;
 mod math;
+mod movement;
 mod net;
 mod params;
 mod perf;

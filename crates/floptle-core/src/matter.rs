@@ -908,6 +908,15 @@ pub struct RigidBody {
     /// the body up, so it slides off however high the friction is. 60° is the
     /// default, and is what this was fixed at before it was a field.
     pub slope_limit: f32,
+    /// A capsule's feet pull it down onto the ground it is walking over:
+    /// held to a crest it walks across, and down a stair a riser at a time.
+    /// On by default, which is how every capsule behaved before this was a
+    /// field. Off, the feet still lift the body out of walkable ground but
+    /// never pull it down, so it leaves a step or a crest and falls on its
+    /// own: for a controller that eases its own descent, or a body that
+    /// should drop off ledges. Read and write it as `rb.groundSnap`; skip it
+    /// for one tick with `node.skipGroundSnap`.
+    pub ground_snap: bool,
     /// Whether the scene's gravity field pulls on this body (false = floats; it still
     /// collides and can be driven by a script).
     pub gravity: bool,
@@ -978,6 +987,7 @@ impl Default for RigidBody {
             restitution: 0.0,
             friction: 0.3,
             slope_limit: 60.0,
+            ground_snap: true,
             gravity: true,
             lock_pos: [false; 3],
             lock_rot: [false; 3],

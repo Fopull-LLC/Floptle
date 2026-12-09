@@ -195,6 +195,8 @@ mod tick_overload_tests;
 #[cfg(test)]
 mod spring_clock_tests;
 #[cfg(test)]
+mod movement_tests;
+#[cfg(test)]
 mod tick_blend_tests;
 #[cfg(test)]
 mod underwater_look_tests;
@@ -3196,6 +3198,16 @@ struct Editor {
     tick_keys_released: std::collections::HashSet<String>,
     tick_buttons_pressed: [bool; 3],
     tick_mouse_delta: (f32, f32),
+    /// Wall seconds of input the tick accumulators hold: every frame's input
+    /// interval since a tick last read them. What the next tick's `inputDt`
+    /// reads, beside the mouse motion it drains.
+    tick_input_span: f32,
+    /// The measured wall time between the starts of the last two frames,
+    /// before `smooth_dt` snaps it to the display: the span this frame's
+    /// input was gathered over. Taken by the frame pass as `inputDt`; `None`
+    /// where nothing measured it (a test stepping play directly), and the
+    /// frame's `dt` stands in.
+    frame_input_dt: Option<f32>,
     tick_scroll: f32,
     /// The action layer's device truth: physical key levels, mouse, and per-slot
     /// pad state. Filled from the same winit events as the string sets above

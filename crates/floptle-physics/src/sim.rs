@@ -245,6 +245,11 @@ pub struct BodyReport {
     /// and on a wheel joint's wheel the load its tyre carries. Zero off the
     /// ground.
     pub contact_force: f32,
+    /// What the capsule's feet moved the body along `up` in the last tick
+    /// (`Body::snap_delta`), and whether that was a step
+    /// (`Body::snap_step`).
+    pub snap_delta: f32,
+    pub snap_step: bool,
 }
 
 /// One row of [`Sim::compound_impacts`]: `(root entity index, part = shape_id,
@@ -1113,6 +1118,7 @@ impl Sim {
         b.restitution = rb.restitution;
         b.friction = rb.friction;
         b.slope_limit = rb.slope_limit.clamp(0.0, 90.0).to_radians();
+        b.ground_snap = rb.ground_snap;
         b.use_gravity = rb.gravity;
         b.mass = rb.mass.max(1e-4);
         b.lock_pos = rb.locks_pos();
@@ -1642,6 +1648,9 @@ impl Sim {
         let mut tick_kin: Vec<(usize, u32, Vec3, Vec3)> = Vec::new();
         self.tick_cc.clear();
         let tick_began = self.water_t;
+        // One tick, however many substeps: the feet report sums over them and
+        // a one-tick snap skip lasts through them all.
+        self.world.begin_tick();
         for i in 0..n {
             // Each substep floats things on the swell as it stands then.
             self.swell_clock(tick_began + i as f64 * self.fixed_dt as f64);
@@ -1673,6 +1682,7 @@ impl Sim {
             tick_kin.extend(self.world.kin_contacts.iter().copied());
             self.tick_cc.extend(self.world.compound_contacts.iter().copied());
         }
+        self.world.end_tick();
         self.held.clear();
         self.detect_touches(&tick_contacts, &tick_kin);
         // What crossed the surface crossed it where the tick left it.
@@ -2873,10 +2883,12 @@ impl Sim {
             *tp = self.world.bodies[bi].pos;
         }
         let n = tick_substeps(tick_dt, self.fixed_dt);
+        self.world.bodies[bi].begin_tick();
         for i in 0..n {
             self.swell_clock(self.water_t + i as f64 * self.fixed_dt as f64);
             self.world.step_body(bi, self.fixed_dt);
         }
+        self.world.bodies[bi].end_tick();
         // The next body replayed in this tick begins where this one did.
         self.swell_clock(self.water_t);
     }
@@ -2996,6 +3008,8 @@ impl Sim {
                 wake: b.wake,
                 ang_vel: b.ang_vel,
                 contact_force: if self.world.last_dt > 0.0 { b.pressed / self.world.last_dt } else { 0.0 },
+                snap_delta: b.snap_delta,
+                snap_step: b.snap_step,
             }
         })
     }
@@ -3335,6 +3349,15 @@ impl Sim {
         self.world.note_level_edit(&regions);
     }
 
+    /// Skip body `eid`'s ground snap for its next tick (`Body::skip_snap`):
+    /// its feet push it up out of the ground as ever, but do not pull it
+    /// down onto ground it is walking over. One call is one tick.
+    pub fn skip_body_ground_snap(&mut self, eid: u32) {
+        if let Some(l) = self.map.iter().find(|l| l.entity.index() == eid) {
+            self.world.bodies[l.body].skip_snap = true;
+        }
+    }
+
     /// Put the body on node `eid` to sleep now, or wake it.
     ///
     /// Asleep, the solver skips it — no gravity, no contacts against the
@@ -3501,6 +3524,7 @@ impl Sim {
                 b.restitution = rb.restitution;
                 b.friction = rb.friction;
                 b.slope_limit = rb.slope_limit.clamp(0.0, 90.0).to_radians();
+                b.ground_snap = rb.ground_snap;
                 b.use_gravity = rb.gravity;
                 b.mass = rb.mass.max(1e-4);
                 b.lock_pos = rb.locks_pos();

@@ -305,6 +305,9 @@ impl Editor {
         let now = Instant::now();
         let raw_dt = self.last.map(|l| (now - l).as_secs_f32()).unwrap_or(0.0);
         self.last = Some(now);
+        // The input the frame is about to read was gathered over exactly this
+        // span, scheduler noise and all: `inputDt`, not the snapped `dt`.
+        self.frame_input_dt = Some(raw_dt);
         let dt = self.smooth_dt(raw_dt);
         // This frame's time for UI style transitions. Handed to the runtime
         // rather than to a pass, because several passes style the same tree in
@@ -624,6 +627,10 @@ impl Editor {
         // player's shopping trip — but a key held through the open is
         // released here rather than stuck down until it's next pressed.
         let input_live = game_focused && !self.script_host.overlay_active();
+        // How long this frame's input was gathered over (`inputDt`), and so
+        // how much more the ticks' accumulators now hold.
+        let interval = self.frame_input_dt.take().unwrap_or(dt).max(0.0);
+        self.tick_input_span += interval;
         let frame_input = if input_live {
             floptle_script::InputSnapshot {
                 keys_down: self.input_keys.clone(),
@@ -650,9 +657,10 @@ impl Editor {
                 },
                 aim,
                 touches: self.touches.snapshot(),
+                interval,
             }
         } else {
-            floptle_script::InputSnapshot { aim, ..Default::default() }
+            floptle_script::InputSnapshot { aim, interval, ..Default::default() }
         };
         self.script_host.set_input(frame_input.clone());
         // …and the action layer's frame domain, off the same devices and
@@ -938,6 +946,9 @@ impl Editor {
             for (eid, t) in self.script_host.take_body_drop_changes() {
                 sim.set_body_drop_through(eid, t);
             }
+            for eid in self.script_host.take_body_snap_skips() {
+                sim.skip_body_ground_snap(eid);
+            }
             for (eid, p) in self.script_host.take_body_pos_changes() {
                 sim.set_body_position(eid, DVec3::new(p[0], p[1], p[2]));
                 self.space_frame.remove(&eid);
@@ -1022,6 +1033,9 @@ impl Editor {
                     // Likewise one force: a craft's wheels, its own bodies,
                     // each say what their ground pushes back with.
                     contact_force: 0.0,
+                    // An assembly has no feet.
+                    snap_delta: 0.0,
+                    snap_step: false,
                 },
             );
         }
@@ -1114,6 +1128,9 @@ impl Editor {
                 // ticks so a between-tick press is never lost). Neutral when the
                 // Game view isn't focused — but still consumed, so stale edges
                 // don't fire on refocus.
+                // The input this tick reads covers every frame since a tick
+                // last read it; a second tick in one frame reads none.
+                let interval = std::mem::take(&mut self.tick_input_span);
                 let snap = if game_focused {
                     // The accumulators are drained either way — while the
                     // editor holds the pointer the mouse half is dropped
@@ -1137,6 +1154,7 @@ impl Editor {
                         // The frame's fingers: a touch is read per frame, so
                         // every tick inside one sees the same list.
                         touches: self.touches.snapshot(),
+                        interval,
                     }
                 } else {
                     self.tick_keys_pressed.clear();
@@ -1145,7 +1163,7 @@ impl Editor {
                     self.tick_mouse_delta = (0.0, 0.0);
                     self.tick_scroll = 0.0;
                     self.tick_buttons_pressed = [false; 3];
-                    floptle_script::InputSnapshot { aim, ..Default::default() }
+                    floptle_script::InputSnapshot { aim, interval, ..Default::default() }
                 };
                 // Keep what the scripts saw: prediction records + ships it.
                 self.last_tick_input = snap.clone();
@@ -1273,6 +1291,9 @@ impl Editor {
                     }
                     for (eid, t) in self.script_host.take_body_drop_changes() {
                         sim.set_body_drop_through(eid, t);
+                    }
+                    for eid in self.script_host.take_body_snap_skips() {
+                        sim.skip_body_ground_snap(eid);
                     }
                     for (eid, p) in self.script_host.take_body_pos_changes() {
                         sim.set_body_position(eid, DVec3::new(p[0], p[1], p[2]));
@@ -2113,6 +2134,7 @@ impl Editor {
             self.tick_typed.clear();
             self.tick_buttons_pressed = [false; 3];
             self.tick_mouse_delta = (0.0, 0.0);
+            self.tick_input_span = 0.0;
             self.tick_scroll = 0.0;
             // Same for the action layer's banked edges, and for the same
             // reason: nothing consumes them outside Play, so they would grow
