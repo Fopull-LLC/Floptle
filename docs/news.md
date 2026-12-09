@@ -1,5 +1,11 @@
 ## Just shipped
 
+**v0.120.1 — "Open Sky"**. Reflections look right on flat worlds as well as
+round ones: open ground keeps its bright horizon, creases and the underside
+of a truck stay dark, and bumpy surfaces stop showing sky from behind
+themselves. Digging near a terrain chunk's edge redraws everything that
+shows it, and a body a script sets down on a moon stays put.
+
 **v0.120.0 — "Steady Light"**. Reflections stay on while a game takes
 pictures, spring bones come back to where the animation holds them, ground
 under cover can be lit from a cache, terrain shades for a third of the cost,
