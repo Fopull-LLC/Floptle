@@ -215,7 +215,7 @@ fn a_dig_every_frame_meshes_its_chunks_about_once() {
     let field = &ed.terrains[&ground].field;
     let r = &ed.terrain_render[&ground];
     assert!(field.mesh_inputs_stamp(c, 1) <= r.made_at[&c], "the dug chunk was left older than the ground");
-    eprintln!("{frames} digs: {sent} drawn jobs sent, {made} meshed; the last landed {landed:?} after the digging stopped");
+    floptle_say::say_err!("{frames} digs: {sent} drawn jobs sent, {made} meshed; the last landed {landed:?} after the digging stopped");
     assert!(sent >= frames, "the fixture: only {sent} jobs sent for {frames} digs");
     assert!(made * 3 < sent, "{made} of {sent} jobs meshed for {frames} digs: replaced jobs were meshed anyway");
     assert!(landed.as_secs_f32() < 2.0, "the last meshes landed {landed:?} after the digging stopped");
