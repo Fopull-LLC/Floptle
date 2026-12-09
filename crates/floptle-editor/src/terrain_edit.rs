@@ -1108,6 +1108,10 @@ pub(crate) enum JobScratch {
 pub(crate) static DRAWN_GATHERS: [std::sync::atomic::AtomicUsize; 2] =
     [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
 
+/// Drawn-mesh jobs sent to the workers.
+#[cfg(test)]
+pub(crate) static DRAWN_SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl JobScratch {
     fn into_scratch(self, coord: [i32; 3]) -> floptle_field::MeshScratch {
         match self {
@@ -1146,6 +1150,18 @@ pub(crate) struct TerrainWorker {
     pub in_flight: usize,
     /// Results [`Self::wait`] took off the channel, for the next `try_recv`.
     early: Vec<RemeshDone>,
+    /// The newest job sent for each chunk. A job a newer one for its chunk
+    /// has replaced is dropped where it waits, before it meshes.
+    latest: Latest,
+}
+
+/// Per terrain and chunk, the epoch of the newest job sent for it.
+type Latest = std::sync::Arc<std::sync::Mutex<HashMap<(Entity, [i32; 3]), u64>>>;
+
+/// Whether a newer job for this one's chunk has been sent since: the main
+/// thread drops what it would make, so it need not be made.
+fn superseded(latest: &Latest, job: &RemeshJob) -> bool {
+    latest.lock().is_ok_and(|l| l.get(&(job.entity, job.coord)).is_some_and(|&e| e > job.epoch))
 }
 
 /// At most this many queued-but-unfinished jobs. Each job's scratch is ~1 MB at full
@@ -1242,8 +1258,9 @@ impl TerrainWorker {
         {
             let threads = std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4));
             let jrx = std::sync::Arc::new(std::sync::Mutex::new(jrx));
+            let latest = Latest::default();
             for _ in 0..threads {
-                let (jrx, dtx) = (jrx.clone(), dtx.clone());
+                let (jrx, dtx, latest) = (jrx.clone(), dtx.clone(), latest.clone());
                 crate::worker::spawn(name, move || {
                     loop {
                         // Take one job with the queue held, run it with the queue free.
@@ -1252,24 +1269,31 @@ impl TerrainWorker {
                             Err(_) => break,
                         };
                         let Ok(job) = job else { break };
-                        if !Self::run(job, &dtx) {
+                        if !Self::run(job, &dtx, &latest) {
                             break; // editor gone
                         }
                     }
                 });
             }
-            Self { tx: jtx, rx: drx, in_flight: 0, early: Vec::new() }
+            Self { tx: jtx, rx: drx, in_flight: 0, early: Vec::new(), latest }
         }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = name; // no threads to name: jobs run on the frame
-            Self { tx: jtx, rx: drx, in_flight: 0, early: Vec::new(), inline: (jrx, dtx) }
+            Self { tx: jtx, rx: drx, in_flight: 0, early: Vec::new(), inline: (jrx, dtx), latest: Latest::default() }
         }
     }
 
     /// One job: mesh the scratch and hand the result back. `false` when the
-    /// receiving side is gone.
-    fn run(job: RemeshJob, done: &std::sync::mpsc::Sender<RemeshDone>) -> bool {
+    /// receiving side is gone. A job a newer one for its chunk has replaced
+    /// hands back an empty answer unmade: a dig a frame keeps asking for the
+    /// chunks it bit, and each ask meshed in turn left the last one waiting
+    /// behind all the others.
+    fn run(job: RemeshJob, done: &std::sync::mpsc::Sender<RemeshDone>, latest: &Latest) -> bool {
+        if superseded(latest, &job) {
+            let (entity, coord, lod, epoch) = (job.entity, job.coord, job.lod, job.epoch);
+            return done.send(RemeshDone { entity, coord, lod, epoch, mesh: Default::default(), collision: None }).is_ok();
+        }
         #[cfg(test)]
         if job.collision.is_none() {
             let on_frame = matches!(job.scratch, JobScratch::Ready(_));
@@ -1288,13 +1312,21 @@ impl TerrainWorker {
     #[cfg(target_arch = "wasm32")]
     fn pump(&mut self) {
         while let Ok(job) = self.inline.0.try_recv() {
-            if !Self::run(job, &self.inline.1) {
+            if !Self::run(job, &self.inline.1, &self.latest) {
                 break;
             }
         }
     }
 
     pub(crate) fn send(&mut self, job: RemeshJob) {
+        #[cfg(test)]
+        if job.collision.is_none() {
+            DRAWN_SENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok(mut l) = self.latest.lock() {
+            let e = l.entry((job.entity, job.coord)).or_insert(job.epoch);
+            *e = (*e).max(job.epoch);
+        }
         if self.tx.send(job).is_ok() {
             self.in_flight += 1;
         }
@@ -1312,17 +1344,18 @@ impl TerrainWorker {
     }
 
     pub(crate) fn try_recv(&mut self) -> Option<RemeshDone> {
-        if let Some(d) = self.early.pop() {
-            self.in_flight = self.in_flight.saturating_sub(1);
-            return Some(d);
+        let d = match self.early.pop() {
+            Some(d) => d,
+            None => self.rx.try_recv().ok()?,
+        };
+        self.in_flight = self.in_flight.saturating_sub(1);
+        // The newest job for its chunk is back: nothing waits to be told so.
+        if let Ok(mut l) = self.latest.lock()
+            && l.get(&(d.entity, d.coord)) == Some(&d.epoch)
+        {
+            l.remove(&(d.entity, d.coord));
         }
-        match self.rx.try_recv() {
-            Ok(d) => {
-                self.in_flight = self.in_flight.saturating_sub(1);
-                Some(d)
-            }
-            Err(_) => None,
-        }
+        Some(d)
     }
 }
 

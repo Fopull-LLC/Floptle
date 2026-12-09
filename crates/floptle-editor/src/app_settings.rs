@@ -188,6 +188,11 @@ impl crate::Editor {
             retro_integer_scale: self.project.retro_integer_scale,
             render_scale: self.project.render_scale,
             render_sharpness: self.render_sharpness(),
+            debug_view: floptle_script::app_api::DEBUG_VIEWS[match self.raster.as_ref().map(|r| r.debug_view()) {
+                Some(floptle_render::DebugView::Normals) => 1,
+                Some(floptle_render::DebugView::Faces) => 2,
+                _ => 0,
+            }],
             antialias: match self.project.antialias_resolved() {
                 floptle_scene::AntialiasDoc::Off => floptle_script::app_api::Antialias::Off,
                 floptle_scene::AntialiasDoc::Fxaa => floptle_script::app_api::Antialias::Fxaa,
@@ -236,6 +241,15 @@ impl crate::Editor {
         }
         if let Some(s) = req.render_sharpness {
             self.render_sharpness = Some(s);
+        }
+        if let Some(k) = req.debug_view
+            && let Some(r) = self.raster.as_mut()
+        {
+            r.set_debug_view(match k {
+                1 => floptle_render::DebugView::Normals,
+                2 => floptle_render::DebugView::Faces,
+                _ => floptle_render::DebugView::Off,
+            });
         }
         if let Some(a) = req.antialias {
             self.project.antialias = Some(match a {

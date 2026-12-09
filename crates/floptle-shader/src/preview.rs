@@ -437,6 +437,8 @@ fn sky_visibility(p: vec3<f32>, n: vec3<f32>, flat_ambient: vec3<f32>) -> f32 { 
 fn sky_occlusion(p: vec3<f32>, n: vec3<f32>, reach: f32) -> f32 { return 1.0; }
 fn flsl_local_light(pos_rel: vec3<f32>, n: vec3<f32>, pix: vec2<u32>) -> vec3<f32> { return vec3<f32>(0.0); }
 fn surface_fade_cut(in: VsOut, pix: vec2<u32>) -> bool { return false; }
+fn surface_debug_on() -> bool { return false; }
+fn surface_debug(in: VsOut, front: bool) -> vec4<f32> { return vec4<f32>(0.0); }
 // A "ground" below the tile's lower third, so fieldDistance-driven looks
 // (shoreline foam, contact glows) show a gradient instead of a constant.
 fn map_d(p: vec3<f32>) -> f32 { return p.y + 0.55; }

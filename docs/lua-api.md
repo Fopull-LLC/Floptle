@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 237
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 239
 - [node — transform & body fields](#node--transform--body-fields) — 45
 - [node — methods & handles](#node--methods--handles) — 41
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -160,6 +160,10 @@ app.antialias() → how the 3D scene smooths its edges: "Fxaa" or "Off", the nam
 
 app.dataPath() — the folder a player's own files are in, as a full path: where `user://` points, for a screen that says "your levels are in …". In an exported build that is the per-user data folder (%APPDATA%\<studio>\<data_id>\user on Windows, ~/Library/Application Support/<data_id>/user on macOS, ~/.local/share/<data_id>/user on Linux); in the editor, floptle run and shot it is the project's save/user. nil in a browser, where the files live in the page's storage and there is no folder to show.
 
+### `app.debugView`
+
+app.debugView() → the debug view app.setDebugView set: "off", "normals" or "faces".
+
 ### `app.displayModes`
 
 app.displayModes([monitor]) → { {width=, height=, refresh=, monitor=}, … } — the full-screen modes the monitors offer (one monitor's when you pass its index), largest first, each once. What a Resolution dropdown lists. Under Wayland each monitor offers its current mode only: the compositor owns the screen's mode, and a game's full screen there is the monitor as it is set. Empty where there is no window; a browser lists none it can switch to.
@@ -231,6 +235,10 @@ app.setAnisotropy(1 | 2 | 4 | 8 | 16) — a settings screen's texture filtering:
 ### `app.setAntialias`
 
 app.setAntialias("Fxaa") — smooth the stair-steps along edges ("Fxaa": one cheap pass over the finished picture, which softens fine texture a little) or not ("Off"). Retro mode keeps its pixels whatever this says. For this session only; persist it with save.*.
+
+### `app.setDebugView`
+
+app.setDebugView("faces") — draw what the 3D surfaces are instead of how they are lit, to tell a lighting fault from a geometry one. "normals" colours each surface by its world normal (red +X, green +Y, blue +Z, half-grey along a negative axis). "faces" shows which side of each triangle the camera sees: grey for a front face whose normal faces the camera, yellow for a front face whose normal points away from it, magenta for a back face. "off" draws the shading again. Opaque surfaces only. A debugging aid for this session; nothing saves it. Refuses: any other name.
 
 ### `app.setDisplayMode`
 
