@@ -1376,6 +1376,48 @@ mod tests {
     /// chunk gives the same caves, to within the evening-out at chunk faces.
     /// A dig into it makes what it reaches before reading it, and a save
     /// keeps the chunks that are still to make.
+    /// **A dig that makes deferred caves re-meshes every chunk drawn
+    /// against them.** A chunk beside one not generated yet closes its
+    /// caves against stand-in rock with a flat wall at their shared face;
+    /// when a dig makes the next chunk, that wall is gone from the ground,
+    /// and the chunk drawing it must be meshed again. Only the chunks a dig
+    /// wrote and made were, and the wall stayed drawn with nothing to
+    /// collide with. After each dig here no chunk with ground reads voxels
+    /// newer than its mesh without being meshed again.
+    #[test]
+    fn a_dig_into_deferred_caves_remeshes_every_chunk_that_reads_it() {
+        let spec = PlanetFill { seed: 13, radius: 150.0, voxel: 1.0, relief: 5.0, cave_depth: 70.0, core_r: 8.0, defer_caves: true, ..PlanetFill::default() };
+        let mut f = generate_planet(&spec);
+        f.track_writes(true);
+        let (mut digs, mut realizing, mut before, mut after, mut queued, mut worst) = (0, 0, 0, 0, 0, 0);
+        let dirs = [Vec3::Y, Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::new(1.0, 1.0, 0.0).normalize(), Vec3::new(0.0, 1.0, 1.0).normalize()];
+        for depth in [12.0f32, 18.0, 25.0, 33.0, 40.0, 47.0] {
+            for dir in dirs {
+                let p = dir * (spec.radius - depth);
+                let reach = Vec3::splat(2.0 + f.band() + f.voxel() * 9.0);
+                let unmade = f.pending_in_box(p - reach, p + reach);
+                let meshed = crate::mesh_clock();
+                let touched = f.sculpt(crate::Brush::Lower, p, 2.0, 1.0, crate::BrushProfile::default());
+                let still = f.pending_in_box(p - reach, p + reach);
+                let made: Vec<[i32; 3]> = unmade.into_iter().filter(|c| !still.contains(c)).collect();
+                let writes = f.take_fresh_writes();
+                let remeshed = f.chunks_reading_writes(&writes, |n| f.has_data(n).then_some(1));
+                let stale: Vec<[i32; 3]> = f.chunk_coords().into_iter().filter(|&c| f.mesh_inputs_stamp(c, 1) > meshed).collect();
+                digs += 1;
+                realizing += usize::from(!made.is_empty());
+                let missed = stale.iter().filter(|c| !touched.contains(c) && !made.contains(c)).count();
+                before += missed;
+                worst = worst.max(missed);
+                let left: Vec<_> = stale.iter().filter(|c| !remeshed.contains(c)).collect();
+                after += left.len();
+                queued += remeshed.len();
+                assert!(left.is_empty(), "a dig {depth} m down toward {dir:?} left {left:?} drawn older than the ground (it made {made:?})");
+            }
+        }
+        assert!(realizing >= 4, "the fixture: only {realizing} of the digs made deferred caves");
+        eprintln!("{digs} digs ({realizing} making caves): {before} chunks (at worst {worst} a dig) left stale by the written and made chunks alone, {after} now; {queued} meshed again in all");
+    }
+
     #[test]
     fn a_deferred_planet_is_the_whole_planet_once_its_caves_are_made() {
         let spec = PlanetFill { seed: 13, radius: 150.0, voxel: 1.0, relief: 5.0, cave_depth: 70.0, core_r: 8.0, ..PlanetFill::default() };

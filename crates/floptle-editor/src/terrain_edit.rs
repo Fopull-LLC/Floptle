@@ -1965,6 +1965,27 @@ impl Editor {
                     r.stale.extend(drawn);
                 }
             }
+            // Every drawn chunk whose mesh reads ground written since the last
+            // frame is meshed again: the chunk an edit wrote, a neighbour a
+            // few voxels from it, and the ring round ground a dig made where
+            // stand-in rock stood. Each chunk is asked about at the level it
+            // is drawn at, since a coarse mesh reads further. However the
+            // write came (a brush, a script, an edit finished off the frame,
+            // an undo), it is in the field's record.
+            t.field.track_writes(true);
+            let writes = t.field.take_fresh_writes();
+            if !writes.is_empty()
+                && let Some(r) = self.terrain_render.get(e)
+            {
+                let reading = t.field.chunks_reading_writes(&writes, |c| {
+                    let lod = r.slots.get(&c).map(|&(_, l)| l).or_else(|| r.pending.get(&c).map(|&(l, _)| l));
+                    // Drawn as nothing: meshed again at full detail.
+                    lod.or_else(|| r.empty.contains(&c).then_some(0)).map(|l| 1 << l)
+                });
+                if !reading.is_empty() {
+                    self.terrain_chunks_dirty.entry(*e).or_default().extend(reading);
+                }
+            }
         }
         let bodies = self.moving_bodies();
         let px_per_radian = self.view_px_per_radian();

@@ -506,6 +506,27 @@ pub struct ChunkField {
     /// thousands of voxels of one chunk between two clock ticks, and they
     /// grow one box rather than looking the chunk up for each.
     open: Option<([i32; 3], Written)>,
+    /// The write boxes since [`Self::take_fresh_writes`] last asked, for
+    /// whoever keeps drawn meshes of this field: they re-mesh every chunk
+    /// whose mesh reads one ([`Self::chunks_reading_writes`]). Kept apart
+    /// from `changed`, which the physics' copy takes, and only once asked
+    /// for ([`Self::track_writes`]); a copy of the field starts without.
+    fresh: FreshWrites,
+}
+
+/// [`ChunkField::take_fresh_writes`]'s record. A clone starts off and
+/// empty: a copy of the field (the physics', a frame's snapshot) is not
+/// meshed for drawing, and would keep the record growing for nobody.
+#[derive(Debug, Default)]
+struct FreshWrites {
+    on: bool,
+    list: Vec<([i32; 3], Written)>,
+}
+
+impl Clone for FreshWrites {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 /// One box of a chunk's voxels, in its own voxel coordinates (inclusive),
@@ -1008,6 +1029,7 @@ impl ChunkField {
             converted: false,
             stamps: HashMap::new(),
             open: None,
+            fresh: FreshWrites::default(),
         }
     }
 
@@ -1053,6 +1075,7 @@ impl ChunkField {
     }
 
     fn push_written(&mut self, c: [i32; 3], w: Written) {
+        self.note_fresh(c, w);
         let list = self.stamps.entry(c).or_default();
         match list.last_mut() {
             Some(last) if last.at == w.at => *last = last.union(w),
@@ -1068,7 +1091,73 @@ impl ChunkField {
     fn stamp_chunk(&mut self, c: [i32; 3]) {
         self.flush_stamp();
         // Newer and wider than anything kept for it: nothing else says more.
+        self.note_fresh(c, Written::whole(write_clock()));
         self.stamps.insert(c, vec![Written::whole(write_clock())]);
+    }
+
+    fn note_fresh(&mut self, c: [i32; 3], w: Written) {
+        if !self.fresh.on {
+            return;
+        }
+        match self.fresh.list.last_mut() {
+            Some((lc, last)) if *lc == c => *last = last.union(w),
+            _ => self.fresh.list.push((c, w)),
+        }
+    }
+
+    /// Keep (or stop keeping) the record [`Self::take_fresh_writes`] hands
+    /// over. Off on a new field and on every copy.
+    pub fn track_writes(&mut self, on: bool) {
+        self.fresh.on = on;
+        if !on {
+            self.fresh.list.clear();
+        }
+    }
+
+    /// The boxes of voxels written since the last call, each as the chunk
+    /// written and the box in global voxel indices (inclusive), and start a
+    /// new record. Writes the generator makes are not in it, nor anything
+    /// written while [`Self::track_writes`] was off.
+    pub fn take_fresh_writes(&mut self) -> Vec<([i32; 3], [i32; 3], [i32; 3])> {
+        self.flush_stamp();
+        std::mem::take(&mut self.fresh.list)
+            .into_iter()
+            .map(|(c, w)| {
+                let at = |k: usize, v: u8| c[k] * CHUNK + v as i32;
+                (c, [at(0, w.lo[0]), at(1, w.lo[1]), at(2, w.lo[2])], [at(0, w.hi[0]), at(1, w.hi[1]), at(2, w.hi[2])])
+            })
+            .collect()
+    }
+
+    /// The chunks to mesh again after `writes` ([`Self::take_fresh_writes`]):
+    /// every chunk meshed at a stride (`stride_of`, `None` for one not
+    /// meshed) whose mesh at that stride reads a voxel written
+    /// ([`crate::mesh_depends`] past its faces, so a coarse chunk reaches
+    /// further), and every chunk written that holds ground to mesh. A write
+    /// deep inside one chunk reaches none of its neighbours.
+    pub fn chunks_reading_writes(&self, writes: &[([i32; 3], [i32; 3], [i32; 3])], stride_of: impl Fn([i32; 3]) -> Option<i32>) -> Vec<[i32; 3]> {
+        // Every stride's reach is within one chunk of its faces, so the
+        // ring round the chunk written holds every chunk that can read it.
+        debug_assert!(crate::mesh_depends(8) < CHUNK);
+        let mut out = Vec::new();
+        for &(c, lo, hi) in writes {
+            for d in 0..27 {
+                let n = [c[0] + d % 3 - 1, c[1] + d / 3 % 3 - 1, c[2] + d / 9 - 1];
+                let reads = match stride_of(n) {
+                    Some(stride) => {
+                        let m = crate::mesh_depends(stride);
+                        (0..3).all(|k| lo[k] - m < n[k] * CHUNK + CHUNK && hi[k] + m >= n[k] * CHUNK)
+                    }
+                    None => n == c && self.has_data(n),
+                };
+                if reads {
+                    out.push(n);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// Every write box kept for chunk `c`, the one being written included.
@@ -1083,8 +1172,9 @@ impl ChunkField {
         self.stamps_of(c).map(|w| w.at).max().unwrap_or(0)
     }
 
-    /// When a voxel a mesh of chunk `c` at `stride` reads last changed: the
-    /// newest write among the voxels [`crate::mesh_reads`] past its faces.
+    /// When a voxel that can change a mesh of chunk `c` at `stride` last
+    /// changed: the newest write among the voxels [`crate::mesh_depends`]
+    /// past its faces.
     /// A mesh gathered at a [`mesh_clock`] below this is older than the
     /// ground it draws. Costs a lookup per chunk it reads into (27 at full
     /// detail).
@@ -1092,7 +1182,7 @@ impl ChunkField {
         if self.stamps.is_empty() && self.open.is_none() {
             return 0;
         }
-        let m = crate::mesh_reads(stride);
+        let m = crate::mesh_depends(stride);
         let lo = [c[0] * CHUNK - m, c[1] * CHUNK - m, c[2] * CHUNK - m];
         let hi = [c[0] * CHUNK + CHUNK - 1 + m, c[1] * CHUNK + CHUNK - 1 + m, c[2] * CHUNK + CHUNK - 1 + m];
         let (clo, chi) = (chunk_of(lo), chunk_of(hi));
@@ -2190,10 +2280,17 @@ impl ChunkField {
             // agrees with its source dates its meshes the same way. Writes of
             // this field's own that the copy overwrote are a change too.
             self.flush_stamp();
+            let kept: Vec<Written> = self.stamps_of(*c).collect();
             let ours = self.chunk_stamp(*c);
             let mut theirs: Vec<Written> = src.stamps_of(*c).collect();
             if ours > theirs.iter().map(|w| w.at).max().unwrap_or(0) {
                 theirs = vec![Written::whole(write_clock())];
+            }
+            // Only what this field did not have already is new here: a copy
+            // of this field hands back the writes it was copied with too,
+            // and the oldest of those folded together when it kept a new one.
+            for w in theirs.iter().filter(|w| w.at >= ours && !kept.contains(w)) {
+                self.note_fresh(*c, *w);
             }
             if theirs.is_empty() {
                 self.stamps.remove(c);
@@ -4595,6 +4692,43 @@ mod tests {
     use super::*;
     use crate::terrain::Terrain;
 
+    /// **A dig re-meshes the chunks whose meshes read it, at their own
+    /// reach.** Near a chunk's face the neighbour drawn at full detail reads
+    /// the dug voxels and is meshed again; a dig deep inside the chunk is
+    /// meshed again alone; a coarse neighbour reads further and is meshed
+    /// again for the deep dig too. Nothing the generator writes, nothing
+    /// written before the record was asked for, and nothing a copy taken
+    /// back already had, is in it.
+    #[test]
+    fn a_dig_remeshes_the_chunks_that_read_it_at_their_reach() {
+        let mut f = ChunkField::new(1.0);
+        f.fill_slab(Vec3::new(0.0, 0.0, 0.0), Vec3::new(63.0, 30.0, 31.0), 20.0, [0.5; 3]);
+        assert!(f.take_fresh_writes().is_empty(), "written before the record was asked for");
+        f.track_writes(true);
+        let (c, next) = ([0, 0, 0], [1, 0, 0]);
+        let full = |n: [i32; 3]| (n[1] == 0 && (0..=1).contains(&n[0]) && n[2] == 0).then_some(1);
+        f.sculpt(Brush::Lower, Vec3::new(16.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());
+        let w = f.take_fresh_writes();
+        assert_eq!(f.chunks_reading_writes(&w, full), vec![c], "a dig 16 voxels from the face re-meshed a neighbour");
+        let coarse = |n: [i32; 3]| full(n).map(|_| if n == next { 8 } else { 1 });
+        assert_eq!(f.chunks_reading_writes(&w, coarse), vec![c, next], "a coarse neighbour reads 16 voxels in");
+        f.sculpt(Brush::Lower, Vec3::new(27.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());
+        let w = f.take_fresh_writes();
+        assert_eq!(f.chunks_reading_writes(&w, full), vec![c, next], "a dig near the face left the neighbour drawn as it was");
+        assert!(f.take_fresh_writes().is_empty(), "the record was not started again");
+        assert!(f.clone().take_fresh_writes().is_empty() && !f.clone().fresh.on, "a copy keeps the record too");
+        // An edit made on a copy off the frame lands with its own write, not
+        // the near-face one the copy was taken with. A mesh gathered in
+        // between moves the clock on; two writes at one clock are kept as one
+        // box round both, and that box is new.
+        mesh_clock();
+        let mut copy = f.clone();
+        copy.sculpt(Brush::Lower, Vec3::new(16.0, 18.0, 16.0), 1.5, 1.0, BrushProfile::default());
+        f.copy_chunks_from(&copy, &[c, next]);
+        let w = f.take_fresh_writes();
+        assert_eq!(f.chunks_reading_writes(&w, full), vec![c], "taking the copy back re-meshed for writes the field already had");
+    }
+
     /// **A mesh is dated by the voxels it reads, not by its whole
     /// neighbourhood.** A chunk's mesh reads a few voxels into each
     /// neighbour: a dig deep inside one chunk leaves the next chunk's mesh
@@ -4613,7 +4747,9 @@ mod tests {
         assert!(f.mesh_inputs_stamp(next, 1) <= t, "a dig 16 voxels away dated the neighbour's mesh");
         let mut copy = ChunkField::new(1.0);
         copy.copy_chunks_from(&f, &[c]);
-        assert_eq!(copy.mesh_inputs_stamp(next, 1), f.mesh_inputs_stamp(next, 1), "the copy dates the neighbour otherwise");
+        // Only older than the dig: the slab's own chunks are stamped with
+        // whatever the shared clock read while it was filled.
+        assert!(copy.mesh_inputs_stamp(next, 1) <= t, "the copy dates the neighbour by a dig it does not read");
         assert_eq!(copy.mesh_inputs_stamp(c, 1), f.mesh_inputs_stamp(c, 1), "the copy dates the chunk otherwise");
         // Near the face, in chunk 0 alone: voxels chunk 1's mesh reads.
         let touched = f.sculpt(Brush::Lower, Vec3::new(27.0, 20.0, 16.0), 1.5, 1.0, BrushProfile::default());

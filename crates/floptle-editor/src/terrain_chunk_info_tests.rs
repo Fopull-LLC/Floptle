@@ -125,7 +125,12 @@ fn a_forced_remesh_brings_a_forgotten_chunk_current() {
     set(&ed, probe, "want");
     until(&mut ed, probe, "the settled mound reads current", |(d, s, p)| d && !s && !p);
     let top = Vec3::new(TOP[0] as f32, TOP[1] as f32, TOP[2] as f32);
-    let touched = ed.terrains.get_mut(&ground).unwrap().field.sculpt(Brush::Lower, top, 1.5, 1.0, BrushProfile::default());
+    // Written past the record the engine re-meshes from, as a write that
+    // forgets to ask for its chunks would be.
+    let field = &mut ed.terrains.get_mut(&ground).unwrap().field;
+    field.track_writes(false);
+    let touched = field.sculpt(Brush::Lower, top, 1.5, 1.0, BrushProfile::default());
+    field.take_fresh_writes();
     assert!(!touched.is_empty(), "the fixture: the write changed nothing");
     until(&mut ed, probe, "the unmeshed write reads stale", |(_, s, _)| s);
     for _ in 0..30 {
@@ -134,5 +139,46 @@ fn a_forced_remesh_brings_a_forgotten_chunk_current() {
     assert_eq!(answer(&ed, probe), Some((true, true, false)), "the forgotten chunk should stay stale with nothing coming");
     set(&ed, probe, "remesh");
     until(&mut ed, probe, "the forced remesh lands and the chunk reads current", |(d, s, p)| d && !s && !p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **A dig near a chunk's face re-meshes the neighbour that reads it.** A
+/// script digs in chunk 0 a few voxels from its face with chunk -1, writing
+/// chunk 0 alone; chunk -1's mesh reads those voxels, so it is meshed again
+/// too, and once the meshing settles no drawn chunk is older than the ground.
+#[test]
+fn a_dig_near_a_face_remeshes_the_neighbour_that_reads_it() {
+    let Some((mut ed, ground, probe, dir)) = mound("face") else { return };
+    // Seven voxels in from x = 0, on the mound's slope.
+    let hit = ed.terrains[&ground].field.raycast(Vec3::new(3.5, 20.0, 3.5), Vec3::NEG_Y, 40.0).expect("the fixture: no ground under the dig");
+    let env = ed.script_host.instance_env(probe.index(), "probe").unwrap();
+    let top: mlua::Table = env.get("TOP").unwrap();
+    for (k, v) in [hit.x, hit.y, hit.z].into_iter().enumerate() {
+        top.set(k + 1, v as f64).unwrap();
+    }
+    let at = DVec3::new(hit.x as f64, hit.y as f64, hit.z as f64);
+    let c = ed.terrain_chunk_info(ground, at).chunk;
+    let next = [c[0] - 1, c[1], c[2]];
+    assert_eq!(c[0], 0, "the fixture: the dig is not in chunk 0");
+    let r = &ed.terrain_render[&ground];
+    let (dug_before, next_before) = (r.made_at[&c], *r.made_at.get(&next).expect("the fixture: the neighbour is not drawn"));
+    let written_before = ed.terrains[&ground].field.chunk_stamp(next);
+    set(&ed, probe, "want");
+    set(&ed, probe, "dig");
+    for _ in 0..600 {
+        frame(&mut ed);
+        let r = &ed.terrain_render[&ground];
+        if r.made_at.get(&c).is_some_and(|&m| m > dug_before) && r.pending.is_empty() && ed.terrain_chunks_dirty.get(&ground).is_none_or(|d| d.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let r = &ed.terrain_render[&ground];
+    let field = &ed.terrains[&ground].field;
+    assert!(r.made_at[&c] > dug_before, "the dug chunk was not meshed again");
+    assert_eq!(field.chunk_stamp(next), written_before, "the fixture: the dig wrote the neighbour too");
+    let stale: Vec<_> = r.slots.iter().filter(|(n, (_, lod))| field.mesh_inputs_stamp(**n, 1 << lod) > r.made_at[*n]).map(|(n, _)| *n).collect();
+    assert!(stale.is_empty(), "drawn older than the ground after the dig: {stale:?}");
+    assert!(r.made_at[&next] > next_before, "the neighbour reading the dig was not meshed again");
     let _ = std::fs::remove_dir_all(&dir);
 }
