@@ -816,6 +816,9 @@ pub struct ScriptHost {
     body_drop_changes: Rc<RefCell<HashMap<u32, f32>>>,
     /// `node.spin = …` writes this frame (entity index → degrees a second).
     body_spin_changes: Rc<RefCell<HashMap<u32, f32>>>,
+    /// `node:snap()` calls since the driver last drained them: nodes to draw
+    /// at their pose now rather than blended in from the last tick's.
+    snap_requests: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// Cross-node position writes on body entities → the driver teleports the
     /// body (see `Shared::body_pos_changes`).
     body_pos_changes: Rc<RefCell<HashMap<u32, [f64; 3]>>>,
@@ -2853,6 +2856,9 @@ struct Shared {
     body_drop_changes: Rc<RefCell<HashMap<u32, f32>>>,
     /// `node.spin = …` writes this frame (entity index → degrees a second).
     body_spin_changes: Rc<RefCell<HashMap<u32, f32>>>,
+    /// `node:snap()` calls since the driver last drained them: nodes to draw
+    /// at their pose now rather than blended in from the last tick's.
+    snap_requests: Rc<RefCell<std::collections::HashSet<u32>>>,
     /// Cross-node position writes onto entities that have a physics body —
     /// the driver teleports the body there (otherwise the physics writeback
     /// stomps the transform next frame and the write silently vanishes).

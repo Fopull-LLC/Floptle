@@ -45,7 +45,7 @@ pub mod transform;
 pub mod water;
 pub mod water_ribbon;
 
-pub use ecs::{Change, ChangeCursor, ChangeKind, Entity, World};
+pub use ecs::{Change, ChangeCursor, ChangeKind, Entity, TransformBefore, World};
 pub use layers::Layers;
 pub use material::{BlendMode, Material, MaterialPatch, ObjectMaterials, Refraction, Retro, Shading, Tiling, Tint};
 pub use matter::{

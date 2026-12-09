@@ -3150,6 +3150,7 @@ impl ScriptHost {
             body_sleep_changes: Rc::new(RefCell::new(HashMap::new())),
             body_drop_changes: Rc::new(RefCell::new(HashMap::new())),
             body_spin_changes: Rc::new(RefCell::new(HashMap::new())),
+            snap_requests: Rc::new(RefCell::new(Default::default())),
             body_pos_changes: Rc::new(RefCell::new(HashMap::new())),
             carry: Rc::new(RefCell::new(HashMap::new())),
             sprite_draws: Rc::new(RefCell::new(HashMap::new())),
@@ -3627,6 +3628,7 @@ impl ScriptHost {
             body_sleep_changes: shared.body_sleep_changes.clone(),
             body_drop_changes: shared.body_drop_changes.clone(),
             body_spin_changes: shared.body_spin_changes.clone(),
+            snap_requests: shared.snap_requests.clone(),
             body_pos_changes: shared.body_pos_changes.clone(),
             carry: shared.carry.clone(),
             sprite_draws: shared.sprite_draws.clone(),
@@ -6815,6 +6817,24 @@ impl ScriptHost {
         std::mem::take(&mut *self.body_spin_changes.borrow_mut())
     }
 
+    /// Drain the `node:snap()` calls (entity indices): nodes the driver draws
+    /// at their pose now, not blended in from where the last tick left them.
+    pub fn take_snap_requests(&self) -> std::collections::HashSet<u32> {
+        std::mem::take(&mut *self.snap_requests.borrow_mut())
+    }
+
+    /// `tickAlpha` and `tickTime`: how far the drawn frame stands into the
+    /// gameplay tick after the last one (0..1, what every blended pose is
+    /// drawn at), and the `time` that last tick ran at. Set as each tick
+    /// runs (alpha 0: a tick pass stands on its own tick) and once a frame
+    /// after the ticks, so `lateUpdate` and the next `update` read the
+    /// fraction the frame is drawn at.
+    pub fn set_tick_clock(&self, alpha: f32, tick_time: f64) {
+        let g = self.lua.globals();
+        let _ = g.raw_set("tickAlpha", alpha as f64);
+        let _ = g.raw_set("tickTime", tick_time);
+    }
+
     pub fn take_body_drop_changes(&self) -> HashMap<u32, f32> {
         std::mem::take(&mut *self.body_drop_changes.borrow_mut())
     }
@@ -7565,6 +7585,12 @@ impl ScriptHost {
         let g = self.lua.globals();
         let _ = g.raw_set("time", time as f64);
         let _ = g.raw_set("dt", dt as f64);
+        // Before the driver has run a tick, the tick clock still reads as
+        // numbers: no blend yet, and no tick.
+        if matches!(g.raw_get::<Value>("tickAlpha"), Ok(Value::Nil)) {
+            let _ = g.raw_set("tickAlpha", 0.0);
+            let _ = g.raw_set("tickTime", 0.0);
+        }
         // The pass's own wall clock, and what of it went to the hooks (each
         // script's figure). The rest is the engine between them: skips,
         // sleepers, the transform write-back. Named, so the script bucket's

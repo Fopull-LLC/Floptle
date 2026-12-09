@@ -151,6 +151,20 @@ pub struct World {
     /// Why entries before `log_base` were last dropped, for a reader that has
     /// to say why it rebuilt.
     forgot: &'static str,
+    /// While a recording is open ([`World::record_transform_writes`]): each
+    /// node whose `Transform` was handed out for writing, with the pose and
+    /// the parent it had the first time. `None` the rest of the time, which
+    /// is what keeps a write outside a recording free.
+    tf_record: Option<rustc_hash::FxHashMap<u32, TransformBefore>>,
+}
+
+/// A node's pose before the first write of a recording: see
+/// [`World::record_transform_writes`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformBefore {
+    pub entity: Entity,
+    pub transform: crate::Transform,
+    pub parent: Option<Entity>,
 }
 
 impl Default for World {
@@ -169,6 +183,7 @@ impl Default for World {
             log: Vec::new(),
             log_base: 0,
             forgot: "",
+            tf_record: None,
         }
     }
 }
@@ -393,11 +408,59 @@ impl World {
             .expect("column type matches TypeId key")
     }
 
+    /// Start noting which nodes have their `Transform` written, and where
+    /// each stood before: from now until [`Self::take_transform_writes`],
+    /// the first [`Self::get_mut`] or [`Self::insert`] of a node's transform
+    /// keeps its pose and parent as they were. A second call while one is
+    /// open keeps what the first noted.
+    ///
+    /// For a caller that has to know what a stretch of code moved, without
+    /// looking at every node: the fixed step's scripts, whose moves are drawn
+    /// blended between ticks. Like the rest of the world's bookkeeping it is
+    /// conservative: a `get_mut` that wrote nothing is still noted, so the
+    /// reader compares the pose it keeps against the pose there now.
+    pub fn record_transform_writes(&mut self) {
+        if self.tf_record.is_none() {
+            self.tf_record = Some(Default::default());
+        }
+    }
+
+    /// [`Self::query_mut`] of the transform column is not noted: which rows
+    /// it writes is unknowable from here.
+    ///
+    /// Close the recording [`Self::record_transform_writes`] opened and hand
+    /// over what it noted, keyed by entity index. Empty if none was open.
+    pub fn take_transform_writes(&mut self) -> rustc_hash::FxHashMap<u32, TransformBefore> {
+        self.tf_record.take().unwrap_or_default()
+    }
+
+    /// Whether a recording is open.
+    pub fn recording_transform_writes(&self) -> bool {
+        self.tf_record.is_some()
+    }
+
+    /// Note `e`'s pose before a write, if a recording is open and `T` is the
+    /// transform. One branch otherwise.
+    fn note_transform_write<T: 'static>(&mut self, e: Entity) {
+        if self.tf_record.is_none() || TypeId::of::<T>() != TypeId::of::<crate::Transform>() {
+            return;
+        }
+        if self.tf_record.as_ref().is_some_and(|r| r.contains_key(&e.index)) {
+            return;
+        }
+        let Some(transform) = self.get::<crate::Transform>(e).copied() else { return };
+        let parent = self.get::<crate::Parent>(e).map(|p| p.0);
+        if let Some(r) = self.tf_record.as_mut() {
+            r.insert(e.index, TransformBefore { entity: e, transform, parent });
+        }
+    }
+
     /// Attach (or replace) a component on a live entity.
     pub fn insert<T: 'static>(&mut self, e: Entity, value: T) {
         if !self.is_alive(e) {
             return;
         }
+        self.note_transform_write::<T>(e);
         self.revision += 1;
         self.log_change::<T>(e.index);
         self.column_mut::<T>().set(e, value);
@@ -421,6 +484,7 @@ impl World {
     }
     pub fn get_mut<T: 'static>(&mut self, e: Entity) -> Option<&mut T> {
         self.revision += 1;
+        self.note_transform_write::<T>(e);
         let at = self.column_mut::<T>().position(e);
         if at.is_some() {
             self.log_change::<T>(e.index);
@@ -621,6 +685,30 @@ mod tests {
         assert_eq!(w.get::<Name>(e), Some(&Name("player")));
         assert_eq!(w.get::<Hp>(e), Some(&Hp(100)));
         assert_eq!(w.len(), 1);
+    }
+
+    #[test]
+    fn a_recording_notes_each_written_transform_once_with_its_pose_before() {
+        use crate::Transform;
+        let mut w = World::new();
+        let a = w.spawn();
+        let b = w.spawn();
+        w.insert(a, Transform::IDENTITY);
+        w.insert(b, Transform::IDENTITY);
+        // Outside a recording nothing is noted.
+        w.get_mut::<Transform>(a).unwrap().translation.x = 1.0;
+        assert!(w.take_transform_writes().is_empty());
+        w.record_transform_writes();
+        w.get_mut::<Transform>(a).unwrap().translation.x = 2.0;
+        w.get_mut::<Transform>(a).unwrap().translation.x = 3.0;
+        // Another component is not a transform.
+        w.insert(b, 7u32);
+        let got = w.take_transform_writes();
+        assert_eq!(got.len(), 1, "only the transform written is noted");
+        let before = got[&a.index()];
+        assert_eq!(before.entity, a);
+        assert_eq!(before.transform.translation.x, 1.0, "the pose before the FIRST write of the recording");
+        assert!(!w.recording_transform_writes(), "taking closes the recording");
     }
 
     #[test]

@@ -751,6 +751,7 @@ impl Editor {
         self.project_physics_into(&mut sim);
         self.kin_between_ticks_warned.clear();
         self.kin_tick_poses.clear();
+        self.tick_blend.clear(&mut self.world);
         self.script_host.set_layers(sim.layers().clone());
         // …and the tilesets this scene's tilemaps reference, so `tm:solid` /
         // `tm:tags` / `tm:autotile` can answer. Lent rather than loaded by the

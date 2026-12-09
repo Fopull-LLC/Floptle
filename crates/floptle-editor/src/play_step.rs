@@ -492,6 +492,9 @@ impl Editor {
         // reaches gameplay through here, so this is the one place that cannot be
         // half-wired.
         if self.playing {
+            // The tick poses go back under what the last frame drew, before
+            // anything of this frame reads a node (`tick_blend`).
+            self.tick_blend.restore(&mut self.world);
             self.push_app_info();
             // Input a script simulated last frame, before anything reads input.
             self.apply_simulated_input();
@@ -1098,6 +1101,9 @@ impl Editor {
                 }
                 ticks_run += 1;
                 self.game_tick_no += 1;
+                // What this tick's scripts move is drawn blended from where
+                // it stood when the tick began (`tick_blend`).
+                self.tick_blend.begin_tick();
                 // Celestial rails first (solar demo S2): body nodes + their
                 // terrain collider anchors + gravity centers + the space.*
                 // snapshot all reflect this tick before scripts and physics.
@@ -1186,6 +1192,13 @@ impl Editor {
                 } else {
                     (sim_time + self.game_tick.dropped()) as f32
                 };
+                // `tickTime` is this tick's `time`, and a tick pass stands on
+                // its own tick: no blend.
+                self.tick_blend.tick_time = tick_time as f64;
+                self.script_host.set_tick_clock(0.0, self.tick_blend.tick_time);
+                // From here to the end of the fixed pass, every transform a
+                // script writes is noted with the pose it had before.
+                self.tick_blend.record(&mut self.world);
                 // Real hosting: each remote player's Predicted node runs
                 // with its owner's replayed input for this tick — the
                 // one-script model (§6), server side. Those nodes are
@@ -1233,6 +1246,7 @@ impl Editor {
                     s.script_host.run_fixed(&mut s.world, s.game_tick.step, tick_time)
                 });
                 self.queue_script_effects();
+                self.tick_blend.pause(&mut self.world);
                 if let Some(sim) = self.sim.as_mut() {
                     sim.world.set_colliders(self.script_host.take_colliders()); // reclaim
                 }
@@ -1358,6 +1372,8 @@ impl Editor {
                 // server, a predicted owner) — never during replays.
                 let touches =
                     self.sim.as_mut().map(|s| s.take_touch_events()).unwrap_or_default();
+                // A collision hook runs in the tick too: what it moves blends.
+                self.tick_blend.record(&mut self.world);
                 for ev in touches {
                     use floptle_physics::TouchPhase;
                     let func = match (ev.sensor, ev.phase) {
@@ -1380,6 +1396,7 @@ impl Editor {
                         sim.set_body_velocity(eid, Vec3::new(v[0], v[1], v[2]));
                     }
                 }
+                self.end_tick_blend();
                 // Netcode rides the tick (docs/multiplayer.md §9): session
                 // commands, server snapshot send, ghost-client apply, RPC/event
                 // dispatch — all after physics, all on the deterministic clock.
@@ -1395,6 +1412,8 @@ impl Editor {
             self.script_host.profile().borrow_mut().set_ticks_dropped(ticks_dropped);
             if let Some(sim) = self.sim.as_mut() {
                 // Render this frame partway into the current tick: smooth at any fps.
+                // What eases between frames eases over the frame's length.
+                sim.set_writeback_dt(sdt);
                 sim.writeback_interpolated(&mut self.world, self.game_tick.alpha());
             }
             // Prediction corrections render as a decaying nudge, not a snap:
@@ -1406,7 +1425,28 @@ impl Editor {
                 tr.translation +=
                     floptle_core::math::DVec3::from_array(pred.error_offset);
             }
+            // What the fixed step moved, drawn the same fraction into the
+            // tick as the bodies. After the nudge above: a node it moved is
+            // no longer where the tick left it, so it keeps the nudge.
+            let alpha = self.game_tick.alpha().clamp(0.0, 1.0);
+            let snapped = self.script_host.take_snap_requests();
+            self.tick_blend.snap(&snapped);
+            self.tick_blend.draw(&mut self.world, alpha);
+            self.script_host.set_tick_clock(alpha, self.tick_blend.tick_time);
         }
+    }
+
+    /// Close the tick's blend: every node its scripts moved, less the ones
+    /// asked to snap and the ones the physics writeback already draws
+    /// between ticks.
+    fn end_tick_blend(&mut self) {
+        self.tick_blend.pause(&mut self.world);
+        let snapped = self.script_host.take_snap_requests();
+        let skip: std::collections::HashSet<u32> = match self.sim.as_ref() {
+            Some(sim) if self.tick_blend.has_pending() => sim.interpolated_nodes().collect(),
+            _ => Default::default(),
+        };
+        self.tick_blend.end_tick(&mut self.world, &snapped, &skip);
     }
 
     /// Remember where the last tick left each kinematic body carried by a
@@ -1839,7 +1879,7 @@ impl Editor {
             // Named, so the chains' cost is not lost in `untimed`.
             let span = floptle_core::profile::Span::new();
             let interpolated: std::collections::HashSet<u32> = match self.sim.as_ref() {
-                Some(sim) if self.anim.has_springs() => sim.interpolated_nodes().collect(),
+                Some(sim) if self.anim.has_springs() => sim.interpolated_nodes().chain(self.tick_blend.blended()).collect(),
                 _ => Default::default(),
             };
             let clock = anim::SpringClock {

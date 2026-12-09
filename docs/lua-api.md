@@ -14,9 +14,9 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 237
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 239
 - [node — transform & body fields](#node--transform--body-fields) — 45
-- [node — methods & handles](#node--methods--handles) — 41
+- [node — methods & handles](#node--methods--handles) — 42
 - [vectors, directions & easing](#vectors-directions--easing) — 51
 - [scene lookups & raycast](#scene-lookups--raycast) — 18
 - [references — wire nodes in the Inspector](#references--wire-nodes-in-the-inspector) — 3
@@ -972,6 +972,14 @@ steam.unlockAchievement(id) -> ok, err — unlocks LOCALLY (cheap, in-memory); r
 
 steam.uploadScore(boardId, score, opts, cb) — uploads a score for the local user. opts (optional): method = "keepBest" (default — keeps whichever score ranks better) or "forceUpdate" (overwrite even with a worse one, for a "most recent run" board); details = a list of whole numbers stored alongside the score (ghost data, a replay seed), up to 64. cb(res, err) with res = { score, changed, rank, previousRank } — score is what is STORED, which under keepBest is not necessarily what you uploaded, and changed is how a "new personal best!" banner knows.
 
+### `tickAlpha`
+
+How far the drawn frame stands into the gameplay tick after the last one, 0 to 1 (number): the fraction every dynamic body, and every node fixedUpdate moved, is drawn at between the pose the last tick started from and the pose it left. Set after the frame's ticks, so lateUpdate reads the fraction this frame is drawn at and update the last frame's; 0 inside fixedUpdate, which stands on its own tick. Blend your own tick-rate state by it to draw it as smoothly: a + (b - a) * tickAlpha.
+
+### `tickTime`
+
+The time the last gameplay tick ran at (number): the time fixedUpdate read on that tick. Inside fixedUpdate it is that tick's time. With tickAlpha, what a game would otherwise rebuild as (time - tickTime) / dt.
+
 ### `time`
 
 Seconds since play started (number). The pass's time in every script, set before any script runs, so a function of another script called through findScript reads the same value. update/lateUpdate see the frame clock and fixedUpdate the tick clock; after a hitch or a long load the two still agree to within one tick. So when the catch-up budget or slow motion drops ticks, time runs ahead of the physics: a timeout on a flight or a controller measured in time runs fast. Measure those in simTime, or set Project Settings → Script clock to "simulation", which makes time and dt follow the simulation.
@@ -1489,6 +1497,10 @@ node:setTint{ color =, alpha =, rim =, rimStrength =, ambient =, emissive =, emi
 Every field is optional and the ones you leave out KEEP their value, so a hit flash that rewrites the colour each frame does not cost the model its rim or its ambient lift. node:setTint() with nothing takes the whole tint away.
 
 Not a Material. A Material says what a thing is MADE OF and supersedes the materials a model was imported with; a tint leaves all of that alone. Reachable as a component too — node:getcomponent("Tint").color = color(1, 0.3, 0.3) — so an animation clip can key a flash.
+
+### `node:snap`
+
+node:snap() — draw this node where it stands now, not blended in from where the last tick left it. A node fixedUpdate moves is drawn partway between its last two tick poses, like a dynamic body, so it glides at any frame rate; a teleport, a respawn or a camera cut should not glide, so call this after one. Lasts until the node's next move. A dynamic body's position write already snaps.
 
 ### `node:sound`
 

@@ -57,6 +57,7 @@ mod agents_guide;
 mod anim;
 mod app_settings;
 mod touch;
+mod tick_blend;
 mod frame_pace;
 mod model_textures;
 #[cfg(feature = "editor-ui")]
@@ -193,6 +194,8 @@ mod scene_texture_gate_tests;
 mod tick_overload_tests;
 #[cfg(test)]
 mod spring_clock_tests;
+#[cfg(test)]
+mod tick_blend_tests;
 #[cfg(test)]
 mod underwater_look_tests;
 #[cfg(test)]
@@ -3357,6 +3360,9 @@ struct Editor {
     /// with that tick's carry: a node found elsewhere when the next tick
     /// starts was moved outside `fixedUpdate`. See `warn_kinematic_moved_between_ticks`.
     kin_tick_poses: Vec<(Entity, DVec3, f64)>,
+    /// What the fixed step moved, drawn blended between ticks: see
+    /// `tick_blend`.
+    tick_blend: tick_blend::TickBlend,
     /// Kinematic bodies told so this Play, by entity index.
     kin_between_ticks_warned: std::collections::HashSet<u32>,
     /// Compounds exempt from distant-craft LOD (`assembly.keepLive`): they stay

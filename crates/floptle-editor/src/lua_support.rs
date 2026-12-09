@@ -141,6 +141,7 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---@field distanceTo fun(self: Node, other: Node|Vec3): number Distance to a node or a world point, measured in WORLD space. distance(a, b) compares LOCAL positions, which stops being the same answer the moment one of the two is parented.
 ---@field distanceFlat fun(self: Node, other: Node|Vec3, up?: Vec3): number Distance ignoring the up axis (default +Y): the \"have I arrived?\" test for anything walking on ground it does not control the height of. Pass an up for a planet.
 ---@field setParent fun(self: Node, parent: Node|nil, opts?: table) Move under another node (nil = top level). Keeps the world pose unless { keepWorld = false }, which keeps the local numbers.
+---@field snap fun(self: Node) Draw the node where it stands now, not blended in from its last tick pose: call after a teleport, respawn or cut made in fixedUpdate.
 ---@field lookAt fun(self: Node, target: Node|Vec3, up?: Vec3) Point this node at another node or a world point. Sets yaw + pitch and leaves roll alone; pass an up and it sets roll too.
 ---@field setUp fun(self: Node, up: Vec3, forward?: Vec3) Turn so +Y lies along a world direction (a surface normal), any hemisphere; with a forward, -Z faces it as nearly as the up allows.
 ---@field setAngles fun(self: Node, yaw: number, pitch: number, roll: number) Set all three angles at once, composed exactly as given, canonical or not.
@@ -536,6 +537,17 @@ simDt = 0.0
 ---pass, so update reads the step its positions were drawn over.
 ---@type number
 drawDt = 0.0
+
+---How far the drawn frame stands into the tick after the last one, 0 to 1:
+---the fraction bodies and nodes fixedUpdate moved are drawn at between their
+---last two tick poses. Set after the frame's ticks, so lateUpdate reads this
+---frame's; 0 inside fixedUpdate. Blend tick-rate state by it to draw it smooth.
+---@type number
+tickAlpha = 0.0
+
+---The `time` the last gameplay tick ran at; in fixedUpdate, this tick's.
+---@type number
+tickTime = 0.0
 
 ---The tunables this script declares (shown in the Inspector).
 ---@type table<string, number>

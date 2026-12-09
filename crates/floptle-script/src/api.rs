@@ -6302,6 +6302,17 @@ fn node_lookup_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlua::Res
     methods.set("getparent", f.clone())?;
     methods.set("getParent", f)?;
 }
+// node:snap() — draw this node where it stands now, not blended in from the
+// last tick's pose: a teleport made in fixedUpdate, a respawn, a cut.
+{
+    let snaps = shared.snap_requests.clone();
+    let f = lua.create_function(move |_, this: Table| {
+        let e: u32 = this.raw_get("__id")?;
+        snaps.borrow_mut().insert(e);
+        Ok(())
+    })?;
+    methods.set("snap", f)?;
+}
 // node:getscript("health") — a handle on that script, by the name the editor
 // shows. The kind stored on the node is its path under `scripts/` without the
 // extension, so a file in a folder is "forgery/playermovement" while every
