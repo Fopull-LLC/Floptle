@@ -182,3 +182,42 @@ fn a_dig_near_a_face_remeshes_the_neighbour_that_reads_it() {
     assert!(r.made_at[&next] > next_before, "the neighbour reading the dig was not meshed again");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **A dig a frame meshes its chunks about once, not once a frame.** Each
+/// dig asks for the chunks it bit again, and a job a newer one has replaced
+/// is dropped where it waits rather than meshed: the workers make about one
+/// mesh per chunk for the run of digs, and the last ones land promptly once
+/// the digging stops.
+#[test]
+fn a_dig_every_frame_meshes_its_chunks_about_once() {
+    use crate::terrain_edit::{DRAWN_GATHERS, DRAWN_SENT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some((mut ed, ground, probe, dir)) = mound("every-frame") else { return };
+    let (sent0, made0) = (DRAWN_SENT.load(Relaxed), DRAWN_GATHERS[0].load(Relaxed));
+    let frames = 60;
+    for _ in 0..frames {
+        set(&ed, probe, "dig");
+        frame(&mut ed);
+    }
+    let stopped = std::time::Instant::now();
+    loop {
+        frame(&mut ed);
+        let r = &ed.terrain_render[&ground];
+        if r.pending.is_empty() && ed.terrain_chunks_dirty.get(&ground).is_none_or(|d| d.is_empty()) && ed.terrain_op_job.is_none() {
+            break;
+        }
+        assert!(stopped.elapsed().as_secs() < 30, "the digs' meshes never all landed: {} pending", r.pending.len());
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let landed = stopped.elapsed();
+    let (sent, made) = (DRAWN_SENT.load(Relaxed) - sent0, DRAWN_GATHERS[0].load(Relaxed) - made0);
+    let c = ed.terrain_chunk_info(ground, DVec3::from(TOP)).chunk;
+    let field = &ed.terrains[&ground].field;
+    let r = &ed.terrain_render[&ground];
+    assert!(field.mesh_inputs_stamp(c, 1) <= r.made_at[&c], "the dug chunk was left older than the ground");
+    eprintln!("{frames} digs: {sent} drawn jobs sent, {made} meshed; the last landed {landed:?} after the digging stopped");
+    assert!(sent >= frames, "the fixture: only {sent} jobs sent for {frames} digs");
+    assert!(made * 3 < sent, "{made} of {sent} jobs meshed for {frames} digs: replaced jobs were meshed anyway");
+    assert!(landed.as_secs_f32() < 2.0, "the last meshes landed {landed:?} after the digging stopped");
+    let _ = std::fs::remove_dir_all(&dir);
+}
