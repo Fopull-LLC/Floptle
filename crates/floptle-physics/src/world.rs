@@ -290,6 +290,11 @@ pub struct PhysicsWorld {
     /// its own friction times this. A node not here grips by 1. Set by the
     /// driver from the scene, every step it changes.
     pub surface_friction: std::collections::HashMap<u32, f32>,
+    /// How slippery each terrain palette slot is (`terrain.setSlotFriction`),
+    /// by the slot a voxel is painted: a terrain contact grips by the slot at
+    /// the point it touches in place of its node's surface friction. A slot
+    /// not here keeps the node's. See [`Self::set_slot_friction`].
+    slot_friction: Vec<(u8, f32)>,
     pub colliders: Vec<AnchoredCollider>,
     pub bodies: Vec<Body>,
     /// Contacts resolved on the most recent `step` (cleared each step), sim frame.
@@ -469,6 +474,7 @@ impl Default for PhysicsWorld {
             last_dt: 0.0,
             in_tick: false,
             surface_friction: std::collections::HashMap::new(),
+            slot_friction: Vec::new(),
             colliders: Vec::new(),
             bodies: Vec::new(),
             contacts: Vec::new(),
@@ -4146,7 +4152,7 @@ impl PhysicsWorld {
                     let cp = face.iter().fold(Vec3::ZERO, |a, h| a + h.0) / k;
                     let n = (face.iter().fold(Vec3::ZERO, |a, h| a + h.1)).normalize_or(n0);
                     let pen = face.iter().map(|h| h.2).fold(0.0f32, f32::max);
-                    let grip = self.surface_of(self.colliders[ci].eid);
+                    let grip = self.grip_of(ci, cp, n);
                     self.rigid_impulse(bi, grip, cp, n, pen, &mut push_budget, &mut rot_budget);
                     self.note_body_contact(bi, n);
                     self.contacts.push(Contact { body: bi, collider: ci, point: cp, normal: n });
@@ -4179,6 +4185,35 @@ impl PhysicsWorld {
                 }
             }
         }
+    }
+
+    /// Set how slippery terrain palette slots are: `(slot, friction)` pairs,
+    /// the slot as voxels are painted with it (1-based), the friction 0 or
+    /// more (0.1 is ice, 1 ordinary). Slots left out keep their terrain's.
+    pub fn set_slot_friction(&mut self, slots: &[(u8, f32)]) {
+        if self.slot_friction != slots {
+            self.slot_friction = slots.to_vec();
+        }
+    }
+
+    /// The slot frictions [`Self::set_slot_friction`] last set.
+    pub fn slot_friction(&self) -> &[(u8, f32)] {
+        &self.slot_friction
+    }
+
+    /// How slippery collider `ci` is where a contact at `cp` (sim frame)
+    /// presses along `n`: on terrain, the friction of the palette slot
+    /// painted just under the point, where one is set; anywhere else, and on
+    /// a slot with none, its node's ([`Self::surface_of`]).
+    fn grip_of(&self, ci: usize, cp: Vec3, n: Vec3) -> f32 {
+        let Some(c) = self.colliders.get(ci) else { return 1.0 };
+        let node = self.surface_of(c.eid);
+        if self.slot_friction.is_empty() {
+            return node;
+        }
+        let Some(t) = c.shape.chunk_terrain() else { return node };
+        let slot = t.slot_at(cp - c.offset, n);
+        self.slot_friction.iter().find(|s| s.0 == slot).map_or(node, |s| s.1.max(0.0))
     }
 
     /// How slippery the surface of node `eid` is: its `SurfaceFriction`, or 1.
@@ -4441,7 +4476,7 @@ impl PhysicsWorld {
             // finds: it grounds the body, and its load feeds friction.
             if let Some(h) = swept {
                 impact_dv += h.dv;
-                grip_now = grip_now.min(self.surface_of(self.colliders.get(h.collider).and_then(|c| c.eid)));
+                grip_now = grip_now.min(self.grip_of(h.collider, h.point, h.normal));
                 self.note_body_contact(bi, h.normal);
                 self.contacts.push(Contact { body: bi, collider: h.collider, point: h.point, normal: h.normal });
             }
@@ -4588,7 +4623,7 @@ impl PhysicsWorld {
                             let vt = self.bodies[bi].vel - n * vn;
                             self.bodies[bi].vel = vt - n * vn * rest;
                             impact_dv += -vn * (1.0 + rest);
-                            grip_now = grip_now.min(self.surface_of(self.colliders[ci].eid));
+                            grip_now = grip_now.min(self.grip_of(ci, c - n * radius, n));
                         }
                         self.note_body_contact(bi, n);
                         self.contacts.push(Contact {
@@ -4636,7 +4671,8 @@ impl PhysicsWorld {
                     }
                     let vn = vel.dot(n);
                     if let Some(ci) = ci {
-                        grip_now = grip_now.min(self.surface_of(self.colliders[ci].eid));
+                        let under = self.bodies[bi].pos - up * radius;
+                        grip_now = grip_now.min(self.grip_of(ci, under, n));
                     }
                     if vn < 0.0 {
                         let rest = self.bodies[bi].restitution;
@@ -6684,6 +6720,60 @@ mod swept_tests {
         let ice = slide(Some(0.1));
         assert!(rock > 1.5 && rock < 4.0, "on an ordinary floor it slid {rock} m; friction 0.5 stops it in about 2.5");
         assert!(ice > 3.0 * rock, "on ice it slid {ice} m against {rock}");
+    }
+
+    /// **Ground grips by the slot it is painted with.** One terrain, rock
+    /// (slot 3) to the west and ice (slot 4, friction 0.1) to the east, the
+    /// terrain's own surface friction 0.8: the same shove slides a ball
+    /// nearly as far across the ice as it would with no friction at all, and
+    /// well past twice as far as across the rock; a body at
+    /// rest on the ice is held by the ice's grip, which is what a wheel's tyre
+    /// grip is scaled by, and one on the rock by the terrain's, its slot
+    /// having none of its own. With no slot set, both grip as the terrain.
+    #[test]
+    fn ground_grips_by_the_slot_it_is_painted_with() {
+        let world = |slots: &[(u8, f32)]| {
+            let mut w = PhysicsWorld::new(GravityField::uniform(Vec3::new(0.0, -9.81, 0.0)));
+            let mut field = floptle_field::ChunkField::new(0.5);
+            field.fill_with_rgba(
+                Vec3::new(-40.0, -3.0, -6.0),
+                Vec3::new(40.0, 3.0, 6.0),
+                |p| p.y,
+                |p| if p.x >= 0.0 { [210, 225, 255, 4] } else { [110, 100, 90, 3] },
+            );
+            w.add_collider(Box::new(crate::ChunkTerrain::new(field)));
+            w.colliders.last_mut().unwrap().eid = Some(7);
+            w.surface_friction.insert(7, 0.8);
+            w.set_slot_friction(slots);
+            w
+        };
+        // A ball settled at `x`, then shoved at 5 m/s away from the border:
+        // how far it slid, and the grip it was held by at rest.
+        let slide = |slots: &[(u8, f32)], x: f32| {
+            let mut w = world(slots);
+            let mut b = Body::sphere(Vec3::new(x, 0.5, 0.0), 0.5);
+            b.friction = 0.5;
+            let bi = w.add_body(b);
+            for _ in 0..30 {
+                w.step(1.0 / 60.0);
+            }
+            let grip = w.bodies[bi].surface_grip;
+            let x0 = w.bodies[bi].pos.x;
+            w.bodies[bi].vel = Vec3::new(5.0 * x.signum(), 0.0, 0.0);
+            for _ in 0..120 {
+                w.step(1.0 / 60.0);
+            }
+            ((w.bodies[bi].pos.x - x0).abs(), grip)
+        };
+        let ice_slot = [(4u8, 0.1f32)];
+        let (rock, rock_grip) = slide(&ice_slot, -6.0);
+        let (ice, ice_grip) = slide(&ice_slot, 6.0);
+        assert!(rock > 1.0 && rock < 5.0, "on the rock it slid {rock} m");
+        assert!(ice > 2.5 * rock && ice > 8.5, "on the ice it slid {ice} m (10 is no friction at all) against {rock} on the rock");
+        assert!((ice_grip - 0.1).abs() < 1e-5, "a body on the ice is held by {ice_grip}, not the ice's 0.1");
+        assert!((rock_grip - 0.8).abs() < 1e-5, "a body on the rock is held by {rock_grip}, not the terrain's 0.8");
+        let (plain_east, plain_grip) = slide(&[], 6.0);
+        assert!((plain_grip - 0.8).abs() < 1e-5 && (plain_east - rock).abs() < 0.3, "with no slot set the east grips as the terrain: {plain_east} m, {plain_grip}");
     }
 
     /// **A sweep can start against the floor.** A sphere resting on a floor

@@ -5251,6 +5251,13 @@ impl ScriptHost {
         }
     }
 
+    /// The palette slots scripts gave a friction (`terrain.setSlotFriction`),
+    /// as `(slot, friction)` with the slot as voxels are painted (1-based).
+    pub fn terrain_slot_friction(&self) -> Vec<(u8, f32)> {
+        let s = self.terrain_slots.borrow();
+        s.friction.iter().enumerate().filter_map(|(i, f)| f.map(|f| ((i + 1).min(255) as u8, f))).collect()
+    }
+
     /// The slot Materials scripts set since the last take, in order, 0-based
     /// (`None`: the slot's Material taken away).
     pub fn take_terrain_slot_sets(&self) -> Vec<(usize, Option<floptle_core::Material>)> {

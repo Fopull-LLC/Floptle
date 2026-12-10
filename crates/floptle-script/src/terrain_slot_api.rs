@@ -1,6 +1,7 @@
 //! `terrain.slotMaterial` / `terrain.setSlotMaterial` / `terrain.slotCount`:
 //! a script reads and sets the Material a terrain palette slot carries, the
-//! same keys `node:setMaterial{...}` takes.
+//! same keys `node:setMaterial{...}` takes. `terrain.setSlotFriction` /
+//! `terrain.slotFriction`: how slippery the ground painted with a slot is.
 //!
 //! The engine publishes every slot's Material ([`SlotMaterials::view`]) and
 //! takes the sets a pass made ([`SlotMaterials::sets`]) after it. A set
@@ -21,6 +22,9 @@ pub struct SlotMaterials {
     /// `(slot, Material)` sets since the engine last took them, 0-based;
     /// `None` takes a slot's Material away.
     pub sets: Vec<(usize, Option<floptle_core::Material>)>,
+    /// How slippery each slot is, 0-based, as `terrain.setSlotFriction` set
+    /// it; `None` (or past the end) keeps the terrain's own.
+    pub friction: Vec<Option<f32>>,
 }
 
 pub(crate) type SlotShared = Rc<RefCell<SlotMaterials>>;
@@ -76,6 +80,47 @@ pub(crate) fn install(lua: &Lua, shared: SlotShared) -> mlua::Result<()> {
     {
         let s = shared.clone();
         terrain.set("slotCount", lua.create_function(move |_, ()| Ok(s.borrow().view.len()))?)?;
+    }
+
+    // terrain.setSlotFriction(slot, f | nil): how slippery ground painted
+    // with the slot is, for everything that touches it: 0.1 is ice, 1
+    // ordinary. nil gives the slot back its terrain's surface friction.
+    {
+        let s = shared.clone();
+        terrain.set(
+            "setSlotFriction",
+            lua.create_function(move |_, (slot, f): (i64, Option<f64>)| {
+                const CALL: &str = "terrain.setSlotFriction";
+                let mut s = s.borrow_mut();
+                let i = slot_index(CALL, slot, s.view.len())?;
+                let f = match f {
+                    None => None,
+                    Some(f) if f.is_finite() && f >= 0.0 => Some(f as f32),
+                    Some(f) => {
+                        return Err(mlua::Error::runtime(format!("{CALL}({slot}, {f}): a friction is 0 or more (0.1 is ice, 1 is ordinary)")));
+                    }
+                };
+                if s.friction.len() <= i {
+                    s.friction.resize(i + 1, None);
+                }
+                s.friction[i] = f;
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // terrain.slotFriction(slot) → what terrain.setSlotFriction set it to, or
+    // nil for a slot that grips as its terrain does.
+    {
+        let s = shared.clone();
+        terrain.set(
+            "slotFriction",
+            lua.create_function(move |_, slot: i64| {
+                let s = s.borrow();
+                let i = slot_index("terrain.slotFriction", slot, s.view.len())?;
+                Ok(s.friction.get(i).copied().flatten().map(f64::from))
+            })?,
+        )?;
     }
 
     // terrain.slotMaterial(slot) → the slot's own Material as a setMaterial

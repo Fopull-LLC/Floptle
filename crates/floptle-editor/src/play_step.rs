@@ -1274,6 +1274,7 @@ impl Editor {
                     sim.sync_dynamic_params(&self.world);
                     sim.sync_joints(&mut self.world);
                     sim.sync_surface_friction(&self.world);
+                    sim.world.set_slot_friction(&self.script_host.terrain_slot_friction());
                     for (eid, v) in self.script_host.take_body_changes() {
                         sim.set_body_velocity(eid, Vec3::new(v[0], v[1], v[2]));
                         // A script's velocity is in the frame the body is in

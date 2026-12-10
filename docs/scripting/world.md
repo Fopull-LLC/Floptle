@@ -223,6 +223,8 @@ end
 | `terrain.slotCount()` → `n` | how many slots the texture palette has |
 | `terrain.slotMaterial(slot)` → `table` | the slot's own Material, in `node:setMaterial`'s keys; `nil` when it draws with its terrain's |
 | `terrain.setSlotMaterial(slot, opts)` | give a slot a Material of its own (keys laid over the one it has); `nil` gives it back to its terrain's. A run's sets are undone on Stop |
+| `terrain.setSlotFriction(slot, f)` | how slippery ground painted with the slot is, for bodies and tyres alike: 0.1 is ice, 1 ordinary. It replaces the terrain's `node:setSurfaceFriction` where that slot is underfoot; `nil` gives the slot back to it. Lasts until Play stops |
+| `terrain.slotFriction(slot)` → `number` | what `terrain.setSlotFriction` set; `nil` for a slot that grips as its terrain does |
 | `terrain.height(x, z)` → `y` | world Y of the highest surface under (x,z); `nil` if none |
 | `terrain.surfaceBelow(points, dirs [, maxDist [, opts]])` → `dists [, flags]` | the ground along a direction for many points in one call, off the field: a water sim's flood front, scatter, footprints (below) |
 | `terrain.yields()` → `list` | the reports for edits that have **landed** since the last call (drained) |

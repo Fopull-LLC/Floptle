@@ -2312,6 +2312,53 @@ fn a_script_reads_and_sets_a_terrain_slots_material() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **A script sets how slippery a palette slot is, and the engine reads it
+/// by the slot voxels are painted with.** `terrain.setSlotFriction(3, 0.1)`
+/// reads back, reaches the engine as slot 3; nil gives a slot back to its
+/// terrain; a slot past the palette and a negative friction are refused.
+#[test]
+fn a_script_sets_a_terrain_slots_friction() {
+    let dir = std::env::temp_dir().join(format!("floptle_script_test_slot_friction_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_script(
+        &dir,
+        "grip",
+        "function start()\n\
+           log(tostring(terrain.slotFriction(3)))\n\
+           terrain.setSlotFriction(3, 0.1)\n\
+           terrain.setSlotFriction(1, 2)\n\
+           terrain.setSlotFriction(1, nil)\n\
+           log(string.format('%.2f', terrain.slotFriction(3)))\n\
+           log(tostring(select(2, pcall(terrain.setSlotFriction, 5, 0.1))))\n\
+           log(tostring(select(2, pcall(terrain.setSlotFriction, 2, -1))))\n\
+         end\n",
+    );
+    let mut world = World::default();
+    let e = world.spawn();
+    world.insert(e, Transform::IDENTITY);
+    world.insert(e, Scripts(vec![floptle_core::ScriptInst {
+        kind: "grip".into(),
+        enabled: true,
+        params: Vec::new(),
+        refs: Vec::new(),
+        strs: Vec::new(),
+        pinned_bools: None,
+    }]));
+    let mut host = ScriptHost::new();
+    host.set_terrain_slot_materials(vec![None; 4]);
+    host.set_playing(true);
+    host.run(&mut world, &dir, 0.016, 0.016);
+    assert!(host.errors().is_empty(), "{:?}", host.errors());
+    let said: Vec<String> = host.drain_logs().into_iter().map(|l| l.msg).collect();
+    assert_eq!(said[0], "nil", "{said:?}");
+    assert_eq!(said[1], "0.10", "{said:?}");
+    assert!(said[2].contains("slot 5") && said[2].contains("4 slots"), "{said:?}");
+    assert!(said[3].contains("0 or more"), "{said:?}");
+    assert_eq!(host.terrain_slot_friction(), vec![(3, 0.1)], "the engine reads slot 3 as 0.1, and slot 1 given back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `ui.wantsPointer()` answers what the engine published for this frame.
 #[test]
 fn ui_wants_pointer_reads_what_the_engine_published() {

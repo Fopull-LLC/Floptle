@@ -28,7 +28,7 @@ each group, and meant to be searched.
 - [game UI — text, buttons & hooks](#game-ui--text-buttons--hooks) — 79
 - [networking — net.*, synced](#networking--net-synced) — 41
 - [scenes — load, unload & persist](#scenes--load-unload--persist) — 6
-- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 43
+- [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 45
 - [pathfinding — nav.*](#pathfinding--nav) — 26
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
 - [weather — wind](#weather--wind) — 6
@@ -3172,6 +3172,10 @@ terrain.setDetail(scale) — a view-distance / terrain-detail setting: every ter
 
 terrain.setShape("natural" | "faceted" | level) — how dug, raised and sculpted ground is drawn, for the session, in place of the project's Terrain shape setting (nil goes back to it). "natural" (level 4) gives curved ground as many vertices as its curve needs, each on the terrain's own surface, so a 3 m dig on 1.5 m voxels is round, no straight piece of its rim over 0.3 m; flat ground is never split and costs nothing more. "faceted" (level 0) is one vertex a voxel, the crisp low-poly look: a dig is a polygon of voxel-long sides. Levels 1 to 3 are between. On a generated world only ground that was dug or raised is subdivided; its own relief is drawn as it was. Meshing an edited chunk costs about 1×, 1.1×, 1.9×, 4× and 8× (levels 0 to 4) of the faceted cost where the ground curves. Refuses: any other name.
 
+### `terrain.setSlotFriction`
+
+terrain.setSlotFriction(slot, f | nil) — how slippery ground painted with a palette slot is, for everything that touches it: what stands, rolls or drives on it grips by its own friction times f, as node:setSurfaceFriction does for a whole node. 0.1 is ice, 1 ordinary ground, above 1 grippier. Where the slot is underfoot it replaces the terrain's own surface friction; a slot with none set keeps the terrain's. nil gives the slot back to its terrain. Takes effect on the next physics step and lasts until Play stops. e.g. terrain.setSlotFriction(4, 0.1) -- slot 4 is ice. Refuses: a slot outside 1 to terrain.slotCount(), a friction below 0.
+
 ### `terrain.setSlotMaterial`
 
 terrain.setSlotMaterial(slot, { ... } | nil) — give a palette slot a Material of its own, with node:setMaterial's keys: the ground painted with that slot shines, glows, takes its own normal map at its own strength (negative turns bumps into dents) or goes unlit, whatever the terrain's Material is. The keys given are laid over the slot's own Material and the rest keep their values; a slot without one starts from the default Material. nil gives the slot back to its terrain's Material. A new texture or map path is read in the background, the others draw straight away. Sets made during Play last for the run: Stop puts the palette's Materials back. Set from an editor action, it is a change to the scene, saved with its palette. Refuses: a slot outside 1 to terrain.slotCount(), a key setMaterial does not take.
@@ -3187,6 +3191,10 @@ terrain.slotAt(x, y, z) — the texture-palette slot at a world point, or nil wh
 ### `terrain.slotCount`
 
 terrain.slotCount() → how many slots the terrain texture palette has. Slots are numbered from 1, as terrain.paintTexture and terrain.slotMaterial number them.
+
+### `terrain.slotFriction`
+
+terrain.slotFriction(slot) → what terrain.setSlotFriction set the palette slot to, or nil for a slot that grips as its terrain does. Refuses: a slot outside 1 to terrain.slotCount().
 
 ### `terrain.slotMaterial`
 

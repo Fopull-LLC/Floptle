@@ -909,6 +909,14 @@ impl ChunkTerrain {
         (self.rot.inverse() * p) / self.scale.max(1e-6)
     }
 
+    /// The palette slot the ground is painted at `p` (the collider's frame),
+    /// read half a voxel into it along `-n`, the way out of the ground there:
+    /// the voxel a contact on the surface is resting on.
+    pub fn slot_at(&self, p: Vec3, n: Vec3) -> u8 {
+        let half = 0.5 * self.field.voxel() * self.scale.max(1e-6);
+        self.field.color(self.to_local(p - n * half))[3]
+    }
+
     /// **How far a query looks** for a triangle — the field's own narrow band.
     ///
     /// The band is exactly how far the field carries a meaningful distance, so

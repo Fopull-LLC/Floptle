@@ -2780,6 +2780,47 @@ mod wheel_friction_tests {
         assert!(shadow.world.single_wheel_friction, "a shadow sim ran different wheel physics");
     }
 
+    /// **A script's slot friction reaches the sim.** `terrain.setSlotFriction`
+    /// in a game's start is in the physics by the slot voxels are painted
+    /// with, from the next tick; taken back with nil, it is gone again.
+    #[test]
+    fn a_scripts_slot_friction_reaches_the_sim() {
+        let dir = std::env::temp_dir().join(format!("floptle_slot_friction_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        floptle_vfs::create_dir_all(dir.join("scripts")).unwrap();
+        floptle_vfs::write(
+            dir.join("scripts/grip.lua"),
+            "local n = 0\nfunction start() terrain.setSlotFriction(2, 0.1) end\nfunction fixedUpdate() n = n + 1 if n == 5 then terrain.setSlotFriction(2, nil) end end\n",
+        )
+        .unwrap();
+        let mut ed = crate::Editor { project_root: dir.clone(), ..Default::default() };
+        ed.terrain_textures = vec![String::new(); 4];
+        let e = ed.world.spawn();
+        ed.world.insert(e, floptle_core::Transform::IDENTITY);
+        ed.world.insert(
+            e,
+            floptle_core::Scripts(vec![floptle_core::ScriptInst {
+                kind: "grip".into(),
+                enabled: true,
+                params: Vec::new(),
+                refs: Vec::new(),
+                strs: Vec::new(),
+                pinned_bools: None,
+            }]),
+        );
+        ed.toggle_play();
+        for _ in 0..2 {
+            ed.play_step(1.0 / 60.0, true);
+        }
+        assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+        assert_eq!(ed.sim.as_ref().unwrap().world.slot_friction(), &[(2, 0.1)], "the script's ice is not in the sim");
+        for _ in 0..8 {
+            ed.play_step(1.0 / 60.0, true);
+        }
+        assert!(ed.sim.as_ref().unwrap().world.slot_friction().is_empty(), "the slot given back stayed icy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// **A surface's friction reaches the sim, and follows it.** An icy node's
     /// factor is in the sim it is built into, by the node's index; a script
     /// that thaws it mid-game is seen on the next sync.
