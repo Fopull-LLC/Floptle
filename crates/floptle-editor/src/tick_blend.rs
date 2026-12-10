@@ -23,10 +23,76 @@
 //! Nodes the fixed step does not write cost nothing: the world notes only
 //! the transforms handed out for writing while the tick's scripts run
 //! ([`floptle_core::World::record_transform_writes`]).
+//!
+//! **On a moving world the span is measured in that world's frame.** A
+//! planet on its rails moves before the tick's scripts run, and is drawn
+//! where the tick left it. A node placed in world coordinates beside it
+//! (top level, or under anything that is not a celestial) began the tick
+//! where the planet *was*, so blending from there drew it up to a whole
+//! tick's carry behind the ground it stands on: 1.5 to 6 m at a home
+//! planet's orbital speed, a jolt that changed with every frame's fraction.
+//! The start of its span moves by the carry of the frame it rides, exactly
+//! as a dynamic body's last tick pose does, so it is drawn where it stands
+//! on the planet as drawn. A node under a celestial already rides it through
+//! the hierarchy and needs nothing.
 
 use std::collections::{HashMap, HashSet};
 
-use floptle_core::{Entity, Transform, TransformBefore, World};
+use floptle_core::math::DVec3;
+use floptle_core::{CelestialBody, Entity, Parent, Transform, TransformBefore, World};
+
+/// How far one celestial's rails moved it this tick, with the sphere of
+/// influence a node must be in to ride it, measured from where it was.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TickFrame {
+    pub(crate) old_center: DVec3,
+    pub(crate) soi: f64,
+    pub(crate) delta: DVec3,
+}
+
+/// How far this tick's rails moved the frame node `e` rides, in its parent's
+/// frame, for the start of its span (see the module docs). `carried` is each
+/// body's own `node.carry`, which settles which frame a body rides; any other
+/// node rides the smallest sphere of influence that held it when the tick
+/// began. Nothing for a node under a celestial, or in no frame.
+pub(crate) fn frame_carry(
+    world: &World,
+    frames: &[TickFrame],
+    carried: &HashMap<u32, [f64; 3]>,
+    e: Entity,
+    from: &Transform,
+) -> DVec3 {
+    if frames.is_empty() {
+        return DVec3::ZERO;
+    }
+    let parent = world.get::<Parent>(e).map(|p| p.0);
+    let mut cur = Some(e);
+    while let Some(c) = cur {
+        if world.get::<CelestialBody>(c).is_some() {
+            return DVec3::ZERO;
+        }
+        cur = world.get::<Parent>(c).map(|p| p.0);
+    }
+    let pw = parent.map(|p| floptle_core::world_transform(world, p));
+    let d = match carried.get(&e.index()) {
+        Some(c) => DVec3::from_array(*c),
+        None => {
+            let at = match &pw {
+                Some(pw) => pw.translation + pw.rotation.as_dquat() * (from.translation * pw.scale.as_dvec3()),
+                None => from.translation,
+            };
+            frames
+                .iter()
+                .filter(|f| (at - f.old_center).length() <= f.soi)
+                .min_by(|a, b| a.soi.total_cmp(&b.soi))
+                .map_or(DVec3::ZERO, |f| f.delta)
+        }
+    };
+    match pw {
+        Some(pw) => (pw.rotation.as_dquat().inverse() * d) / pw.scale.as_dvec3().max(DVec3::splat(1e-9)),
+        None => d,
+    }
+}
 
 /// One node the last tick moved: where it stood when the tick began and
 /// where the tick left it, both in its parent's frame.
@@ -75,22 +141,39 @@ impl TickBlend {
 
     /// The tick is done: every noted node that really moved, and kept its
     /// parent, is a span to blend along. `snapped` are the nodes a script
-    /// asked to draw where they stand (`node:snap()`), and `skip` the nodes
-    /// something else already draws between ticks (dynamic bodies).
-    pub(crate) fn end_tick(&mut self, world: &mut World, snapped: &HashSet<u32>, skip: &HashSet<u32>) {
+    /// asked to draw where they stand (`node:snap()`), `skip` the nodes
+    /// something else already draws between ticks (dynamic bodies), and
+    /// `carry` how far the frame a node rides moved this tick, in its parent's
+    /// frame ([`frame_carry`]).
+    pub(crate) fn end_tick(
+        &mut self,
+        world: &mut World,
+        snapped: &HashSet<u32>,
+        skip: &HashSet<u32>,
+        carry: &dyn Fn(&World, Entity, &Transform) -> DVec3,
+    ) {
         self.pause(world);
         for (k, before) in self.pending.drain() {
             if snapped.contains(&k) || skip.contains(&k) || !world.is_alive(before.entity) {
                 continue;
             }
             let Some(&to) = world.get::<Transform>(before.entity) else { continue };
-            let parent = world.get::<floptle_core::Parent>(before.entity).map(|p| p.0);
+            let parent = world.get::<Parent>(before.entity).map(|p| p.0);
             // A node moved to another parent has two poses in two frames:
             // nothing between them means anything.
-            if to == before.transform || parent != before.parent {
+            if parent != before.parent {
                 continue;
             }
-            self.spans.insert(k, Span { entity: before.entity, from: before.transform, to });
+            // Only a node the tick moved rides a frame. One it only turned
+            // stands where it stood in the world, and keeps doing so.
+            let mut from = before.transform;
+            if to.translation != from.translation {
+                from.translation += carry(world, before.entity, &from);
+            }
+            if to == from {
+                continue;
+            }
+            self.spans.insert(k, Span { entity: before.entity, from, to });
         }
     }
 

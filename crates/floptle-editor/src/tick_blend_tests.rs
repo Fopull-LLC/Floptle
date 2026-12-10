@@ -174,3 +174,91 @@ fn a_snapped_teleport_never_glides() {
         "without node:snap() the teleport was drawn snapped too: the snap test proves nothing"
     );
 }
+
+/// **A node placed beside a moving planet in `fixedUpdate` is drawn on it.**
+/// A planet orbiting at 87 m/s moves 1.45 m a tick and is drawn where the
+/// tick left it. Three nodes are placed at a fixed offset from it every tick:
+/// a top-level kinematic body (the body's own carry settles its frame), a
+/// top-level prop with no body (it rides the sphere of influence it is in),
+/// and a hand under a turned, scaled rig that is not a celestial (the carry
+/// in the rig's frame). Blending each from where the planet *was* drew them
+/// up to a tick's carry behind it, a jolt that changed every frame. Over a
+/// frame clock running 0 to 6 ticks a frame, each holds its offset from the
+/// drawn planet.
+#[test]
+fn a_node_placed_beside_a_moving_planet_is_drawn_on_it_at_every_alpha() {
+    use floptle_core::math::{DVec3, Quat, Vec3};
+    use floptle_core::{BodyMode, CelestialBody, Matter, Name, Parent, RigidBody, ScriptInst, Scripts, Transform};
+    let dir = std::env::temp_dir().join(format!("floptle-tick-blend-planet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    let place = |name: &str, body: &str| {
+        std::fs::write(
+            dir.join(format!("scripts/{name}.lua")),
+            format!("function fixedUpdate(node, dt)\n local h = find('Home')\n {body}\nend\n"),
+        )
+        .unwrap();
+    };
+    place("crew", "node.x = h.x + 20; node.y = h.y + 60; node.z = h.z");
+    place("prop", "node.x = h.x - 20; node.y = h.y + 60; node.z = h.z");
+    // The rig turns +x to -z and doubles: world (h + (0, 60, 20)) is local
+    // (-(h.z + 20) / 2, (h.y + 60) / 2, h.x / 2).
+    place("hand", "node.x = -(h.z + 20) / 2; node.y = (h.y + 60) / 2; node.z = h.x / 2");
+    let mut ed = crate::Editor { project_root: dir.clone(), ..Default::default() };
+    let spawn = |ed: &mut crate::Editor, name: &str, at: DVec3| {
+        let e = ed.world.spawn();
+        ed.world.insert(e, Name(name.into()));
+        ed.world.insert(e, Transform { translation: at, ..Transform::IDENTITY });
+        e
+    };
+    let script = |ed: &mut crate::Editor, e, kind: &str| {
+        ed.world.insert(e, Matter::Empty);
+        ed.world.insert(
+            e,
+            Scripts(vec![ScriptInst { kind: kind.into(), enabled: true, params: Vec::new(), refs: Vec::new(), strs: Vec::new(), pinned_bools: None }]),
+        );
+    };
+    let sun = spawn(&mut ed, "Sun", DVec3::ZERO);
+    ed.world.insert(sun, CelestialBody { mu: 3.78e7, ..Default::default() });
+    let home = spawn(&mut ed, "Home", DVec3::new(5000.0, 0.0, 0.0));
+    ed.world.insert(home, CelestialBody { parent: "Sun".into(), a: 5000.0, mu: 1.0e4, soi: 500.0, ..Default::default() });
+    let crew = spawn(&mut ed, "Crew", DVec3::new(5020.0, 60.0, 0.0));
+    script(&mut ed, crew, "crew");
+    ed.world.insert(crew, RigidBody { mode: BodyMode::Kinematic, half_extents: [0.3, 0.9, 0.3], gravity: false, ..Default::default() });
+    let prop = spawn(&mut ed, "Prop", DVec3::new(4980.0, 60.0, 0.0));
+    script(&mut ed, prop, "prop");
+    let rig = ed.world.spawn();
+    ed.world.insert(rig, Name("Rig".into()));
+    ed.world.insert(
+        rig,
+        Transform { translation: DVec3::ZERO, rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), scale: Vec3::splat(2.0) },
+    );
+    let hand = spawn(&mut ed, "Hand", DVec3::ZERO);
+    ed.world.insert(hand, Parent(rig));
+    script(&mut ed, hand, "hand");
+    ed.toggle_play();
+    assert!(ed.playing, "did not enter play");
+    let want = [(crew, DVec3::new(20.0, 60.0, 0.0)), (prop, DVec3::new(-20.0, 60.0, 0.0)), (hand, DVec3::new(0.0, 60.0, 20.0))];
+    const JITTERY: [f32; 10] = [0.005, 0.016, 0.03, 0.008, 0.1, 0.0167, 0.004, 0.02, 0.033, 0.011];
+    let mut worst = [0.0f64; 3];
+    let mut start = None;
+    for k in 0..240 {
+        ed.play_step(JITTERY[k % JITTERY.len()], true);
+        assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+        let at = floptle_core::world_transform(&ed.world, home).translation;
+        start.get_or_insert(at);
+        if k < 10 {
+            continue;
+        }
+        for (i, (e, off)) in want.iter().enumerate() {
+            let got = floptle_core::world_transform(&ed.world, *e).translation - at;
+            worst[i] = worst[i].max((got - *off).length());
+        }
+    }
+    let travelled = (floptle_core::world_transform(&ed.world, home).translation - start.unwrap()).length();
+    assert!(travelled > 100.0, "the planet should have moved: {travelled:.1} m");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (name, w) in ["the kinematic body", "the prop", "the hand under a rig"].iter().zip(worst) {
+        assert!(w < 0.01, "{name} was drawn up to {w:.3} m off its place on the drawn planet");
+    }
+}

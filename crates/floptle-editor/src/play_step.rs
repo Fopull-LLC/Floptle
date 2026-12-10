@@ -1467,7 +1467,10 @@ impl Editor {
             Some(sim) if self.tick_blend.has_pending() => sim.interpolated_nodes().collect(),
             _ => Default::default(),
         };
-        self.tick_blend.end_tick(&mut self.world, &snapped, &skip);
+        let (frames, carried) = (&self.tick_frames, &self.tick_carry);
+        self.tick_blend.end_tick(&mut self.world, &snapped, &skip, &|w, e, from| {
+            crate::tick_blend::frame_carry(w, frames, carried, e, from)
+        });
     }
 
     /// Remember where the last tick left each kinematic body carried by a

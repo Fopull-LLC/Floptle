@@ -1508,7 +1508,7 @@ Not a Material. A Material says what a thing is MADE OF and supersedes the mater
 
 ### `node:snap`
 
-node:snap() — draw this node where it stands now, not blended in from where the last tick left it. A node fixedUpdate moves is drawn partway between its last two tick poses, like a dynamic body, so it glides at any frame rate; a teleport, a respawn or a camera cut should not glide, so call this after one. Lasts until the node's next move. A dynamic body's position write already snaps.
+node:snap() — draw this node where it stands now, not blended in from where the last tick left it. A node fixedUpdate moves is drawn partway between its last two tick poses, like a dynamic body, so it glides at any frame rate; on a moving world it is measured in that world's frame, so a node placed beside a planet every tick is drawn on the planet as drawn; a teleport, a respawn or a camera cut should not glide, so call this after one. Lasts until the node's next move. A dynamic body's position write already snaps.
 
 ### `node:sound`
 

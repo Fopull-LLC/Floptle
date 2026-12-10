@@ -216,6 +216,7 @@ impl Editor {
         // Filled below for whatever this tick carries; nothing moved, nothing
         // carried.
         self.tick_carry.clear();
+        self.tick_frames.clear();
         // Where the floating origin's focus is before anything moves: the
         // sim's frame rides the frame it is in (see the carry below).
         let focus = floptle_core::active_camera(&self.world)
@@ -333,6 +334,13 @@ impl Editor {
             });
         }
         self.space_rails_prev = rails_now;
+        self.tick_frames = (0..cb.len())
+            .map(|i| crate::tick_blend::TickFrame {
+                old_center: DVec3::from(bodies[i].pos) - deltas[i],
+                soi: sys.bodies[i].soi,
+                delta: deltas[i],
+            })
+            .collect();
         // Dominant-frame carry (the patched-conic frame, made physical): every
         // dynamic body inside a moving celestial's sphere of influence shifts
         // by that body's rails delta this tick — stand on an orbiting moon and

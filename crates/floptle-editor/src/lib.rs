@@ -3362,6 +3362,9 @@ struct Editor {
     /// ticks for the next frame pass (see space.rs, play_step.rs).
     tick_carry: std::collections::HashMap<u32, [f64; 3]>,
     frame_carry: std::collections::HashMap<u32, [f64; 3]>,
+    /// Every celestial's rails move this tick, for the frame a node the
+    /// tick's scripts moved is drawn in (see `tick_blend::frame_carry`).
+    tick_frames: Vec<tick_blend::TickFrame>,
     /// Every terrain collider's query-meshing totals as of the last frame
     /// (see `publish_query_meshing`).
     query_meshing_totals: (u64, f64, u64),
