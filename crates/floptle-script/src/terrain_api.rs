@@ -1553,7 +1553,9 @@ pub(crate) fn install_terrain_api(
     // ground's height above the radius; edits are not part of it. `channel`
     // is the nearest river or ravine, { index=, kind=, width=, depth=,
     // distance=, profile=, carve= }, `index` its place in
-    // terrain.planetRivers. nil off every generated body.
+    // terrain.planetRivers. `shelf` is the shelf over the ground there,
+    // { top=, bottom= }, nil where there is none. nil off every generated
+    // body.
     {
         let cols = colliders.clone();
         if let Ok(f) = lua.create_function(move |lua, pos: crate::math_api::LuaVec3| {
@@ -1600,6 +1602,12 @@ pub(crate) fn install_terrain_api(
                 c.set("profile", ch.profile as f64)?;
                 c.set("carve", (ch.carve * s) as f64)?;
                 out.set("channel", c)?;
+            }
+            if let Some([top, bottom]) = l.shelf {
+                let sh = lua.create_table()?;
+                sh.set("top", (top * s) as f64)?;
+                sh.set("bottom", (bottom * s) as f64)?;
+                out.set("shelf", sh)?;
             }
             Ok(Value::Table(out))
         }) {
@@ -1958,7 +1966,7 @@ pub(crate) const PLANET_KEYS: &[&str] = &[
     "craterMin", "craterMax", "patchBias", "patchThr", "subsoilDepth", "strataDepth",
     "corePaint", "craterDust", "surfaceA", "surfaceB", "subsoil", "strata", "deep", "pockets",
     "seam", "iceCaps", "mountains", "warp", "plateau", "terrace", "overhangs", "ravines", "rivers",
-    "biomes", "moistureScale", "deferCaves", "generator", "smallBody",
+    "biomes", "moistureScale", "deferCaves", "generator", "smallBody", "shelf",
 ];
 
 /// A small body's keys.
@@ -1973,6 +1981,7 @@ const OVERHANG_KEYS: &[&str] = &["depth", "scale", "strength"];
 const RAVINE_KEYS: &[&str] = &["count", "depth", "width", "length", "meander"];
 const RIVER_KEYS: &[&str] = &["count", "depth", "width", "seaLevel", "meander"];
 const BIOME_KEYS: &[&str] = &["slot", "color", "latitude", "altitude", "slope", "moisture", "nearRiver"];
+const SHELF_KEYS: &[&str] = &["level", "thickness", "slot", "color", "latitude", "latitudeEdge", "roughness", "scale"];
 
 /// The inner keys of a paint layer, and of the three special sub-tables.
 const PAINT_KEYS: &[&str] = &["slot", "color"];
@@ -2206,6 +2215,39 @@ fn relief_layers_from_table(t: &Table, fill: &mut floptle_field::procgen::Planet
                 slope: range(&rule, "slope"),
                 moisture: range(&rule, "moisture"),
                 near_river: rule.raw_get::<Option<f64>>("nearRiver").ok().flatten().map(|x| x as f32),
+            });
+        }
+    }
+    // `shelf`: one table, or a list of them as `biomes` is.
+    if let Some(v) = t.raw_get::<Option<Table>>("shelf").ok().flatten() {
+        let list: Vec<(String, Table)> = if v.raw_len() > 0 {
+            v.sequence_values::<Table>()
+                .enumerate()
+                .map(|(i, l)| {
+                    l.map(|l| (format!("{call} shelf[{}]", i + 1), l))
+                        .map_err(|_| mlua::Error::runtime(format!("{call} shelf[{}] is not a table", i + 1)))
+                })
+                .collect::<mlua::Result<_>>()?
+        } else {
+            vec![(format!("{call} shelf"), v)]
+        };
+        for (at, l) in list {
+            check_keys(&l, SHELF_KEYS, &at)?;
+            let d = pg::Shelf::default();
+            let color = l.raw_get::<Option<Table>>("color").ok().flatten().map(|c| {
+                [1, 2, 3].map(|k| c.raw_get::<Option<f64>>(k).ok().flatten().unwrap_or(1.0) as f32)
+            });
+            fill.shelf.push(pg::Shelf {
+                level: num(&l, "level", d.level),
+                thickness: l.raw_get::<Option<f64>>("thickness").ok().flatten().map(|x| x as f32),
+                paint: pg::LayerPaint {
+                    slot: l.raw_get::<Option<u32>>("slot").ok().flatten().map_or(d.paint.slot, |x| x as u8),
+                    color: color.unwrap_or(d.paint.color),
+                },
+                latitude: range(&l, "latitude"),
+                latitude_edge: num(&l, "latitudeEdge", d.latitude_edge),
+                roughness: num(&l, "roughness", d.roughness),
+                scale: num(&l, "scale", d.scale),
             });
         }
     }

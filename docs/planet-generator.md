@@ -38,6 +38,32 @@ end
 
 The points lie on the sphere of the planet's radius; the carved bed is below the ground there.
 
+## Shelves
+
+`shelf` lays real ground over the low ground: an ice shelf over a frozen sea, a salt crust over a dry basin, a lava crust over a molten lake. Where the finished ground (every relief layer, river, ravine and crater) is below `level`, the voxels from `level − thickness` up to `level` are solid. Where the ground comes up within `thickness` of the level, the shelf rests on it with no gap. Where it is deeper, the space under the shelf is open, and a Water Volume sea centred on the planet fills it as it fills any open space. A body stands on the shelf; one in the water under it floats up against its underside.
+
+```lua
+-- Sea ice 6 m thick over a sea at -6 m, at the poles only, with a rough top and underside.
+rivers = { seaLevel = -6 },
+shelf = { level = -5, thickness = 6, slot = 12, color = {0.85, 0.92, 0.98},
+          latitude = {58, 90}, latitudeEdge = 5, roughness = 0.4, scale = 30 },
+```
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `level` | 0 | Its top, metres above the radius |
+| `thickness` | none | Metres, down from `level`. Left out, the shelf is solid all the way down to the ground. Never thinner than 3 voxels, so it meshes and collides |
+| `slot`, `color` | 12, pale ice | Its paint |
+| `latitude`, `latitudeEdge` | everywhere, 5 | As the relief layers read them; past the band the thickness tapers to the thinnest a shelf can be over `latitudeEdge` degrees, and stops |
+| `roughness` | 0 | Relief on its top and underside, as a share of its thickness (of 4 voxels for a solid shelf) |
+| `scale` | 30 | The size of that relief, across the sphere |
+
+`shelf` also takes a list, `shelf = { {…}, {…} }`, for more than one: a crust over a deep lava sea and ice over the polar basins. Where they overlap they are one ground.
+
+A shelf is ordinary ground. Digs cut it and its voxels are saved like any edit. `terrain.slotAt`, yields, `terrain.raycast`, `terrain.surfaceBelow`, `terrain.query` and sculpting all treat it as ground. Caves keep under the ground's own crust and never open into the space under a shelf. From afar it is drawn as the surface, its colour shows from orbit, and the far seabed under it is drawn as the ground under any water. `terrain.layersAt` reports it as `shelf = { top, bottom }` while `height` stays the ground under it.
+
+A shelf costs the chunks its surfaces add: over a basin, up to twice the surface chunks, its top and its underside as well as the seabed. A solid shelf is filled whole inside, as rock deep in the ground is.
+
 ## Which layer made a place
 
 `terrain.layersAt(pos)` takes a world point over a generated planet and says how much each layer adds to the ground's height in that direction. It reads the generator's own functions, so the shares are the numbers the generator summed, not an estimate:
@@ -66,6 +92,7 @@ end
 | `overhangs` | How far the overhang layer moves the surface at the ground there: positive raises it. Not part of `height`, which is the ground along the direction |
 | `warp` | How far the warp moved the point the relief noise is read at |
 | `cell` | The spacing of the grid the layered ground is worked out on (0 without one) |
+| `shelf` | `{ top, bottom }`, the [shelf](#shelves) over the ground there, above the radius; `nil` where there is none. Not part of `height` |
 
 The ground between grid corners is blended from the corners, and so are the shares. A cut steeper than a cell is spread across one: a ravine's bank falls away over a fifth of its width, so on a world whose cells are about as wide as that, the bank reads as a wall a cell or two across.
 
@@ -453,5 +480,6 @@ A planet's save holds only the digs and edits made to it. Everything else is mad
 | 2 | A world with `caveDepth = 0` has no deep cave rock: its subsoil and strata show. |
 | 3 | Relief layers take `latitude`. |
 | 4 | Ground beside steep relief (ravine walls, terrace risers) is painted and shaped correctly: no untextured patches on ravine walls, no holes along their rims, and raycasts stop at the walls. |
+| 5 | Planets take [`shelf`](#shelves). A world without one is made exactly as version 4 made it. |
 
-`generator = 4` in the options picks a version. Without it, a world is made by the project's version, which `project.ron` holds as `terrain_generator`. A new project starts at the current version. Upgrading a project sets its version to the one its last engine used, so its worlds come out as they did before. Every save also records the version its ground was made by, and a project can raise its version without moving ground under the digs it has already saved.
+`generator = 5` in the options picks a version. Without it, a world is made by the project's version, which `project.ron` holds as `terrain_generator`. A new project starts at the current version. Upgrading a project sets its version to the one its last engine used, so its worlds come out as they did before. Every save also records the version its ground was made by, and a project can raise its version without moving ground under the digs it has already saved.

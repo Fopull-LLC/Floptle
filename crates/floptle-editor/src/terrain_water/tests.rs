@@ -387,3 +387,71 @@ fn probe_far_ground_under_a_sea() {
         }
     }
 }
+
+/// **A shelf holds up what lands on it and roofs the sea under it.** A
+/// generated world with a shelf 3 m thick at −2 m over deep basins, and a
+/// Water Volume sea centred on it at −3 m: over the deepest ground, a ball
+/// dropped on the shelf comes to rest on its top, above the water; a ball
+/// let go in the water under it floats up and stops against its underside,
+/// neither sinking to the seabed nor rising through it.
+#[test]
+fn a_shelf_holds_a_body_up_and_roofs_the_sea_under_it() {
+    let radius = 60.0f32;
+    let (level, thickness) = (-2.0f32, 3.0f32);
+    let fill = floptle_field::procgen::PlanetFill {
+        seed: 12,
+        radius,
+        voxel: 0.5,
+        relief: 20.0,
+        cave_depth: 0.0,
+        craters: 0,
+        shelf: vec![floptle_field::procgen::Shelf { level, thickness: Some(thickness), ..Default::default() }],
+        ..Default::default()
+    };
+    let field = floptle_field::procgen::generate_planet(&fill);
+    // The deepest ground of a few hundred directions: far under the shelf.
+    let d = (0..600)
+        .map(|k| {
+            let y = 1.0 - 2.0 * (k as f32 + 0.5) / 600.0;
+            let a = k as f32 * 2.399_963;
+            Vec3::new((1.0 - y * y).sqrt() * a.cos(), y, (1.0 - y * y).sqrt() * a.sin())
+        })
+        .min_by(|a, b| {
+            let h = |d: &Vec3| field.relief_layers(*d * radius).unwrap().height;
+            h(a).total_cmp(&h(b))
+        })
+        .unwrap();
+    let ground = field.relief_layers(d * radius).unwrap().height;
+    assert!(ground < level - thickness - 4.0, "the fixture: the deepest ground is at {ground:.1}, no room under the shelf");
+
+    let mut ed = crate::Editor::default();
+    let e = ed.world.spawn();
+    ed.world.insert(e, Transform::IDENTITY);
+    ed.world.insert(e, Matter::Terrain { id: 7, collision: Default::default() });
+    ed.world.insert(e, floptle_core::CelestialBody { mu: 9.8 * f64::from(radius * radius), body_radius: f64::from(radius), ..Default::default() });
+    ed.terrains.insert(e, EditorTerrain::new(field));
+    spawn(&mut ed, Transform::IDENTITY, water(WaterKind::Sea, radius - 3.0, [0.0; 3]), None);
+    let ball = |ed: &mut crate::Editor, h: f32| {
+        spawn(
+            ed,
+            Transform { translation: DVec3::from(d * (radius + h)), ..Transform::IDENTITY },
+            Matter::Empty,
+            None,
+        )
+    };
+    let on = ball(&mut ed, level + 0.7);
+    let under = ball(&mut ed, level - thickness - 1.5);
+    for b in [on, under] {
+        ed.world.insert(b, floptle_core::RigidBody { radius: 0.5, mass: 20.0, ..Default::default() });
+    }
+    ed.toggle_play();
+    for _ in 0..240 {
+        ed.play_step(1.0 / 60.0, true);
+    }
+    let height = |ed: &crate::Editor, b| floptle_core::world_transform(&ed.world, b).translation.length() as f32 - radius;
+    let (h_on, h_under) = (height(&ed, on), height(&ed, under));
+    assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+    assert!((h_on - (level + 0.5)).abs() < 0.2, "the ball dropped on the shelf is at {h_on:.2}, not resting on its top at {:.2}", level + 0.5);
+    let roof = level - thickness - 0.5;
+    assert!((h_under - roof).abs() < 0.2, "the ball under the shelf is at {h_under:.2}, not floating against its underside at {roof:.2}");
+}

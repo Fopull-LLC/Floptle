@@ -2424,3 +2424,39 @@ fn screen_draws_are_numbered_in_call_order() {
     assert!(texts[0] < rects[0] && rects[0] < rects[1] && rects[1] < texts[1], "texts {texts:?}, rects {rects:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// **A planet's `shelf` is one table or a list of them, and a misspelt key
+/// in either says which.** One shelf with no thickness is solid down to the
+/// ground; a list keeps its order and every key; an unknown key names the
+/// shelf it is in.
+#[test]
+fn a_planets_shelf_is_one_table_or_a_list() {
+    let lua = mlua::Lua::new();
+    let fill = |src: &str| {
+        let t: mlua::Table = lua.load(src).eval().unwrap();
+        crate::terrain_api::planet_fill_from_table(Some(&t))
+    };
+    let one = fill("return { shelf = { level = -5 } }").unwrap();
+    assert_eq!(one.shelf.len(), 1);
+    assert_eq!((one.shelf[0].level, one.shelf[0].thickness), (-5.0, None));
+    let two = fill(
+        "return { shelf = { { level = -18.5, thickness = 22, slot = 23, color = {0.5, 0.6, 0.7}, latitude = {58, 90}, latitudeEdge = 5, roughness = 0.4, scale = 30 }, { level = 2 } } }",
+    )
+    .unwrap();
+    assert_eq!(two.shelf.len(), 2);
+    let s = &two.shelf[0];
+    assert_eq!(
+        (s.level, s.thickness, s.paint.slot, s.paint.color, s.latitude, s.latitude_edge, s.roughness, s.scale),
+        (-18.5, Some(22.0), 23, [0.5, 0.6, 0.7], Some([58.0, 90.0]), 5.0, 0.4, 30.0)
+    );
+    assert_eq!(two.shelf[1].level, 2.0);
+    let err = fill("return { shelf = { { level = 1 }, { levle = 2 } } }").unwrap_err().to_string();
+    assert!(err.contains("shelf[2]") && err.contains("levle"), "{err}");
+    let err = fill("return { shelf = { thicknes = 2 } }").unwrap_err().to_string();
+    assert!(err.contains("shelf") && err.contains("thicknes"), "{err}");
+    // And it reads back from the genspec it is stored as.
+    let text = ron::to_string(&two).unwrap();
+    let back: floptle_field::procgen::PlanetFill = ron::from_str(&text).unwrap();
+    assert_eq!(back.shelf.len(), 2);
+    assert!(!ron::to_string(&fill("return {}").unwrap()).unwrap().contains("shelf"), "a world with no shelf names one in its genspec");
+}

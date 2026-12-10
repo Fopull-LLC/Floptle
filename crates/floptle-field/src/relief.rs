@@ -97,6 +97,9 @@ pub struct ReliefLayers {
     pub cell: f32,
     /// The river or ravine whose line passes nearest, on a world with any.
     pub channel: Option<ChannelAt>,
+    /// The shelf over the ground there, `[top, bottom]` above the radius;
+    /// `None` where there is none. `height` stays the ground's under it.
+    pub shelf: Option<[f32; 2]>,
 }
 
 /// A point's nearest river or ravine ([`ReliefLayers::channel`]).

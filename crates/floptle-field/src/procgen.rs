@@ -107,6 +107,10 @@ pub struct PlanetFill {
     pub ravines: Option<Ravines>,
     /// Rivers from the highlands down to the sea, each in a valley it carves.
     pub rivers: Option<Rivers>,
+    /// Shelves over the low ground: see [`Shelf`]. Absent from the text when
+    /// there are none, so a genspec without them reads back as the same string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shelf: Vec<Shelf>,
     /// Surface materials by latitude, altitude, slope, moisture and nearness
     /// to a river: the first rule that matches paints the ground.
     pub biomes: Vec<Biome>,
@@ -268,6 +272,10 @@ pub const LATITUDE_BANDS: u32 = 3;
 /// rims, and rays that passed through them. The ground is now the relief's,
 /// voxel for voxel.
 pub const DISTANCE_BOUNDED_BY_SLOPE: u32 = 4;
+/// The version the shelf layer ([`Shelf`]) arrived. A world without one is
+/// the world it was, voxel for voxel: the version marks what a spec naming a
+/// shelf needs, and changes nothing else.
+pub const SHELF_LAYER: u32 = 5;
 
 impl PlanetFill {
     /// The version this spec is made by: its own, or the oldest when it has
@@ -422,6 +430,51 @@ impl Default for Rivers {
     }
 }
 
+/// A shelf over low ground: ice over a frozen sea, a salt crust over a dry
+/// basin, a lava crust over a molten lake. Where the finished ground (every
+/// relief layer, river, ravine and crater) is below `level`, the voxels from
+/// `level − thickness` up to `level` are solid, of `paint`. Where the ground
+/// is nearer `level` than that, the shelf rests on it; where it is deeper,
+/// the space under the shelf is open, for a water volume to fill.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Shelf {
+    /// Its top, metres above the radius.
+    pub level: f32,
+    /// How thick it is, metres; `None` is solid down to the ground. Never
+    /// under [`SHELF_MIN_VOXELS`] voxels, so it meshes and collides.
+    pub thickness: Option<f32>,
+    pub paint: LayerPaint,
+    /// Only between these latitudes, degrees from the equator, read as the
+    /// relief layers read theirs. `None` is everywhere.
+    pub latitude: Option<[f32; 2]>,
+    /// Degrees over which the thickness tapers to nothing past `latitude`.
+    pub latitude_edge: f32,
+    /// Relief on the top and the underside, as a share of the thickness (of
+    /// four voxels for a solid shelf).
+    pub roughness: f32,
+    /// The size of that relief: its noise `scale` across the sphere.
+    pub scale: f32,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Shelf {
+            level: 0.0,
+            thickness: None,
+            paint: LayerPaint { slot: 12, color: [0.85, 0.92, 0.98] },
+            latitude: None,
+            latitude_edge: 5.0,
+            roughness: 0.0,
+            scale: 30.0,
+        }
+    }
+}
+
+/// The thinnest a shelf is, in voxels: thinner and it would neither mesh nor
+/// hold a body up.
+pub const SHELF_MIN_VOXELS: f32 = 3.0;
+
 /// One surface rule: ground matching every range given is painted `paint`.
 /// Ranges are `[min, max]`; one left out does not constrain.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -474,6 +527,7 @@ impl Default for PlanetFill {
             overhangs: None,
             ravines: None,
             rivers: None,
+            shelf: Vec::new(),
             biomes: Vec::new(),
             moisture_scale: 1.5,
             defer_caves: false,
@@ -789,6 +843,17 @@ pub fn pending_source_for(spec: &PlanetFill) -> Option<std::sync::Arc<dyn crate:
 pub(crate) struct Planet {
     shape: PlanetShape,
     spec: PlanetFill,
+    /// The spec's shelves; none on a small body, which has no level to
+    /// measure them from.
+    shelves: Vec<Shelf>,
+}
+
+/// What the shelves make of a block: nothing in it, all of it, or some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfClass {
+    Clear,
+    Solid,
+    Maybe,
 }
 
 impl Planet {
@@ -826,7 +891,183 @@ impl Planet {
             overhangs: spec.overhangs,
             small,
         };
-        Planet { shape, spec: spec.clone() }
+        let shelves = if spec.small_body.is_some() { Vec::new() } else { spec.shelf.clone() };
+        Planet { shape, spec: spec.clone(), shelves }
+    }
+
+    /// The shelf nearest `p`, the ground under it raised `bump`: its signed
+    /// distance (negative inside it) and which shelf it is. Measured along
+    /// `p`'s direction, as the ground is, from the finished ground there: the
+    /// relief and a crater's floor.
+    fn shelf_here(&self, p: Vec3, bump: f32) -> Option<(f32, usize)> {
+        if self.shelves.is_empty() {
+            return None;
+        }
+        let r = p.length();
+        let d = if r > 1e-3 { p / r } else { Vec3::X };
+        let radius = self.shape.radius;
+        let g = self.cratered(d, radius + bump) - radius;
+        let mut best: Option<(f32, usize)> = None;
+        for i in 0..self.shelves.len() {
+            let Some((top, bottom, lateral)) = self.shelf_span(i, d, g) else { continue };
+            let sd = (r - (radius + top)).max((radius + bottom) - r).max(lateral * r);
+            if best.is_none_or(|b| sd < b.0) {
+                best = Some((sd, i));
+            }
+        }
+        best
+    }
+
+    /// Shelf `i`'s top and bottom above the radius in direction `d` over
+    /// ground `g` metres above it, and how far outside its latitude band `d`
+    /// is (radians, negative inside). `None` where the ground stands at or
+    /// above its top. The bottom never comes nearer the top than the
+    /// thinnest a shelf is, and never under the ground: a shelf the ground
+    /// comes up to rests on it.
+    fn shelf_span(&self, i: usize, d: Vec3, g: f32) -> Option<(f32, f32, f32)> {
+        let l = &self.shelves[i];
+        let min_t = SHELF_MIN_VOXELS * self.shape.voxel;
+        let w = latitude_weight(l.latitude, l.latitude_edge, d);
+        let amp = self.shelf_amp(l) * w;
+        let n = &self.shape.noise;
+        let off = i as f32 * 17.0;
+        let top = l.level + if amp > 0.0 { amp * n.fbm(d * l.scale + Vec3::splat(701.0 + off), 3) } else { 0.0 };
+        if g >= top {
+            return None;
+        }
+        let bottom = match l.thickness {
+            None => g,
+            Some(t) => {
+                let under = if amp > 0.0 { amp * n.fbm(d * l.scale + Vec3::splat(-303.0 - off), 3) } else { 0.0 };
+                (l.level - (t * w).max(min_t) - under).min(top - min_t).max(g)
+            }
+        };
+        Some((top, bottom, shelf_lateral(l, d)))
+    }
+
+    /// The most a shelf's relief moves its top or its underside.
+    fn shelf_amp(&self, l: &Shelf) -> f32 {
+        l.roughness.max(0.0) * l.thickness.unwrap_or(4.0 * self.shape.voxel).max(0.0)
+    }
+
+    /// The highest any shelf's top stands above the radius.
+    fn shelf_top(&self) -> f32 {
+        self.shelves.iter().map(|l| l.level + self.shelf_amp(l)).fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    /// The paint of the shelf a voxel at `p` is in, if it is nearer the
+    /// shelf's surface than the ground's.
+    fn shelf_paint(&self, l: &Shelf, p: Vec3, k: &mut Caches) -> [u8; 4] {
+        let vary = self.shape.noise.fbm_cached(p * 0.05 + Vec3::splat(83.0), 2, &mut k.vary);
+        rgba(tint(l.paint.color, vary), l.paint.slot)
+    }
+
+    /// What the shelves make of the box `lo`..`hi` for a field kept to
+    /// `band` (with a voxel to spare, as the ground's classifier keeps):
+    /// bounds on [`Self::shelf_here`] over it.
+    fn shelf_class(&self, lo: Vec3, hi: Vec3, band: f32) -> ShelfClass {
+        let s = &self.shape;
+        let reach = band + s.voxel;
+        let near = Vec3::ZERO.clamp(lo, hi);
+        let far = lo.abs().max(hi.abs());
+        let (r_min, r_max) = (near.length(), far.length());
+        let min_t = SHELF_MIN_VOXELS * s.voxel;
+        let lats = self.box_latitudes(lo, hi, r_min, r_max);
+        let mut ground: Option<(f32, f32)> = None;
+        let mut out = ShelfClass::Clear;
+        for l in &self.shelves {
+            let amp = self.shelf_amp(l);
+            let (top_lo, top_hi) = (l.level - amp, l.level + amp);
+            // Above its highest top, or under its lowest underside.
+            if r_min - (s.radius + top_hi) >= reach {
+                continue;
+            }
+            if let Some(t) = l.thickness
+                && (s.radius + l.level - t.max(min_t) - amp) - r_max >= reach
+            {
+                continue;
+            }
+            // Wholly outside its band, or wholly inside where it is whole.
+            let mut whole = true;
+            if let Some([a, b]) = l.latitude {
+                let (lo_b, hi_b) = (a.min(b), a.max(b));
+                let e = l.latitude_edge.max(1e-3);
+                let Some((la, lb)) = lats.map(|(sa, sb, aa, ab)| if lo_b < 0.0 { (sa, sb) } else { (aa, ab) }) else {
+                    out = ShelfClass::Maybe;
+                    continue;
+                };
+                let outside = ((lo_b - e) - lb).max(la - (hi_b + e)).to_radians();
+                if outside * r_min >= reach {
+                    continue;
+                }
+                let inside = (la - lo_b).min(hi_b - lb);
+                whole = inside >= 0.0 && (inside + e).to_radians() * r_min >= reach;
+            }
+            // The ground under the box: no shelf where it is all above the
+            // highest top.
+            let (g_lo, g_hi) = *ground.get_or_insert_with(|| self.ground_bounds(lo, hi, r_min, r_max));
+            if g_lo >= top_hi {
+                continue;
+            }
+            // Wholly under the ground: a shelf stands on it.
+            if (s.radius + g_lo) - r_max >= reach {
+                continue;
+            }
+            let bottom_hi = match l.thickness {
+                None => g_hi,
+                Some(t) => g_hi.max(l.level - t.max(min_t) + amp),
+            };
+            if whole && (s.radius + top_lo) - r_max >= reach && r_min - (s.radius + bottom_hi) >= reach {
+                return ShelfClass::Solid;
+            }
+            out = ShelfClass::Maybe;
+        }
+        out
+    }
+
+    /// The latitudes, degrees, the directions through a box span: signed
+    /// (north positive) and unsigned. `None` for a box round the centre.
+    fn box_latitudes(&self, lo: Vec3, hi: Vec3, r_min: f32, r_max: f32) -> Option<(f32, f32, f32, f32)> {
+        if r_min <= 1e-3 {
+            return None;
+        }
+        let y0 = if lo.y >= 0.0 { lo.y / r_max } else { lo.y / r_min };
+        let y1 = if hi.y >= 0.0 { hi.y / r_min } else { hi.y / r_max };
+        let (y0, y1) = (y0.clamp(-1.0, 1.0), y1.clamp(-1.0, 1.0));
+        let (sa, sb) = (y0.asin().to_degrees(), y1.asin().to_degrees());
+        let (aa, ab) = if sa <= 0.0 && sb >= 0.0 { (0.0, sa.abs().max(sb.abs())) } else { (sa.abs().min(sb.abs()), sa.abs().max(sb.abs())) };
+        Some((sa, sb, aa, ab))
+    }
+
+    /// Bounds on the finished ground's height above the radius over every
+    /// direction a box covers: the relief's, and a crater's floor where one
+    /// can reach those directions.
+    fn ground_bounds(&self, lo: Vec3, hi: Vec3, r_min: f32, r_max: f32) -> (f32, f32) {
+        let s = &self.shape;
+        let corners: [Vec3; 8] = std::array::from_fn(|k| {
+            Vec3::new(
+                if k & 1 == 0 { lo.x } else { hi.x },
+                if k & 2 == 0 { lo.y } else { hi.y },
+                if k & 4 == 0 { lo.z } else { hi.z },
+            )
+        });
+        let (mut g_lo, g_hi) = match &s.ground {
+            Some(relief) => relief.height_bounds(&corners),
+            None => self.bump_bounds(lo, hi, r_min, r_max),
+        };
+        if !s.craters.is_empty() {
+            let mid = (lo + hi) * 0.5;
+            let (len, half) = (mid.length(), (hi - lo).length() * 0.5);
+            let spread = if len > half { (half / len).asin() } else { std::f32::consts::PI };
+            for (c, cr) in &s.craters {
+                let cl = c.length().max(1e-3);
+                let cone = (cr / cl).min(1.0).asin();
+                if len <= 1e-3 || mid.angle_between(*c) <= spread + cone {
+                    g_lo = g_lo.min((cl - cr).max(0.0) - s.radius);
+                }
+            }
+        }
+        (g_lo, g_hi)
     }
 
     /// The ground's height above the radius in direction `d` (a unit
@@ -858,6 +1099,18 @@ impl Planet {
         // distance there is more air, so lower ground.
         let at = d * floor;
         out.overhangs = s.overhang(at, s.bare_ground(at, bump)).map_or(0.0, |lean| -lean);
+        // The shelves over the ground there, as one: the highest top and the
+        // lowest underside of those its direction is inside.
+        for i in 0..self.shelves.len() {
+            if let Some((top, bottom, lateral)) = self.shelf_span(i, d, out.height)
+                && lateral <= 0.0
+            {
+                out.shelf = Some(match out.shelf {
+                    Some([t, b]) => [t.max(top), b.min(bottom)],
+                    None => [top, bottom],
+                });
+            }
+        }
         out
     }
 
@@ -886,7 +1139,7 @@ impl Planet {
     pub(crate) fn extent(&self) -> f32 {
         let s = &self.shape;
         let body = s.small.as_ref().map_or(s.radius, |sm| sm.outer);
-        body + s.height_range().1.max(s.relief.abs()) + s.overhang_reach() + 2.0
+        body + s.height_range().1.max(s.relief.abs()).max(self.shelf_top()) + s.overhang_reach() + 2.0
     }
 
     /// The colour a voxel at `p` is painted, the ground there raised `bump`.
@@ -1049,6 +1302,69 @@ impl crate::VoxelSource for Planet {
     /// the chambers can reach. Anything else is evaluated.
     fn classify(&self, lo: Vec3, hi: Vec3, band: f32) -> crate::BlockClass {
         use crate::BlockClass;
+        let ground = self.classify_ground(lo, hi, band);
+        if self.shelves.is_empty() || ground == BlockClass::Solid {
+            return ground;
+        }
+        // A shelf is ground joined to it: solid where either is, air only
+        // where both are.
+        match self.shelf_class(lo, hi, band) {
+            ShelfClass::Clear => ground,
+            ShelfClass::Solid => BlockClass::Solid,
+            ShelfClass::Maybe => BlockClass::Mixed,
+        }
+    }
+
+    type Scratch = Caches;
+
+    fn sample(&self, p: Vec3, band: f32, k: &mut Caches) -> Option<(f32, [u8; 4])> {
+        let bump = self.shape.bump(p, &mut k.bump);
+        let body = self.shape.body_with(p, bump);
+        let shelf = self.shelf_here(p, bump);
+        // Nearer the shelf's surface than the ground's: the shelf's, and the
+        // caves, which keep under the ground, cannot change it.
+        if let Some((sd, i)) = shelf
+            && sd < band
+            && sd < body
+        {
+            return Some((sd, self.shelf_paint(&self.shelves[i], p, k)));
+        }
+        if body >= band {
+            return None; // caves only ever open air: `d ≥ body`
+        }
+        let mut d = self.shape.d_with(p, body, k);
+        if let Some((sd, _)) = shelf {
+            d = d.min(sd);
+        }
+        (d < band).then(|| (d, self.paint(p, bump, k)))
+    }
+
+    fn solid_color(&self, p: Vec3, k: &mut Caches) -> [u8; 4] {
+        let bump = self.shape.bump(p, &mut k.bump);
+        if let Some((sd, i)) = self.shelf_here(p, bump)
+            && sd < self.shape.body_with(p, bump)
+        {
+            return self.shelf_paint(&self.shelves[i], p, k);
+        }
+        self.paint(p, bump, k)
+    }
+
+    /// A chunk wholly below the crust gate holds no outer surface, so all
+    /// that is in it is caves and the rock between them: nothing anyone sees
+    /// from outside. Only those the classifier cannot already settle.
+    fn relief_layers(&self, p: Vec3) -> Option<crate::relief::ReliefLayers> {
+        Some(Planet::relief_layers(self, p))
+    }
+
+    fn defer(&self, lo: Vec3, hi: Vec3, band: f32) -> bool {
+        self.defer_ground(lo, hi, band)
+    }
+}
+
+impl Planet {
+    /// [`crate::VoxelSource::classify`] for the ground alone, shelves aside.
+    fn classify_ground(&self, lo: Vec3, hi: Vec3, band: f32) -> crate::BlockClass {
+        use crate::BlockClass;
         let s = &self.shape;
         let margin = s.voxel;
         // A small body: from the distance at the box's middle, which moves
@@ -1117,31 +1433,9 @@ impl crate::VoxelSource for Planet {
         BlockClass::Mixed
     }
 
-    type Scratch = Caches;
-
-    fn sample(&self, p: Vec3, band: f32, k: &mut Caches) -> Option<(f32, [u8; 4])> {
-        let bump = self.shape.bump(p, &mut k.bump);
-        let body = self.shape.body_with(p, bump);
-        if body >= band {
-            return None; // caves only ever open air: `d ≥ body`
-        }
-        let d = self.shape.d_with(p, body, k);
-        (d < band).then(|| (d, self.paint(p, bump, k)))
-    }
-
-    fn solid_color(&self, p: Vec3, k: &mut Caches) -> [u8; 4] {
-        let bump = self.shape.bump(p, &mut k.bump);
-        self.paint(p, bump, k)
-    }
-
-    /// A chunk wholly below the crust gate holds no outer surface, so all
-    /// that is in it is caves and the rock between them: nothing anyone sees
-    /// from outside. Only those the classifier cannot already settle.
-    fn relief_layers(&self, p: Vec3) -> Option<crate::relief::ReliefLayers> {
-        Some(Planet::relief_layers(self, p))
-    }
-
-    fn defer(&self, lo: Vec3, hi: Vec3, band: f32) -> bool {
+    /// [`crate::VoxelSource::defer`]: a block deep in the cave zone, which
+    /// no shelf reaches (a shelf stands on the ground).
+    fn defer_ground(&self, lo: Vec3, hi: Vec3, band: f32) -> bool {
         let s = &self.shape;
         if s.cave_depth <= 0.0 {
             return false;
@@ -1163,8 +1457,21 @@ impl crate::VoxelSource for Planet {
         for (c, cr) in &s.craters {
             body_hi = body_hi.max(cr - (*c - c.clamp(lo, hi)).length());
         }
-        body_hi <= -(3.0 * s.voxel + band + s.voxel) && self.classify(lo, hi, band) == crate::BlockClass::Mixed
+        body_hi <= -(3.0 * s.voxel + band + s.voxel) && crate::VoxelSource::classify(self, lo, hi, band) == crate::BlockClass::Mixed
     }
+}
+
+/// How far outside a shelf's latitude band direction `d` is, in radians
+/// along the ground: past the edge its thickness tapers over, so negative
+/// wherever [`latitude_weight`] leaves any of it. Minus infinity for a shelf
+/// with no band.
+fn shelf_lateral(l: &Shelf, d: Vec3) -> f32 {
+    let Some([a, b]) = l.latitude else { return f32::NEG_INFINITY };
+    let (lo, hi) = (a.min(b), a.max(b));
+    let y = d.y.clamp(-1.0, 1.0);
+    let lat = if lo < 0.0 { y.asin() } else { y.abs().asin() }.to_degrees();
+    let e = l.latitude_edge.max(1e-3);
+    ((lo - e) - lat).max(lat - (hi + e)).to_radians()
 }
 
 /// How much of a layer limited to `band` (degrees, see [`Mountains::latitude`])
@@ -1275,11 +1582,18 @@ mod tests {
         let planet = Planet::new(spec);
         let mut field = ChunkField::new(spec.voxel.clamp(0.25, 16.0));
         let ext = planet.extent();
+        // The shelves joined to the ground by hand, as the classifier must
+        // agree with: the nearer surface's paint.
+        let bump = |p: Vec3| planet.shape.bump(p, &mut FbmCache::default());
+        let shelf_in = |p: Vec3| planet.shelf_here(p, bump(p)).filter(|&(sd, _)| sd < planet.shape.body(p));
         field.fill_with_rgba(
             Vec3::splat(-ext),
             Vec3::splat(ext),
-            |p| planet.shape.d(p),
-            |p| planet.paint(p, planet.shape.bump(p, &mut FbmCache::default()), &mut Caches::default()),
+            |p| planet.shelf_here(p, bump(p)).map_or(planet.shape.d(p), |(sd, _)| planet.shape.d(p).min(sd)),
+            |p| match shelf_in(p) {
+                Some((_, i)) => planet.shelf_paint(&planet.shelves[i], p, &mut Caches::default()),
+                None => planet.paint(p, bump(p), &mut Caches::default()),
+            },
         );
         field
     }
@@ -1923,6 +2237,41 @@ mod tests {
                 ],
                 ..PlanetFill::default()
             },
+            // Shelves: a rough floating one kept to the north with a tapered
+            // edge, and a solid one over everything lower, on cratered,
+            // cave-riddled ground.
+            PlanetFill {
+                seed: 31,
+                radius: 56.0,
+                voxel: 1.0,
+                relief: 6.0,
+                cave_depth: 12.0,
+                core_r: 4.0,
+                craters: 3,
+                shelf: vec![
+                    Shelf { level: -1.0, thickness: Some(3.0), latitude: Some([20.0, 90.0]), latitude_edge: 10.0, roughness: 0.5, scale: 9.0, ..Shelf::default() },
+                    Shelf { level: -3.5, paint: LayerPaint { slot: 20, color: [0.9, 0.4, 0.1] }, ..Shelf::default() },
+                ],
+                ..PlanetFill::default()
+            },
+            // Shelves far over the ground, where the ground's classifier calls
+            // every block air and the shelves' alone decides, and thick
+            // enough for whole blocks inside them: a floating one in a
+            // tilted band and a solid one over the north.
+            PlanetFill {
+                seed: 5,
+                radius: 40.0,
+                voxel: 1.0,
+                relief: 4.0,
+                cave_depth: 8.0,
+                core_r: 3.0,
+                craters: 2,
+                shelf: vec![
+                    Shelf { level: 30.0, thickness: Some(24.0), latitude: Some([-30.0, 60.0]), latitude_edge: 15.0, roughness: 0.15, scale: 6.0, ..Shelf::default() },
+                    Shelf { level: 26.0, latitude: Some([45.0, 90.0]), latitude_edge: 8.0, ..Shelf::default() },
+                ],
+                ..PlanetFill::default()
+            },
         ];
         for spec in &worlds {
             let (want, got) = (fill_every_voxel(spec), generate_planet(spec));
@@ -1942,6 +2291,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// **A shelf is ground over the low ground, floating or resting.** Down
+    /// 400 directions of a rolling world with a shelf 6 m thick at 1 m:
+    /// where the ground is deeper than the shelf, the shelf is solid and the
+    /// space under it open; where the ground comes up within it, it rests
+    /// there with no gap; where the ground is above it, there is none. With
+    /// no thickness it is solid down to the ground. `layersAt` names it.
+    #[test]
+    fn a_shelf_fills_the_low_ground_floating_or_resting() {
+        let world = |thickness| PlanetFill {
+            seed: 12,
+            radius: 90.0,
+            voxel: 1.0,
+            relief: 30.0,
+            cave_depth: 0.0,
+            craters: 0,
+            shelf: vec![Shelf { level: 1.0, thickness, ..Shelf::default() }],
+            ..PlanetFill::default()
+        };
+        let (level, t) = (1.0f32, 6.0f32);
+        for thickness in [Some(t), None] {
+            let spec = world(thickness);
+            let field = generate_planet(&spec);
+            let planet = Planet::new(&spec);
+            let at = |d: Vec3, h: f32| field.d(d * (spec.radius + h));
+            let (mut open, mut resting, mut dry) = (0, 0, 0);
+            for k in 0..400 {
+                let d = fib_dir(k, 400);
+                let g = planet.ground_height(d);
+                let layers = planet.relief_layers(d * spec.radius);
+                if g > level + 1.5 {
+                    dry += 1;
+                    assert_eq!(layers.shelf, None, "{d:?}: no shelf over high ground");
+                    continue;
+                }
+                if g > level - 1.5 {
+                    continue; // the shore
+                }
+                assert_eq!(layers.shelf.map(|s| s[0]), Some(level), "{d:?}: layersAt's top");
+                assert!(at(d, level + 1.5) > 0.0, "{thickness:?} {d:?}: air over the shelf");
+                assert!(at(d, level - 1.5) < 0.0, "{thickness:?} {d:?}: the shelf is solid under its top");
+                match thickness {
+                    Some(t) if g < level - t - 3.0 => {
+                        open += 1;
+                        assert!(at(d, level - t - 1.5) > 0.0, "{d:?}: open under the shelf (ground {g:.1})");
+                        assert_eq!(layers.shelf.map(|s| s[1]), Some(level - t), "{d:?}: layersAt's underside");
+                    }
+                    // A gap too thin to read at a voxel.
+                    Some(t) if g < level - t + 1.5 => {}
+                    _ => {
+                        resting += 1;
+                        let mut h = level - 1.5;
+                        while h > g + 1.5 {
+                            assert!(at(d, h) < 0.0, "{thickness:?} {d:?}: a gap at {h:.1} over ground {g:.1}");
+                            h -= 0.5;
+                        }
+                    }
+                }
+            }
+            assert!(dry > 40 && resting > 8, "the fixture: dry {dry}, resting {resting}, open {open}");
+            if thickness.is_some() {
+                assert!(open > 20, "the fixture: {open} directions open under the shelf");
+            }
+            // From orbit, over the deepest ground: the shelf's top, in its
+            // colour, is the surface; floating, a dig through it opens onto
+            // the space under it.
+            let d = (0..400).map(|k| fib_dir(k, 400)).min_by(|a, b| planet.ground_height(*a).total_cmp(&planet.ground_height(*b))).unwrap();
+            let from = d * (spec.radius + 40.0);
+            let hit = field.raycast(from, -d, 80.0).expect("a ray from orbit finds the ground");
+            assert!((hit.length() - (spec.radius + level)).abs() < 0.6, "{thickness:?}: from orbit the surface is the shelf's top, not {:.2}", hit.length() - spec.radius);
+            assert_eq!(field.color(hit)[3], 12, "{thickness:?}: from orbit the surface is the shelf's colour");
+            if thickness.is_some() {
+                let mut dug = field.clone();
+                dug.sculpt(crate::Brush::Lower, d * (spec.radius + level - t * 0.5), t, 1.0, crate::BrushProfile::default());
+                let hit = dug.raycast(from, -d, 80.0).expect("a ray through the hole finds the ground under it");
+                assert!(
+                    hit.length() < spec.radius + level - t - 1.0,
+                    "a dig through the shelf did not reach the space under it: the ray stopped at {:.2}",
+                    hit.length() - spec.radius
+                );
+            }
+        }
+    }
+
+    /// **A shelf kept to a band is only there, tapering at its edge.** With
+    /// `latitude = {60, 90}` the deep ground at the poles is roofed and the
+    /// deep ground at the equator open; between, the shelf thins to the
+    /// thinnest it can be and stops.
+    #[test]
+    fn a_shelf_kept_to_the_poles_leaves_the_rest_open() {
+        let spec = PlanetFill {
+            seed: 12,
+            radius: 90.0,
+            voxel: 1.0,
+            relief: 30.0,
+            cave_depth: 0.0,
+            craters: 0,
+            shelf: vec![Shelf { level: 1.0, thickness: Some(8.0), latitude: Some([60.0, 90.0]), latitude_edge: 6.0, ..Shelf::default() }],
+            ..PlanetFill::default()
+        };
+        let field = generate_planet(&spec);
+        let planet = Planet::new(&spec);
+        let (mut polar, mut equatorial, mut edge) = (0, 0, 0);
+        for k in 0..2000 {
+            let d = fib_dir(k, 2000);
+            if planet.ground_height(d) > -12.0 {
+                continue;
+            }
+            let lat = d.y.abs().asin().to_degrees();
+            let roofed = field.d(d * (spec.radius + 0.0)) < 0.0;
+            let span = planet.relief_layers(d * spec.radius).shelf;
+            if lat > 60.0 {
+                polar += 1;
+                assert!(roofed && span == Some([1.0, -7.0]), "{lat:.1}°: the pole is roofed whole ({span:?})");
+            } else if lat < 53.5 {
+                equatorial += 1;
+                assert!(!roofed && span.is_none(), "{lat:.1}°: no shelf this far from the band ({span:?})");
+            } else if lat > 54.5 && lat < 59.5 && let Some([top, bottom]) = span {
+                edge += 1;
+                assert!(top - bottom < 8.0 && top - bottom >= 3.0 - 1e-4, "{lat:.1}°: the edge tapers ({top} to {bottom})");
+            }
+        }
+        assert!(polar > 5 && equatorial > 50 && edge > 0, "the fixture: polar {polar}, equatorial {equatorial}, edge {edge}");
+    }
+
+    /// A unit direction, the `k`th of `n` spread evenly over the sphere.
+    fn fib_dir(k: usize, n: usize) -> Vec3 {
+        let y = 1.0 - 2.0 * (k as f32 + 0.5) / n as f32;
+        let a = k as f32 * 2.399_963;
+        let r = (1.0 - y * y).sqrt();
+        Vec3::new(r * a.cos(), y, r * a.sin())
     }
 
     /// The card's Bryolru-like world: radius 200, relief 13, caves to 0.35 r.
