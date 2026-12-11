@@ -219,6 +219,7 @@ struct TerrainSlot {
     rim_wet: vec4<f32>,    // rgb rim colour, w wetness response (reserved)
     layers: vec4<u32>,     // palette layers: colour, normal, ORM+height, extra (0xffff = none)
     flags: vec4<u32>,      // x flag bits (SLOT_*), y surface-shader index, z shader param base, w border style
+    lean: vec4<f32>,       // xy the normal map's mean tangent lean (0): hex anti-tiling turns bumps about it
 };
 
 const SLOT_NONE: u32 = 0xffffu;

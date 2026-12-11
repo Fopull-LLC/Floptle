@@ -41,7 +41,7 @@ pub mod flag {
     pub const OWN_MATERIAL: u32 = 1 << 6;
 }
 
-/// One slot, as the shaders read it. Eleven `vec4`s, 176 bytes; see the
+/// One slot, as the shaders read it. Twelve `vec4`s, 192 bytes; see the
 /// field notes for each lane's meaning and its identity value.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -75,6 +75,9 @@ pub struct TerrainSlotRaw {
     /// x flag bits ([`flag`]), y surface-shader index (0 = none), z shader
     /// param base, w border style (0 soft).
     pub flags: [u32; 4],
+    /// xy the normal map's mean tangent lean ([`crate::NormalLean`]): hex
+    /// anti-tiling turns the bumps about it and keeps it (0, 0); zw unused.
+    pub lean: [f32; 4],
 }
 
 impl TerrainSlotRaw {
@@ -92,6 +95,7 @@ impl TerrainSlotRaw {
             rim_wet: [0.0, 0.0, 0.0, 1.0],
             layers: [colour, SLOT_NONE, SLOT_NONE, SLOT_NONE],
             flags: [0; 4],
+            lean: [0.0; 4],
         }
     }
 
@@ -140,16 +144,16 @@ pub const fn slot_layout_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 mod tests {
     use super::*;
 
-    /// The shader reads the store as `array<TerrainSlot>`: eleven vec4s, no
+    /// The shader reads the store as `array<TerrainSlot>`: twelve vec4s, no
     /// padding. A lane added on one side and not the other reads every slot
     /// after the first from the wrong place.
     #[test]
     fn the_slot_store_stride_matches_the_shader() {
-        assert_eq!(std::mem::size_of::<TerrainSlotRaw>(), 11 * 16);
+        assert_eq!(std::mem::size_of::<TerrainSlotRaw>(), 12 * 16);
         let wgsl = include_str!("field.wgsl");
         let start = wgsl.find("struct TerrainSlot {").expect("field.wgsl declares the slot");
         let body = &wgsl[start..start + wgsl[start..].find("};").unwrap()];
         let lanes = body.lines().filter(|l| l.trim_start().split(':').nth(1).is_some_and(|t| t.contains("vec4<"))).count();
-        assert_eq!(lanes, 11, "field.wgsl's TerrainSlot has {lanes} vec4 lanes:\n{body}");
+        assert_eq!(lanes, 12, "field.wgsl's TerrainSlot has {lanes} vec4 lanes:\n{body}");
     }
 }

@@ -81,7 +81,7 @@ pub use raster::{
     BuiltFlsl, EncodeStats, GeometryArenaStats, ViewPlan, FlslBindingId, FlslBlend, FlslBuilder, FlslDraw, FlslShaderId, Globals, InstanceRaw, MaterialParams, Raster,
     AlphaCoverage, DebugView, PreparedTexture, SkinDraw, SurfaceExtras, TexFilter, TexId, TexSampling, TexWrap, sun_map_size_for, sun_shadow_matrix, FLSL_ENGINE_SAMPLERS, FLSL_ENGINE_TEXTURES, SUN_MAP_SIZE, flsl_fits_within, flsl_slots_within,
 };
-pub use terrain_palette::{terrain_layer_size, SlotPictures, TerrainPalette, TERRAIN_LAYER_SIZE, TERRAIN_LAYER_SIZES};
+pub use terrain_palette::{terrain_layer_size, NormalLean, SlotPictures, TerrainPalette, TERRAIN_LAYER_SIZE, TERRAIN_LAYER_SIZES};
 pub use raymarch::{
     AtlasRefused, AtlasVolume, Raymarch, RaymarchGlobals, MAX_BLOBS, MAX_FIELD_SHAPES, MAX_SHADOW_PROXIES, MAX_VOLUMES, SKY_EVICT, SKY_VIEWS,
     TERRAIN_SLOTS,

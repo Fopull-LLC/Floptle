@@ -1780,6 +1780,8 @@ impl Editor {
                 }
                 if normals & bit != 0 {
                     s.layers[1] = slots as u32 + i as u32;
+                    let [x, y] = self.terrain_slot_lean.get(i).copied().unwrap_or([0.0; 2]);
+                    s.lean = [x, y, 0.0, 0.0];
                 }
                 if orms & bit != 0 {
                     s.layers[2] = 2 * slots as u32 + i as u32;

@@ -308,6 +308,7 @@ impl Editor {
             // with its picture from the worker (`PaletteRead`); until then the
             // layer's.
             self.terrain_slot_texels = vec![0; slots.len()];
+            self.terrain_slot_lean = vec![[0.0; 2]; slots.len()];
             let surfaced = slots.iter().any(|s| s.maps.iter().any(Option::is_some));
             let bit = |i: usize, has: bool| if has { 1u32 << i } else { 0 };
             self.terrain_surface_bits = [
@@ -403,9 +404,32 @@ impl Editor {
                 floptle_render::terrain_palette::write_slot(gpu, tex, *i as u32, pictures);
             }
         }
-        for (i, _, mean, texels) in landed {
+        for (i, pictures, mean, texels) in landed {
             if let Some(m) = self.terrain_palette_landing.get_mut(i) {
                 *m = mean;
+            }
+            if pictures.normal.is_some() {
+                let lean = pictures.lean;
+                if let Some(l) = self.terrain_slot_lean.get_mut(i) {
+                    *l = lean.xy;
+                }
+                // A map that leans a lot, or one stored sRGB-encoded (its
+                // normals well over unit length), shades a slope that is not
+                // there: say so once per slot.
+                if lean.degrees() > 3.0 || lean.length > 1.1 {
+                    let path = self.terrain_tex_maps.get(i).map(|m| m.normal.clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| format!("slot {}", i + 1));
+                    self.console.push(
+                        floptle_script::LogLevel::Warn,
+                        format!(
+                            "{path}: the normal map leans {:.1}° on average{}. The ground drawn with it is lit as if \
+                             tilted that way everywhere. A map stored as an sRGB colour picture, or one baked \
+                             with a lean, does this: re-export it as linear data, or flatten its mean.",
+                            lean.degrees(),
+                            if lean.length > 1.1 { format!(" and its normals average {:.2} long, where 1 is right", lean.length) } else { String::new() },
+                        ),
+                        None,
+                    );
+                }
             }
             if let Some(t) = self.terrain_slot_texels.get_mut(i) {
                 *t = texels;
@@ -1269,6 +1293,95 @@ mod shadow_atlas_tests {
         assert!(blue(&biased) > blue(&height) + 200, "a bias up on the blue gave it {} pixels against {} without", blue(&biased), blue(&height));
         let bumps = height.as_chunks::<4>().0.iter().zip(flat.as_chunks::<4>().0).filter(|(a, b)| a[2].abs_diff(b[2]) > 60).count();
         assert!(bumps > 50, "the red ground's height map changed {bumps} pixels of the border: it is not being read");
+    }
+
+    /// A flat white planet from 8 m up, under a low sun, its one slot
+    /// hex-tiled with a normal map of one constant tilt `n` (tangent space,
+    /// +Y up): the brightness of every pixel of the picture.
+    #[cfg(feature = "editor-ui")]
+    fn leaning_map_view(tag: &str, n: [f32; 3]) -> Option<Vec<f32>> {
+        let mut ed = crate::offscreen::test_editor_with_gpu()?;
+        let dir = std::env::temp_dir().join(format!("floptle_lean_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        floptle_vfs::create_dir_all(dir.join("textures")).unwrap();
+        let png = |name: &str, c: [u8; 4]| {
+            let tex = floptle_render::TextureData { pixels: c.repeat(64 * 64), width: 64, height: 64 };
+            std::fs::write(dir.join(format!("textures/{name}.png")), floptle_assets::encode_png(&tex).unwrap()).unwrap();
+        };
+        png("white", [70, 70, 70, 255]);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let enc = |v: f32| ((v / len * 0.5 + 0.5) * 255.0).round() as u8;
+        png("lean_n", [enc(n[0]), enc(n[1]), enc(n[2]), 255]);
+        ed.project_root = dir.clone();
+        ed.terrain_textures = vec!["textures/white.png".into()];
+        ed.terrain_tex_maps = vec![crate::terrain_edit::SlotMaps { normal: "textures/lean_n.png".into(), ..Default::default() }];
+        ed.terrain_tex_tile = vec![[1.0, 0.0, 0.0]];
+        ed.terrain_textures_dirty = true;
+        for _ in 0..20_000 {
+            ed.sync_terrain_palette(false);
+            if ed.terrain_palette_job.is_none() && !ed.terrain_textures_dirty {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let field = floptle_field::procgen::generate_planet(&floptle_field::procgen::PlanetFill {
+            seed: 8,
+            radius: 120.0,
+            voxel: 1.5,
+            relief: 0.0,
+            cave_depth: 0.0,
+            surface_a: floptle_field::procgen::LayerPaint { slot: 1, color: [1.0; 3] },
+            surface_b: floptle_field::procgen::LayerPaint { slot: 1, color: [1.0; 3] },
+            subsoil_depth: 0.0,
+            ..Default::default()
+        });
+        let top = field.raycast(Vec3::new(0.0, 250.0, 0.0), Vec3::NEG_Y, 250.0).unwrap();
+        add_body(&mut ed, 1, DVec3::ZERO, &field);
+        settle(&mut ed);
+        // A low sun: 12° over the horizon.
+        let sun = ed.world.spawn();
+        let turn = floptle_core::math::Quat::from_rotation_y(0.6) * floptle_core::math::Quat::from_rotation_x(-0.21);
+        ed.world.insert(sun, Transform { rotation: turn, ..Transform::IDENTITY });
+        ed.world.insert(sun, floptle_core::Light { intensity: 0.5, shadows: false, ..Default::default() });
+        ed.camera.position = DVec3::new(top.x as f64, top.y as f64 + 8.0, top.z as f64);
+        ed.camera.pitch = -std::f32::consts::FRAC_PI_2 + 1e-4;
+        ed.camera.yaw = 0.0;
+        let at = ed.camera.position;
+        ed.settle_terrain_meshes(at, std::time::Duration::from_secs(60));
+        let cam = ed.camera.render_camera();
+        let (w, h) = (256u32, 256u32);
+        let _ = crate::shot::render_frame_pixels(&mut ed, &cam, None, w, h, !0, false)?;
+        // The fixture: the map's lean reached the slot the shader reads.
+        let want = if n[0] == 0.0 { 0.0 } else { n[0] / len };
+        let got = ed.terrain_slot_store()[0].lean[0];
+        assert!((got - want).abs() < 0.02, "{tag}: the slot's lean is {got}, the map's {want}");
+        let px = crate::shot::render_frame_pixels(&mut ed, &cam, None, w, h, !0, false)?;
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Ok(out) = std::env::var("FLOPTLE_LEAN_PNG") {
+            let tex = floptle_render::TextureData { pixels: px.clone(), width: w, height: h };
+            std::fs::write(std::path::Path::new(&out).join(format!("lean_{tag}.png")), floptle_assets::encode_png(&tex).unwrap()).unwrap();
+        }
+        Some(px.as_chunks::<4>().0.iter().map(|p| p[0] as f32 * 0.3 + p[1] as f32 * 0.59 + p[2] as f32 * 0.11).collect())
+    }
+
+    /// **A hex-tiled normal map that leans lights every hexagon alike.** Hex
+    /// anti-tiling turns each hexagon's normals by its own angle; a map with a
+    /// constant tilt, turned with them, leaned every hexagon a different way,
+    /// and a low sun lit the ground as a honeycomb. A map of one constant
+    /// tilt has no bumps at all, so its ground under one sun is one
+    /// brightness: the spread across the picture is no more than a flat
+    /// map's, plus a grey level.
+    #[cfg(feature = "editor-ui")]
+    #[test]
+    fn a_leaning_hex_tiled_normal_map_lights_every_hexagon_alike() {
+        let spread = |l: &[f32]| {
+            let mean = l.iter().sum::<f32>() / l.len() as f32;
+            (l.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / l.len() as f32).sqrt()
+        };
+        let Some(flat) = leaning_map_view("flat", [0.0, 0.0, 1.0]) else { return };
+        let Some(lean) = leaning_map_view("lean", [0.3, 0.3, 0.9]) else { return };
+        let (f, l) = (spread(&flat), spread(&lean));
+        assert!(l < f + 1.0, "a constant tilt hex-tiled spreads the ground's brightness by {l:.2} grey levels, a flat map by {f:.2}");
     }
 
     /// A flat red planet seen from straight above, fine paint at `factor`

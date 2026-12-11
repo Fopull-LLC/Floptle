@@ -2936,6 +2936,9 @@ struct Editor {
     /// Which slots' normal and ORM maps loaded, bit per slot, as the
     /// palette on the GPU has them: the shader's `terrain_bits` z and w.
     terrain_surface_bits: [u32; 2],
+    /// Each palette slot's normal-map lean, as its pictures land: what hex
+    /// anti-tiling turns the bumps about (`TerrainSlotRaw::lean`).
+    terrain_slot_lean: Vec<[f32; 2]>,
     /// The terrain palette needs re-uploading to the GPU.
     terrain_textures_dirty: bool,
     /// The skybox texture path currently uploaded to the GPU (`None` = solid/white), so

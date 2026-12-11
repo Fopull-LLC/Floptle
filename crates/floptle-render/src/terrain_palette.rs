@@ -197,6 +197,52 @@ pub struct SlotPictures {
     pub colour: Option<Vec<Vec<u8>>>,
     pub normal: Option<Vec<Vec<u8>>>,
     pub orm: Option<Vec<Vec<u8>>>,
+    /// The normal map's mean, as [`NormalLean`] measures it; flat without one.
+    pub lean: NormalLean,
+}
+
+/// How far a tangent-space normal map leans on average: the mean of its
+/// tangent x and y as the terrain shader reads them (y flipped, as
+/// `pal_tangent` flips it), and the mean length of its normals.
+///
+/// A photo-scanned map often carries a constant tilt, and one stored
+/// sRGB-encoded carries a large one with normals well over unit length.
+/// Hex anti-tiling turns each hexagon's normals by its own angle: turned
+/// with them, that tilt points a different way in every hexagon, and a low
+/// sun lights the ground as a honeycomb. The shader turns only the map's
+/// bumps and keeps its mean where it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NormalLean {
+    /// Mean tangent x and y, -1 to 1.
+    pub xy: [f32; 2],
+    /// Mean length of the decoded normals: about 1 for a well-made map.
+    pub length: f32,
+}
+
+impl NormalLean {
+    /// Measure an RGBA8 normal map, its bytes the map's own values.
+    pub fn of(pixels: &[u8]) -> Self {
+        let (mut x, mut y, mut len, mut n) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+        for p in pixels.as_chunks::<4>().0 {
+            let v = [p[0], p[1], p[2]].map(|c| f64::from(c) / 255.0 * 2.0 - 1.0);
+            x += v[0];
+            y -= v[1];
+            len += (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            n += 1;
+        }
+        if n == 0 {
+            return Self::default();
+        }
+        let k = n as f64;
+        Self { xy: [(x / k) as f32, (y / k) as f32], length: (len / k) as f32 }
+    }
+
+    /// The mean tilt off straight out, in degrees.
+    pub fn degrees(&self) -> f32 {
+        let [x, y] = self.xy;
+        let r = (x * x + y * y).sqrt();
+        r.atan2((1.0 - r * r).max(0.0).sqrt()).to_degrees()
+    }
 }
 
 impl SlotPictures {
@@ -214,6 +260,7 @@ impl SlotPictures {
         let (o, h) = (orm.filter(fits), height.filter(fits));
         Self {
             colour: colour.filter(fits).map(|t| srgb_mip_chain(t.pixels, size)),
+            lean: normal.as_ref().filter(|t| fits(t)).map_or_else(NormalLean::default, |t| NormalLean::of(&t.pixels)),
             normal: normal.filter(fits).map(|t| linear_mip_chain(t.pixels, size, true)),
             orm: ormh_chain(o.as_ref(), h.as_ref(), size),
         }

@@ -1976,7 +1976,7 @@ fn pal_read(nearest: bool, uv: vec2<f32>, layer: i32, dx: vec2<f32>, dy: vec2<f3
     return textureSampleGrad(terrain_pal, terrain_pal_samp, uv, layer, dx, dy);
 }
 
-fn pal_surface(uv: vec2<f32>, layer: i32, nl: i32, ol: i32, dx: vec2<f32>, dy: vec2<f32>, amount: f32, has_n: bool, has_o: bool, nearest: bool) -> PalSurface {
+fn pal_surface(uv: vec2<f32>, layer: i32, nl: i32, ol: i32, dx: vec2<f32>, dy: vec2<f32>, amount: f32, has_n: bool, has_o: bool, nearest: bool, lean: vec2<f32>) -> PalSurface {
     var out: PalSurface;
     out.n = vec3<f32>(0.0, 0.0, 1.0);
     out.orm = vec4<f32>(1.0, 1.0, 1.0, 0.5);
@@ -2003,9 +2003,13 @@ fn pal_surface(uv: vec2<f32>, layer: i32, nl: i32, ol: i32, dx: vec2<f32>, dy: v
         let s1 = pal_tangent(pal_read(nearest, h.uv1, nl, h.r1 * dx, h.r1 * dy));
         let s2 = pal_tangent(pal_read(nearest, h.uv2, nl, h.r2 * dx, h.r2 * dy));
         let s3 = pal_tangent(pal_read(nearest, h.uv3, nl, h.r3 * dx, h.r3 * dy));
-        out.n = vec3<f32>(transpose(h.r1) * s1.xy, s1.z) * ww.x
-            + vec3<f32>(transpose(h.r2) * s2.xy, s2.z) * ww.y
-            + vec3<f32>(transpose(h.r3) * s3.xy, s3.z) * ww.z;
+        // Only the bumps turn back: a map's mean lean (`lean`, measured at
+        // load) turned with them would point a different way in every
+        // hexagon, a honeycomb under a low sun. Kept, it leans every hexagon
+        // alike, as the map does without anti-tiling.
+        out.n = vec3<f32>(transpose(h.r1) * (s1.xy - lean) + lean, s1.z) * ww.x
+            + vec3<f32>(transpose(h.r2) * (s2.xy - lean) + lean, s2.z) * ww.y
+            + vec3<f32>(transpose(h.r3) * (s3.xy - lean) + lean, s3.z) * ww.z;
     }
     if (has_o) {
         let o1 = pal_read(nearest, h.uv1, ol, h.r1 * dx, h.r1 * dy);
@@ -2049,9 +2053,9 @@ fn terrain_triplanar(slot: i32, p: vec3<f32>, n: vec3<f32>, dpx_in: vec3<f32>, d
     if (has_n || has_o) {
         let nl = i32(rec.layers.y);
         let ol = i32(rec.layers.z);
-        let sx = pal_surface(p.zy * scale, slot, nl, ol, dpx.zy * scale, dpy.zy * scale, anti, has_n, has_o, nearest);
-        let sy = pal_surface(p.xz * scale, slot, nl, ol, dpx.xz * scale, dpy.xz * scale, anti, has_n, has_o, nearest);
-        let sz = pal_surface(p.xy * scale, slot, nl, ol, dpx.xy * scale, dpy.xy * scale, anti, has_n, has_o, nearest);
+        let sx = pal_surface(p.zy * scale, slot, nl, ol, dpx.zy * scale, dpy.zy * scale, anti, has_n, has_o, nearest, rec.lean.xy);
+        let sy = pal_surface(p.xz * scale, slot, nl, ol, dpx.xz * scale, dpy.xz * scale, anti, has_n, has_o, nearest, rec.lean.xy);
+        let sz = pal_surface(p.xy * scale, slot, nl, ol, dpx.xy * scale, dpy.xy * scale, anti, has_n, has_o, nearest, rec.lean.xy);
         // The normal map's strength: the slot's Material's (a negative one
         // turns every bump into a dent), else as drawn.
         let k = rec.pbr.z;
