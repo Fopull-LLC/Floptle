@@ -923,6 +923,33 @@ impl<'a> SettingsCtx<'a> {
         );
         row(
             ui,
+            "Physical light",
+            Some("how brightly the sun and lamps light a Physical material's colour. \"same as \
+                  classic\": a white surface facing the sun lights to the sun's colour in both \
+                  models, so switching a material to Physical keeps its brightness and adds the \
+                  highlight. \"π dimmer\": the strict Lambert term, as projects made before the \
+                  setting light it. Highlights and reflections are the same either way"),
+            |ui| {
+                use floptle_scene::PhysicalLightDoc as P;
+                let mut l = project.physical_light_resolved();
+                egui::ComboBox::from_id_salt("project-physical-light")
+                    .width(fit_here(ui, 220.0))
+                    .selected_text(match l {
+                        P::Matched => "same as classic",
+                        P::PiDimmer => "π dimmer",
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut l, P::Matched, "same as classic");
+                        ui.selectable_value(&mut l, P::PiDimmer, "π dimmer");
+                    });
+                if l != project.physical_light_resolved() {
+                    project.physical_light = Some(l);
+                    out.save_project = true;
+                }
+            },
+        );
+        row(
+            ui,
             "Texture filtering",
             Some("how many samples a smooth (mipmapped) texture takes along ground or water seen \
                   low across. Higher keeps its detail further into the distance instead of \

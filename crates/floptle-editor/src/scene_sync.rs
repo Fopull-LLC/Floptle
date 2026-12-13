@@ -2226,6 +2226,11 @@ mod shadow_atlas_tests {
         suns: &[([f32; 3], f32)],
     ) -> Vec<Vec<u8>> {
         let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return Vec::new() };
+        // These pictures' suns were tuned when Physical light was π dimmer
+        // than Classic; on the matched scale their Physical ground clips to
+        // white and a highlight has nowhere to show. They test surfaces, not
+        // the light scale (`physical_light_matches_classic` does that).
+        ed.project.physical_light = Some(floptle_scene::PhysicalLightDoc::PiDimmer);
         let dir = std::env::temp_dir().join(format!("floptle_surface_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         floptle_vfs::create_dir_all(dir.join("textures")).unwrap();

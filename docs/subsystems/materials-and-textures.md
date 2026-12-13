@@ -464,6 +464,36 @@ field.wgsl's `key_light`: same star loop, same `star_shadow` / `sun_shadow`
 calls in the same places, so a Physical surface receives exactly the shadows a
 Classic one does and the two can only differ in the BRDF.
 
+### Both models on one light scale
+
+A light's colour can mean two things to the Physical diffuse term. Read as
+the light *falling on* the surface (illuminance), a white surface facing a sun
+of colour `c` lights to `c`, as it does under Classic. Read as *radiance*, a
+strict Lambert term divides by π, and the same surface lights to `c / π`.
+Before this setting Floptle used the second. Switching a surface from Classic
+to Physical then made its lit side about three times darker while its shade
+stayed the same, and raising the albedo to make up for it lifted the shade
+too.
+
+The project setting **Physical light** (Project Settings, the project file's
+`physical_light`) chooses:
+
+| value | Physical diffuse | who has it |
+|---|---|---|
+| `Matched` (**same as classic**) | `kd · N·L · light` | new projects |
+| `PiDimmer` (**π dimmer**) | `kd · N·L · light / π` | projects from before the setting |
+
+Only the diffuse half changes. The GGX highlight, environment and screen-space
+reflections and the ambient term are the same under both values, so under
+**same as classic** a rough grey Physical surface lights within the 4 % a
+dielectric reflects instead of scattering (the `kd = 1 − F` split), and its
+shade is identical. The renderer side is `Raster::set_physical_light_matched`,
+which `raster.wgsl` reads through `physical_diffuse_scale()`.
+
+A project that worked around the old scale, for example with Physical colours
+above 1 and the ambient scaled by 1/π, can take that workaround out and switch
+to **same as classic** for the same picture.
+
 ### Reflections: the environment term
 
 A Physical surface also reflects the **sky**. For a long time it did not, and

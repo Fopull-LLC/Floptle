@@ -43,7 +43,8 @@ struct RasterGlobals {
     sun_near: vec4<f32>,
     sun_near_extra: vec4<f32>,
     // x = a debug view in place of the shading: 0 none, 1 world normals,
-    // 2 faces (see `debug_view`).
+    // 2 faces (see `debug_view`). y = 1 when Physical diffuse is on
+    // Classic's scale (`physical_diffuse_scale`).
     debug: vec4<f32>,
 };
 
@@ -1771,7 +1772,15 @@ fn ggx_light(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>, rough: f32
     // come back diffusely. This is what stops "add a highlight" from also
     // meaning "make the surface brighter overall".
     let kd = (1.0 - max(max(f.r, f.g), f.b));
-    return vec4<f32>(spec, kd * ndl * 0.3183098862);
+    return vec4<f32>(spec, kd * ndl * physical_diffuse_scale());
+}
+
+// What a Physical surface's diffuse is multiplied by: 1/π, a strict Lambert
+// term against a sun given as radiance, as before the project setting; or 1
+// (`g.debug.y`), so the sun's colour means the light falling on the surface
+// and a Physical surface's lit side matches a Classic one's.
+fn physical_diffuse_scale() -> f32 {
+    return select(0.3183098862, 1.0, g.debug.y > 0.5);
 }
 
 /// The key light(s) under the metal-rough model — the GGX twin of field.wgsl's
@@ -1878,7 +1887,7 @@ fn point_ggx(pos_rel: vec3<f32>, n: vec3<f32>, v: vec3<f32>, f0: vec3<f32>, roug
         // shadowing only the diffuse leaves a floating specular dot in the
         // dark — the giveaway that a shadow is being faked.
         let sh = point_vis(pos_rel, n, i, pix);
-        out.diffuse += col * (kd * a.ndl * 0.3183098862) * sh;
+        out.diffuse += col * (kd * a.ndl * physical_diffuse_scale()) * sh;
         out.spec += col * r.xyz * min(norm, 1.0) * sh;
     }
     return out;

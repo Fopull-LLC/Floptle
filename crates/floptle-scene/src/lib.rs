@@ -1730,6 +1730,22 @@ pub enum WheelFrictionDoc {
     Single,
 }
 
+/// How bright the sun and lamps light a Physical surface's diffuse colour,
+/// against a Classic one's.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PhysicalLightDoc {
+    /// The same as Classic: a light's colour is the light falling on the
+    /// surface, so a white Physical surface facing the sun lights to the
+    /// sun's colour, as a Classic one does. Switching a surface to Physical
+    /// keeps its brightness and adds the highlight. New projects start here.
+    #[default]
+    Matched,
+    /// π dimmer than Classic, the albedo/π of a strict Lambert term: how
+    /// every Physical surface was lit before the setting, which a project
+    /// from then keeps.
+    PiDimmer,
+}
+
 /// How a terrain palette slot meets its neighbours when it comes into use
 /// with no border settings of its own.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -3737,6 +3753,11 @@ pub struct ProjectConfigDoc {
     /// [`Classic`](WheelFrictionDoc::Classic).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wheel_friction: Option<WheelFrictionDoc>,
+    /// How Physical surfaces' diffuse is lit; see [`PhysicalLightDoc`].
+    /// `None` means the file predates the setting and resolves to
+    /// [`PiDimmer`](PhysicalLightDoc::PiDimmer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub physical_light: Option<PhysicalLightDoc>,
     /// Whether opening the project seeds the engine's example scripts into
     /// `scripts/`. Off leaves only the scripts a new scene needs to run (the
     /// starter camera's `freelook.lua`), and a deleted example stays deleted.
@@ -3830,6 +3851,7 @@ impl ProjectConfigDoc {
             imported_materials: Some(ImportedMaterialsDoc::AsFile),
             antialias: Some(AntialiasDoc::Fxaa),
             wheel_friction: Some(WheelFrictionDoc::Single),
+            physical_light: Some(PhysicalLightDoc::Matched),
             terrain_shape: Some(TerrainShapeDoc::Natural),
             fog_method: Some(FogMethodDoc::Grid),
             anisotropy: None,
@@ -3901,6 +3923,12 @@ impl ProjectConfigDoc {
     /// before the setting gripped twice over, and still does.
     pub fn wheel_friction_resolved(&self) -> WheelFrictionDoc {
         self.wheel_friction.unwrap_or(WheelFrictionDoc::Classic)
+    }
+
+    /// How this project lights Physical surfaces. A project file from before
+    /// the setting lit them π dimmer than Classic ones, and still does.
+    pub fn physical_light_resolved(&self) -> PhysicalLightDoc {
+        self.physical_light.unwrap_or(PhysicalLightDoc::PiDimmer)
     }
 
     /// How this project brings a render scale up to the screen. A project
@@ -5743,6 +5771,18 @@ mod tests {
         assert_eq!(back.script_vec3, Some(super::ScriptVec3Doc::Fast));
         assert_eq!(back.script_vec3_resolved(), super::ScriptVec3Doc::Fast);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **A new project lights Physical surfaces as brightly as Classic ones;
+    /// one from before the setting keeps its look.**
+    #[test]
+    fn a_new_project_lights_physical_like_classic_and_an_existing_one_keeps_its_look() {
+        let old: ProjectConfigDoc = ron::from_str("(retro: false)").unwrap();
+        assert_eq!(old.physical_light_resolved(), super::PhysicalLightDoc::PiDimmer);
+        let new = ProjectConfigDoc::for_new_project();
+        assert_eq!(new.physical_light_resolved(), super::PhysicalLightDoc::Matched);
+        let back: ProjectConfigDoc = ron::from_str(&ron::ser::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back.physical_light, Some(super::PhysicalLightDoc::Matched), "the choice is written down");
     }
 
     /// **A new project's wheels grip once; one from before the setting keeps

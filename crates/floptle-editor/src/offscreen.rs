@@ -228,6 +228,7 @@ impl Editor {
         if let Some(raster) = self.raster.as_mut() {
             raster.set_retro_defaults(self.project.retro_artefacts());
             raster.set_refraction_default(self.project.glass_refraction_resolved());
+            raster.set_physical_light_matched(self.project.physical_light_resolved() == floptle_scene::PhysicalLightDoc::Matched);
             // A no-op unless the level changed; a change remakes the samplers
             // and the binds that hold them, once.
             if let Some(gpu) = self.gpu.as_ref() {
@@ -1911,6 +1912,20 @@ mod tests {
             let poses = ed.raster.as_ref().unwrap().skin_pose_count();
             assert_eq!(poses, 0, "frame {frame}: the build's frame must start a fresh pose table");
         }
+    }
+
+    /// **The project's Physical light setting reaches the renderer.** A
+    /// project from before the setting keeps Physical diffuse π dimmer; one
+    /// that asks for it lights Physical on Classic's scale.
+    #[test]
+    fn the_projects_physical_light_reaches_the_renderer() {
+        let Some(mut ed) = super::test_editor_with_gpu() else { return };
+        ed.project.physical_light = None;
+        let _ = ed.player_frame(false);
+        assert!(!ed.raster.as_ref().unwrap().physical_light_matched(), "an old project's Physical surfaces changed brightness");
+        ed.project.physical_light = Some(floptle_scene::PhysicalLightDoc::Matched);
+        let _ = ed.player_frame(false);
+        assert!(ed.raster.as_ref().unwrap().physical_light_matched(), "the setting did not reach the renderer");
     }
 
     /// **A build's frame counts a script's time once.** The whole game step

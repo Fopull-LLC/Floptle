@@ -148,7 +148,10 @@ pub struct Globals {
     /// the raster fills in itself (0 reads as the whole width).
     pub sun_near_extra: [f32; 4],
     /// x = the debug view drawn in place of the shading ([`DebugView`]), 0
-    /// for none. The raster fills it in itself ([`Raster::set_debug_view`]).
+    /// for none. y = 1 when Physical diffuse light is on Classic's scale, 0
+    /// when it is π dimmer, as before the setting
+    /// ([`Raster::set_physical_light_matched`]). The raster fills both in
+    /// itself.
     pub debug: [f32; 4],
 }
 
@@ -1330,6 +1333,9 @@ pub struct Raster {
     /// when the depth was primed (on). Off draws them as before, testing
     /// LessEqual and cutting their own coverage: for tests to compare.
     use_primed_pipeline: bool,
+    /// Physical diffuse light on Classic's scale; see
+    /// [`Raster::set_physical_light_matched`].
+    physical_light_matched: bool,
     /// Keep a primed depth buffer in the colour pass (on). Off clears it, as
     /// before: the same picture, every hidden layer shaded.
     keep_primed_depth: bool,
@@ -2575,6 +2581,7 @@ impl Raster {
             last_pass_equal_terrain_buckets: 0,
             keep_primed_depth: true,
             use_primed_pipeline: true,
+            physical_light_matched: false,
             globals_bind,
             globals_bind_sunpass,
             sun_near_globals_buf,
@@ -4585,6 +4592,7 @@ impl Raster {
     fn begin_pass(&mut self, gpu: &Gpu, globals: Globals) {
         let mut globals = self.sun_map_lanes_for_texture(globals);
         globals.debug[0] = self.debug_view.lane();
+        globals.debug[1] = if self.physical_light_matched { 1.0 } else { 0.0 };
         gpu.queue.write_buffer(&self.globals_buf, 0, bytemuck::bytes_of(&globals));
         self.upload_skin_frame(gpu);
         self.upload_mat_ext(gpu);
@@ -6929,6 +6937,23 @@ impl Raster {
     /// The debug view drawn now.
     pub fn debug_view(&self) -> DebugView {
         self.debug_view
+    }
+
+    /// Light Physical surfaces' diffuse on the same scale as Classic ones
+    /// (`true`): a sun of colour c lights a white surface facing it to c in
+    /// both models, so switching a surface to Physical keeps its brightness
+    /// and only adds the highlight. `false` (the default) keeps Physical
+    /// diffuse π dimmer, the albedo/π of a strict Lambert term, as every
+    /// surface drew before the setting. Specular and reflections are the
+    /// same either way.
+    pub fn set_physical_light_matched(&mut self, on: bool) {
+        self.physical_light_matched = on;
+    }
+
+    /// Whether Physical diffuse is on Classic's scale
+    /// ([`Self::set_physical_light_matched`]).
+    pub fn physical_light_matched(&self) -> bool {
+        self.physical_light_matched
     }
 
     /// Leave out of the sun's shadow map the instances outside its box (the
