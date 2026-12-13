@@ -21,6 +21,7 @@ linked here, it isn't finished — a test enforces that.
 | Paint a tile level: palettes, autotiling, collision | [tilemaps.md](tilemaps.md) |
 | Add a minimap, mirror, scope or split-screen | [render-targets.md](render-targets.md) |
 | Keep first-person arms out of walls | [camera-stacks.md](camera-stacks.md) |
+| Fill a sky with real clouds, on a planet or a flat world | [clouds.md](clouds.md) |
 | Make your game playable by more people | [accessibility.md](accessibility.md) |
 | Sculpt terrain / build a planet | [subsystems/deformable-matter.md](subsystems/deformable-matter.md) |
 | Generate a planet: mountains, rivers, lakes, biomes | [planet-generator.md](planet-generator.md) |
@@ -98,6 +99,8 @@ The build-something guides. Each one is a path from nothing to a working result.
 - [camera-stacks.md](camera-stacks.md) — **one camera drawn over another**: stack a
   camera that renders only your first-person arms on top of the main view, so they
   never clip into walls.
+- [clouds.md](clouds.md) — **volumetric cloud layers**: a shell of cloud round a
+  planet or a slab over a flat world, with its own weather or a game's weather map.
 - [accessibility.md](accessibility.md) — **text scale, colour-vision filters, reduced
   motion and captions**: four settings a game exposes and the engine honours, plus
   what only your game can do (your camera shake reads the flag).

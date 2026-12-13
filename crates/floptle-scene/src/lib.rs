@@ -173,6 +173,10 @@ pub struct NodeDoc {
     /// See [`floptle_core::SpringBones`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spring_bones: Option<SpringBonesDoc>,
+    /// A volumetric cloud layer on this node (`None` = none).
+    /// See [`floptle_core::CloudLayer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_layer: Option<CloudLayerDoc>,
     /// A stable identity for this node **within this scene**, allocated on save
     /// and never reused. What [`NodeDoc::parent_id`] points at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +367,210 @@ impl ReplicatedDoc {
             interp: r.interp,
             interp_delay: r.interp_delay,
             always_relevant: r.always_relevant,
+        }
+    }
+}
+
+/// What a [`CloudLayerDoc`] fills; see [`floptle_core::CloudGeometry`].
+/// New variants go at the END (postcard numbers them by position).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CloudGeometryDoc {
+    Sphere,
+    #[default]
+    Plane,
+}
+
+/// What a [`CloudLayerDoc`]'s altitudes are in; see [`floptle_core::CloudUnits`].
+/// New variants go at the END.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum CloudUnitsDoc {
+    #[default]
+    Metres,
+    Atmosphere,
+}
+
+/// Serializable volumetric cloud layer, mirroring [`floptle_core::CloudLayer`].
+/// Every field left out takes the component's default, so a hand-written
+/// layer can name only what it changes; `version` is 1.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CloudLayerDoc {
+    pub version: u32,
+    pub geometry: CloudGeometryDoc,
+    pub body: String,
+    pub radius: f64,
+    pub bottom: f64,
+    pub top: f64,
+    pub units: CloudUnitsDoc,
+    pub size: [f64; 2],
+    pub edge_fade: f64,
+    pub map: String,
+    pub map_origin: [f64; 2],
+    pub map_size: [f64; 2],
+    pub map_tile: bool,
+    pub coverage_channel: u8,
+    pub coverage_remap: [f32; 2],
+    pub type_remap: [f32; 2],
+    pub density_remap: [f32; 2],
+    pub coverage: f32,
+    pub type_bias: f32,
+    pub weather_scale: f32,
+    pub wind: [f32; 3],
+    pub evolution: f32,
+    pub offset: [f64; 3],
+    pub phase: f64,
+    pub auto_advance: bool,
+    pub shape_scale: f32,
+    pub shape_octaves: u8,
+    pub detail_scale: f32,
+    pub detail_strength: f32,
+    pub curl: f32,
+    pub density: f32,
+    pub edge_sharpness: f32,
+    pub bottom_flatness: f32,
+    pub forward_g: f32,
+    pub back_g: f32,
+    pub lobe_mix: f32,
+    pub silver_lining: f32,
+    pub silver_spread: f32,
+    pub absorption: f32,
+    pub scattering: f32,
+    pub powder: f32,
+    pub multi_scatter: f32,
+    pub ambient_top: [f32; 3],
+    pub ambient_bottom: [f32; 3],
+    pub tint: [f32; 3],
+    pub darkness: f32,
+    pub light_steps: u8,
+    pub light_distance: f32,
+    pub max_distance: f32,
+}
+
+impl Default for CloudLayerDoc {
+    fn default() -> Self {
+        Self::from_component(&floptle_core::CloudLayer::default())
+    }
+}
+
+impl CloudLayerDoc {
+    pub fn to_component(&self) -> floptle_core::CloudLayer {
+        let mut c = floptle_core::CloudLayer {
+            geometry: match self.geometry {
+                CloudGeometryDoc::Sphere => floptle_core::CloudGeometry::Sphere,
+                CloudGeometryDoc::Plane => floptle_core::CloudGeometry::Plane,
+            },
+            body: self.body.clone(),
+            radius: self.radius,
+            bottom: self.bottom,
+            top: self.top,
+            units: match self.units {
+                CloudUnitsDoc::Metres => floptle_core::CloudUnits::Metres,
+                CloudUnitsDoc::Atmosphere => floptle_core::CloudUnits::Atmosphere,
+            },
+            size: self.size,
+            edge_fade: self.edge_fade,
+            map: self.map.clone(),
+            map_origin: self.map_origin,
+            map_size: self.map_size,
+            map_tile: self.map_tile,
+            coverage_channel: self.coverage_channel,
+            coverage_remap: self.coverage_remap,
+            type_remap: self.type_remap,
+            density_remap: self.density_remap,
+            coverage: self.coverage,
+            type_bias: self.type_bias,
+            weather_scale: self.weather_scale,
+            wind: self.wind,
+            evolution: self.evolution,
+            offset: self.offset,
+            phase: self.phase,
+            auto_advance: self.auto_advance,
+            shape_scale: self.shape_scale,
+            shape_octaves: self.shape_octaves,
+            detail_scale: self.detail_scale,
+            detail_strength: self.detail_strength,
+            curl: self.curl,
+            density: self.density,
+            edge_sharpness: self.edge_sharpness,
+            bottom_flatness: self.bottom_flatness,
+            forward_g: self.forward_g,
+            back_g: self.back_g,
+            lobe_mix: self.lobe_mix,
+            silver_lining: self.silver_lining,
+            silver_spread: self.silver_spread,
+            absorption: self.absorption,
+            scattering: self.scattering,
+            powder: self.powder,
+            multi_scatter: self.multi_scatter,
+            ambient_top: self.ambient_top,
+            ambient_bottom: self.ambient_bottom,
+            tint: self.tint,
+            darkness: self.darkness,
+            light_steps: self.light_steps,
+            light_distance: self.light_distance,
+            max_distance: self.max_distance,
+        };
+        c.clamp();
+        c
+    }
+
+    pub fn from_component(c: &floptle_core::CloudLayer) -> Self {
+        Self {
+            version: 1,
+            geometry: match c.geometry {
+                floptle_core::CloudGeometry::Sphere => CloudGeometryDoc::Sphere,
+                floptle_core::CloudGeometry::Plane => CloudGeometryDoc::Plane,
+            },
+            body: c.body.clone(),
+            radius: c.radius,
+            bottom: c.bottom,
+            top: c.top,
+            units: match c.units {
+                floptle_core::CloudUnits::Metres => CloudUnitsDoc::Metres,
+                floptle_core::CloudUnits::Atmosphere => CloudUnitsDoc::Atmosphere,
+            },
+            size: c.size,
+            edge_fade: c.edge_fade,
+            map: c.map.clone(),
+            map_origin: c.map_origin,
+            map_size: c.map_size,
+            map_tile: c.map_tile,
+            coverage_channel: c.coverage_channel,
+            coverage_remap: c.coverage_remap,
+            type_remap: c.type_remap,
+            density_remap: c.density_remap,
+            coverage: c.coverage,
+            type_bias: c.type_bias,
+            weather_scale: c.weather_scale,
+            wind: c.wind,
+            evolution: c.evolution,
+            offset: c.offset,
+            phase: c.phase,
+            auto_advance: c.auto_advance,
+            shape_scale: c.shape_scale,
+            shape_octaves: c.shape_octaves,
+            detail_scale: c.detail_scale,
+            detail_strength: c.detail_strength,
+            curl: c.curl,
+            density: c.density,
+            edge_sharpness: c.edge_sharpness,
+            bottom_flatness: c.bottom_flatness,
+            forward_g: c.forward_g,
+            back_g: c.back_g,
+            lobe_mix: c.lobe_mix,
+            silver_lining: c.silver_lining,
+            silver_spread: c.silver_spread,
+            absorption: c.absorption,
+            scattering: c.scattering,
+            powder: c.powder,
+            multi_scatter: c.multi_scatter,
+            ambient_top: c.ambient_top,
+            ambient_bottom: c.ambient_bottom,
+            tint: c.tint,
+            darkness: c.darkness,
+            light_steps: c.light_steps,
+            light_distance: c.light_distance,
+            max_distance: c.max_distance,
         }
     }
 }
@@ -5219,6 +5427,9 @@ pub fn spawn_node(node: &NodeDoc, world: &mut World) -> floptle_core::Entity {
     if let Some(s) = &node.spring_bones {
         world.insert(e, s.to_component());
     }
+    if let Some(c) = &node.cloud_layer {
+        world.insert(e, c.to_component());
+    }
     if let Some(n) = &node.net {
         world.insert(e, n.to_component());
     }
@@ -5493,6 +5704,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             .get::<floptle_core::ParticleSystem>(e)
             .map(ParticleSystemDoc::from_component);
         let spring_bones = world.get::<floptle_core::SpringBones>(e).map(SpringBonesDoc::from_component);
+        let cloud_layer = world.get::<floptle_core::CloudLayer>(e).map(CloudLayerDoc::from_component);
         let net = world.get::<floptle_core::Replicated>(e).map(ReplicatedDoc::from_component);
         let ui_layer = world.get::<floptle_ui::UiLayer>(e).copied();
         let ui = world.get::<floptle_ui::ElementSpec>(e).cloned();
@@ -5589,6 +5801,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             anim_controller,
             particles,
             spring_bones,
+            cloud_layer,
             parent,
             attachment,
             net,
@@ -6285,6 +6498,7 @@ mod tests {
             nodes: vec![
                 NodeDoc {
                     spring_bones: None,
+                    cloud_layer: None,
                     camera_2d: None,
                     joint: None,
                     sort_mode: None,
@@ -6451,6 +6665,7 @@ mod tests {
                 },
                 NodeDoc {
                     spring_bones: None,
+                    cloud_layer: None,
                     camera_2d: None,
                     joint: None,
                     sort_mode: None,
@@ -6506,6 +6721,7 @@ mod tests {
                 },
                 NodeDoc {
                     spring_bones: None,
+                    cloud_layer: None,
                     camera_2d: None,
                     joint: None,
                     sort_mode: None,
@@ -6558,6 +6774,7 @@ mod tests {
                 },
                 NodeDoc {
                     spring_bones: None,
+                    cloud_layer: None,
                     camera_2d: None,
                     joint: None,
                     sort_mode: None,
@@ -6664,6 +6881,44 @@ mod tests {
         for key in ["light_inner", "light_falloff", "light_shadows", "light_shadow_strength", "light_height"] {
             assert!(!text.contains(key), "an unshaped light wrote `{key}`: {text}");
         }
+    }
+
+    /// **A cloud layer survives a save and costs other scenes nothing (0589).**
+    /// Every field rides the trip through the file and back onto a node; a
+    /// block that names only what it changes fills the rest from the
+    /// defaults; and a node without a layer writes no `cloud_layer` key.
+    #[test]
+    fn a_cloud_layer_round_trips_and_a_partial_block_takes_defaults() {
+        let mut c = floptle_core::CloudLayer::sphere();
+        c.body = "Earth".into();
+        c.coverage = 0.7;
+        c.wind = [3.0, 0.0, -2.0];
+        c.offset = [1.0e9, 2.5, -7.0];
+        c.coverage_channel = 2;
+        c.coverage_remap = [0.2, 0.9];
+        c.auto_advance = false;
+        let mut world = World::new();
+        let e = world.spawn();
+        world.insert(e, floptle_core::transform::Transform::IDENTITY);
+        world.insert(e, Matter::Empty);
+        world.insert(e, c.clone());
+        let text = to_ron(&to_doc("clouds", &world)).unwrap();
+        let mut w2 = World::new();
+        spawn_into(&from_ron(&text).unwrap(), &mut w2);
+        let got: Vec<_> = w2.query::<floptle_core::CloudLayer>().map(|(_, l)| l.clone()).collect();
+        assert_eq!(got, vec![c], "{text}");
+
+        let partial: CloudLayerDoc = ron::from_str("(coverage: 0.25)").unwrap();
+        let want = floptle_core::CloudLayer { coverage: 0.25, ..Default::default() };
+        assert_eq!(partial.to_component(), want);
+
+        let mut plain = World::new();
+        let p = plain.spawn();
+        plain.insert(p, floptle_core::transform::Transform::IDENTITY);
+        plain.insert(p, Matter::Empty);
+        let text = to_ron(&to_doc("plain", &plain)).unwrap();
+        assert!(text.contains("Empty"), "{text}");
+        assert!(!text.contains("cloud_layer"), "{text}");
     }
 
     #[test]

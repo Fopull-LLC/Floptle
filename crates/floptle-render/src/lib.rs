@@ -20,6 +20,7 @@
 pub mod bitmap_font;
 pub mod camera;
 pub mod camera_stack;
+pub mod clouds;
 pub mod compute;
 pub mod cull;
 pub mod device;
@@ -53,6 +54,7 @@ pub mod woff2;
 
 pub use camera::{FlyCamera, Input, ViewLock};
 pub use camera_stack::{StackComposite, StackLayer};
+pub use clouds::{CloudAtmo, CloudLayerGpu, CloudOptions, CloudPlace, Clouds, MAX_CLOUD_LAYERS};
 pub use cull::Frustum;
 pub use device::{Gpu, Vsync, present_mode_name, vsync_fallback_note, gpu_trouble, out_of_memory_events, report_gpu_error, take_gpu_errors, SAMPLED_TEXTURES_WANTED};
 #[cfg(not(target_arch = "wasm32"))]

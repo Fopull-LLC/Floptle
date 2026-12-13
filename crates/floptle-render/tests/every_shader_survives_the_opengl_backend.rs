@@ -38,6 +38,8 @@ fn modules() -> Vec<(&'static str, String)> {
         // arrays, what a merged model whose slots wear pooled pictures draws with.
         ("raster_arrays.wgsl over raster.wgsl + field.wgsl + hex_tile.wgsl", floptle_render::raster::array_source(None)),
         ("raymarch.wgsl + field.wgsl + hex_tile.wgsl", floptle_render::raymarch::prelude().to_string()),
+        ("raymarch.wgsl + field.wgsl + hex_tile.wgsl + clouds.wgsl", floptle_render::clouds::source()),
+        ("clouds_noise.wgsl", one("clouds_noise.wgsl")),
         ("camera_stack.wgsl", one("camera_stack.wgsl")),
         ("froxel_scan.wgsl", one("froxel_scan.wgsl")),
         ("grid.wgsl", one("grid.wgsl")),

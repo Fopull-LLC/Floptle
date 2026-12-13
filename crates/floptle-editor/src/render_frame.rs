@@ -683,6 +683,9 @@ impl Editor {
     ) {
         // The sun shadow map's size, the scene's shadow quality.
         let sun_map_size = self.world.query::<floptle_core::Light>().next().map_or(floptle_render::SUN_MAP_SIZE, |(_, l)| l.shadow_map_size);
+        // The cloud layers, resolved (and their maps loaded) before the
+        // renderer is borrowed.
+        let cloud_frame = self.prepare_clouds(gather.cam.world_position);
         let (
             Some(gpu),
             Some(raster),
@@ -705,6 +708,8 @@ impl Editor {
             // …and likewise: a device without timestamp queries has no timer, and
             // that is a missing measurement, not a missing frame.
             mut gpu_timer,
+            // Made the first frame a scene has a cloud layer.
+            clouds,
         ) = (
             self.gpu.as_mut(),
             self.raster.as_mut(),
@@ -720,6 +725,7 @@ impl Editor {
             self.post_shaders.as_ref(),
             &mut self.scene_history,
             self.gpu_timer.as_mut(),
+            self.clouds.as_mut(),
         ) else {
             return;
         };
@@ -924,6 +930,17 @@ impl Editor {
                     &lights_2d,
                     &flat2d,
                 );
+                // ---- clouds -----------------------------------------------
+                // Over everything opaque and under the glass, so a pane or
+                // the water shows the clouds behind it and particles draw
+                // over them.
+                if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), clouds) {
+                    gpu_mark!("clouds");
+                    if cf.march(gpu, raster, raymarch, clouds, depth, composited) {
+                        gpu_mark!("cloud upsample");
+                        clouds.composite(gpu, raymarch, color, depth);
+                    }
+                }
                 // ---- glass ------------------------------------------------
                 // The scene is finished except for the things you can see
                 // through. Capture it, hand that capture to the shader as "what

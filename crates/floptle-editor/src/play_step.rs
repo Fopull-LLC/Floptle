@@ -558,6 +558,9 @@ impl Editor {
             // it no bucket measured, so a slow frame that no bucket explains
             // still says which phase it happened in.
             let FrameFeed { sdt, dir, aim, frame_input } = self.timed_wait("frameFeed", |ed| ed.feed_frame_scripts(dt, game_focused));
+            // Cloud layers drift with their wind and boil on the game's clock,
+            // so a pause holds them; a layer a game drives is left alone.
+            crate::cloud_layers::advance(&mut self.world, f64::from(sdt));
             self.timed_wait("frameScripts", |ed| {
                 ed.run_frame_scripts(sdt, &dir);
                 ed.queue_script_effects();

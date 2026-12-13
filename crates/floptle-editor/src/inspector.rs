@@ -7369,6 +7369,27 @@ impl EditorTabViewer<'_> {
         }
     }
 
+    /// The volumetric Cloud Layer, when the node has one.
+    fn node_cloud_layer_ui(&mut self, ui: &mut egui::Ui, e: floptle_core::Entity) {
+        let cmd = &mut *self.cmd;
+        let world = &mut *self.world;
+        if world.get::<floptle_core::CloudLayer>(e).is_none() {
+            return;
+        }
+        ui.separator();
+        if component_header_no_copy(ui, "☁ Cloud Layer", true) {
+            cmd.remove_cloud_layer = Some(e);
+            return;
+        }
+        ui.indent("cloud_layer_props", |ui| {
+            if let Some(layer) = world.get_mut::<floptle_core::CloudLayer>(e)
+                && crate::cloud_layer_ui::cloud_layer_ui(ui, layer)
+            {
+                cmd.inspector_changed = true;
+            }
+        });
+    }
+
     /// The game-UI layer or element, when the node is one.
     fn node_ui_element_ui(&mut self, ui: &mut egui::Ui, e: floptle_core::Entity) {
         let cmd = &mut *self.cmd;
@@ -8291,6 +8312,7 @@ impl EditorTabViewer<'_> {
                 ParticlesNew,
                 Audio,
                 Springs,
+                Clouds,
             }
             let mut items: Vec<(&str, String, Add)> = Vec::new();
             if !has_rb {
@@ -8317,6 +8339,9 @@ impl EditorTabViewer<'_> {
                 }
             if !has_mat {
                 items.push(("Rendering", "◑  Material".into(), Add::Mat));
+            }
+            if world.get::<floptle_core::CloudLayer>(e).is_none() {
+                items.push(("Rendering", "☁  Cloud Layer".into(), Add::Clouds));
             }
             if world.get::<floptle_core::NavMeshExclude>(e).is_none() {
                 items.push((
@@ -8462,6 +8487,7 @@ impl EditorTabViewer<'_> {
                                 }
                                 Add::ParticlesNew => cmd.new_particles = Some(e),
                                 Add::Springs => cmd.add_springs = Some(e),
+                                Add::Clouds => cmd.add_cloud_layer = Some(e),
                                 Add::Audio => cmd.add_audio = Some(e),
                             }
                             picked = true;
@@ -8493,6 +8519,7 @@ impl EditorTabViewer<'_> {
         self.node_audio_ui(ui, e);
         self.node_rigidbody_ui(ui, e);
         self.node_celestial_ui(ui, e);
+        self.node_cloud_layer_ui(ui, e);
         self.node_ui_element_ui(ui, e);
         self.node_networked_ui(ui, e);
         self.node_collider_ui(ui, e);

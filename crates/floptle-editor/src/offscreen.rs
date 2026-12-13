@@ -1490,6 +1490,10 @@ impl Editor {
             resolve_mesh_particles(&self.mesh_registry, &vfx_mesh_draws, self.raster.as_mut(), &mut instances);
         }
 
+        // The cloud layers, resolved before the renderer is borrowed. A
+        // stacked layer leaves them to the camera beneath, and a camera that
+        // draws no sky draws no clouds in it.
+        let cloud_frame = if opts.overlay || !opts.draws.sky { None } else { self.prepare_clouds(cam.world_position) };
         if let (
             Some(gpu),
             Some(raster),
@@ -1640,6 +1644,15 @@ impl Editor {
                 &lights_2d,
                 &flat2d,
             );
+            // The clouds, over everything opaque and under the glass, as on
+            // the window path.
+            if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), self.clouds.as_mut()) {
+                headless_mark!("clouds");
+                if cf.march(gpu, raster, raymarch, clouds, depth, (size.0.max(1), size.1.max(1))) {
+                    headless_mark!("cloud upsample");
+                    clouds.composite(gpu, raymarch, color, depth);
+                }
+            }
             // Glass, on the same terms and in the same place as the window
             // path: capture what is behind, then draw the things you can see
             // through. `self.game_scene_history` is a different field from the

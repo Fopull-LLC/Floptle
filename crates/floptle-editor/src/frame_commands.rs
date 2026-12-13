@@ -774,6 +774,26 @@ impl Editor {
             }
             self.rebuild_sim();
         }
+        if let Some(e) = cmd.add_cloud_layer.take() {
+            self.record();
+            for e in self.selected_group(e) {
+                if self.world.get::<floptle_core::CloudLayer>(e).is_none() {
+                    // On a planet, a shell around it; anywhere else, a slab.
+                    let layer = if self.world.get::<floptle_core::CelestialBody>(e).is_some() {
+                        floptle_core::CloudLayer::sphere()
+                    } else {
+                        floptle_core::CloudLayer::default()
+                    };
+                    self.world.insert(e, layer);
+                }
+            }
+        }
+        if let Some(e) = cmd.remove_cloud_layer.take() {
+            self.record();
+            for e in self.selected_group(e) {
+                self.world.remove::<floptle_core::CloudLayer>(e);
+            }
+        }
         if let Some(e) = cmd.add_networked.take() {
             self.record();
             for e in self.selected_group(e) {

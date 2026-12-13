@@ -16,7 +16,7 @@ each group, and meant to be searched.
 
 - [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 238
 - [node — transform & body fields](#node--transform--body-fields) — 48
-- [node — methods & handles](#node--methods--handles) — 42
+- [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
 - [scene lookups & raycast](#scene-lookups--raycast) — 23
 - [references — wire nodes in the Inspector](#references--wire-nodes-in-the-inspector) — 3
@@ -31,7 +31,7 @@ each group, and meant to be searched.
 - [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 45
 - [pathfinding — nav.*](#pathfinding--nav) — 26
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
-- [weather — wind](#weather--wind) — 6
+- [weather — wind](#weather--wind) — 8
 - [scatter — instanced props](#scatter--instanced-props) — 13
 - [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 38
 - [vessels — assembly.*](#vessels--assembly) — 17
@@ -1347,6 +1347,10 @@ node:material() / node:material("Clothing") — a material you can read AND assi
 
 node:materials() — what this model's parts are CALLED, which is what you need before you can address one: a list of { object =, material =, textured =, overridden = }. `object` names one sub-object exactly (import renames repeats, so a model with two Torso nodes has a "Torso#2" — which is why guessing does not work); `material` is the glTF material name and reaches every part wearing it, usually the grouping you mean. Empty on a node that is not an imported model.
 
+### `node:removeCloudLayer`
+
+node:removeCloudLayer() — take the node's cloud layer off. A planet whose layer is taken off draws its flat cloud deck again.
+
 ### `node:removeJoint`
 
 node:removeJoint() — take this node's joint off. It lets go at once.
@@ -1376,6 +1380,10 @@ node:setCamera{fovY=1.0, active=true, target="minimap", width=256, height=256, h
 ### `node:setCelestial`
 
 node:setCelestial{mu=…, bodyRadius=…, soi=0, parent="Sun", a=…, e=…, i=…, m0=…, atmoColor={r,g,b}, atmoHeight=…, atmoDensity=…, clouds=…, cloudColor={r,g,b}, cloudDarkness=…, cloudHeight=…, aureole=…, aureoleSize=…, luminosity=…, starColor={r,g,b}, occluderRadius=…, reach=4} — set (creating if absent) the node's CelestialBody. The cloud deck's look: cloudColor its daylight colour (white = as before), cloudDarkness 0..1 (1 = a storm with almost no light through it), cloudHeight its height as a share of atmoHeight (0.35 = as before). The deck shades the ground under it: the sun is dimmed where its beam crosses a cloud, so broken cloud casts drifting shadows and a full deck dims the day, more the darker it is. aureole / aureoleSize = the glow around the star in this sky: strength and spread, 1 = natural. Every field reads back through node:getcomponent("CelestialBody"), colours as R/G/B lanes (cloudColorR, atmoColorG, starColorB…), and writes there too. camelCase fields; colors take {r,g,b}. occluderRadius = occlusion culling: the solid-core radius geometry never pierces — terrain chunks fully behind it skip their draw calls (keep it below the deepest cave/dig; 0 = off). reach = with soi left at 0, the least the sphere of influence reaches, in the body's own radii (4 by default): what stands that close rides the body as it orbits, which is what lets a craft land on a small rock whose own pull would not hold it. The atmosphere (atmoColor, atmoHeight, atmoDensity) is the whole sky from inside it: the air's colour overhead, brighter toward the horizon, a glow around the star, thinning with height until it is space at atmoHeight with the stars showing through — no sky shader needed. From outside it is the halo around the planet's edge.
+
+### `node:setCloudLayer`
+
+node:setCloudLayer{ coverage = 0.6, typeBias = 0.5, wind = {8, 0, 2} } — give the node a volumetric cloud layer, or change the one it has: real clouds with volume, lit by the scene's sun, raymarched at reduced resolution and laid over the scene by depth. A node may carry one; put layers on several nodes for several decks (low cumulus, high cirrus). Made on a CelestialBody it is a shell round that body (geometry = "sphere", altitudes as shares of its atmosphere, and it replaces the body's flat cloud deck); anywhere else a slab over a flat world (geometry = "plane", heights in metres over the node). Keys: geometry ("sphere" | "plane"), body (the CelestialBody node a sphere wraps, by name), radius (a sphere with no body), bottom, top, units ("metres" | "atmosphere"), size {x, z} and edgeFade (a bounded slab; 0 = endless), map (a weather texture: a path or a gpu.texture's name; R coverage, G type, B density, A free; a sphere reads a cube3x2 atlas, a plane an XZ image), mapOrigin {x, z}, mapSize {x, z}, mapTile, coverageChannel ("r" | "g" | "b" | "a": which channel is this layer's coverage, so a second layer can read A), coverageRemap / typeRemap / densityRemap {lo, hi}, coverage and typeBias (the layer's own weather with no map: 0 stratus, 0.5 cumulus, 1 cumulonimbus), weatherScale, wind {x, y, z} (m/s, the layer's frame), evolution, offset {x, y, z} and phase (how far the wind has carried it and the boil clock; the same values draw the same clouds), autoAdvance (false: the engine leaves offset and phase to the script), shapeScale, shapeOctaves, detailScale, detailStrength, curl, density, edgeSharpness, bottomFlatness, forwardG, backG, lobeMix, silverLining, silverSpread, absorption, scattering, powder, multiScatter, ambientTop / ambientBottom {r, g, b} (multipliers on the sky's and ground's light), tint {r, g, b}, darkness, lightSteps, lightDistance, maxDistance. A scale left at 0 is worked out from the layer's thickness. Refuses an unknown key, a geometry, units or channel it does not know, and a value of the wrong kind. Its numbers read and write through node:getcomponent("CloudLayer") too, a vector by its lanes (windX, offsetZ, tintR) and a remap by its ends (coverageLo, coverageHi). See docs/clouds.md.
 
 ### `node:setGlyphOffsets`
 
@@ -3469,6 +3477,14 @@ weather.addWind{ velocity = vec3(4, 0, 0), gust = 0.4, gustPeriod = 6, turbulenc
 ### `weather.bolt`
 
 weather.bolt(from, to [, { seed = 1, branches = 3, jag = 0.15 }]) → the strands of a lightning bolt to draw: { {points={x1,y1,z1, x2,y2,z2, ...}, width=, parent=}, ... }. The main channel runs from `from` to `to` and comes first; each fork leaves from a point on it and names it as `parent`, with a `width` under 1 to draw it thinner. `jag` is how far the channel wanders sideways for its length (0 is straight). The same seed is the same bolt on every machine, so a strike a host announces looks the same to every player. Draw it with draw.line or as beams, for the frames the flash lasts.
+
+### `weather.cubeDir`
+
+weather.cubeDir(face, u, v) → vec3, the unit direction (in the planet's frame) that a point on a cube3x2 weather map stands for: the way back from weather.cubeFace. Walk a map's texels with it to fill one from a script.
+
+### `weather.cubeFace`
+
+weather.cubeFace(dir) → face, u, v: where a direction from a planet's centre, in the planet's own frame, falls on a sphere cloud layer's weather map. The map is a cube3x2 atlas (docs/clouds.md): `face` is 0..5 for +X, -X, +Y, -Y, +Z, -Z, and `u`, `v` run -1..1 across that face, `v` down the atlas rows. Use it to paint a storm where a script wants one, or to read back what the map says above a player.
 
 ### `weather.removeWind`
 

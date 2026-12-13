@@ -1461,6 +1461,19 @@ impl Raymarch {
         &self.field_bind
     }
 
+    /// This pass's own bind group as it stands for the view being drawn (the
+    /// primed one when a prepass is bound), and its layout: what the cloud
+    /// passes bind at group 0, so they read the same globals the march does.
+    pub(crate) fn pass_bind(&self) -> (&wgpu::BindGroupLayout, &wgpu::BindGroup) {
+        (&self.bind_layout, self.bind_primed.as_ref().unwrap_or(&self.bind))
+    }
+
+    /// The module source with no custom code spliced in: what another pass
+    /// that reads this one's globals and helpers is built from.
+    pub(crate) fn base_source() -> String {
+        Self::assembled_source(None, None, "")
+    }
+
     /// Capture the scene's sky into the environment map and build its roughness
     /// chain, so surfaces have something to reflect this frame.
     ///

@@ -160,6 +160,8 @@ impl Editor {
             .map(floptle_scene::ParticleSystemDoc::from_component);
         let spring_bones =
             self.world.get::<floptle_core::SpringBones>(e).map(floptle_scene::SpringBonesDoc::from_component);
+        let cloud_layer =
+            self.world.get::<floptle_core::CloudLayer>(e).map(floptle_scene::CloudLayerDoc::from_component);
         let net = self
             .world
             .get::<floptle_core::Replicated>(e)
@@ -211,6 +213,7 @@ impl Editor {
             self.world.get::<floptle_core::Shadow2D>(e).map(|s| s.0.name().to_string());
         Some(NodeDoc {
             spring_bones,
+            cloud_layer,
             id: None,
             parent_id: None,
             // …and how it follows, so a duplicated 2D camera keeps its target,
@@ -385,6 +388,9 @@ impl Editor {
         if let Some(s) = &node.spring_bones {
             self.world.insert(e, s.to_component());
         }
+        if let Some(c) = &node.cloud_layer {
+            self.world.insert(e, c.to_component());
+        }
         if let Some(n) = &node.net {
             self.world.insert(e, n.to_component());
         }
@@ -494,6 +500,7 @@ impl Editor {
             anim_controller,
             particles,
             spring_bones,
+            cloud_layer,
             id,
             parent_id,
             parent,
@@ -540,6 +547,7 @@ impl Editor {
         self.world.remove::<floptle_core::AnimController>(e);
         self.world.remove::<floptle_core::ParticleSystem>(e);
         self.world.remove::<floptle_core::SpringBones>(e);
+        self.world.remove::<floptle_core::CloudLayer>(e);
         self.world.remove::<floptle_core::Layer>(e);
         self.world.remove::<floptle_core::Tags>(e);
         self.world.remove::<floptle_core::camera2d::Camera2D>(e);
@@ -625,6 +633,7 @@ impl Editor {
         };
         let node = NodeDoc {
             spring_bones: None,
+            cloud_layer: None,
             id: None,
             parent_id: None,
             camera_2d: None,
@@ -877,6 +886,7 @@ impl Editor {
                 .unwrap_or_else(|| "mesh".into());
             let node = NodeDoc {
                 spring_bones: None,
+                cloud_layer: None,
                 id: None,
                 parent_id: None,
                 camera_2d: None,

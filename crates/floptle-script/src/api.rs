@@ -1417,6 +1417,17 @@ pub fn mirror_components(world: &World, e: Entity) -> HashMap<String, HashMap<St
             ]),
         );
     }
+    // A cloud layer's numbers by their camelCase names, so a weather script
+    // can steer coverage, wind or the boil without a mirror of its own.
+    if let Some(c) = world.get::<floptle_core::CloudLayer>(e) {
+        out.insert(
+            "CloudLayer".to_string(),
+            floptle_core::cloud_layer::CLOUD_NUMBER_KEYS
+                .iter()
+                .filter_map(|k| c.number(k).map(|v| (k.to_string(), v)))
+                .collect(),
+        );
+    }
     // The Skybox's colour (the plain background with no texture or shader)
     // and tint (multiplies a textured sky), so a game can dim its sky as a
     // day ends or tint it as it leaves the air.
@@ -1813,6 +1824,11 @@ pub fn apply_component_field(world: &mut World, ent: Entity, comp: &str, field: 
                     "max" => s.max = val as f32,
                     _ => {}
                 }
+            }
+        }
+        "CloudLayer" => {
+            if let Some(c) = world.get_mut::<floptle_core::CloudLayer>(ent) {
+                c.set_number(field, val);
             }
         }
         // Every number `mirror_components` reads back, written the same way
@@ -2771,6 +2787,23 @@ pub(crate) fn apply_rich_sets(
     for (eid, set) in sets {
         let Some(&e) = ents.get(&eid) else { continue };
         match set {
+            RichSet::CloudLayer(None) => {
+                world.remove::<floptle_core::CloudLayer>(e);
+            }
+            RichSet::CloudLayer(Some(fields)) => {
+                if world.get::<floptle_core::CloudLayer>(e).is_none() {
+                    // On a planet, a shell around it; anywhere else, a slab.
+                    let fresh = if world.get::<floptle_core::CelestialBody>(e).is_some() {
+                        floptle_core::CloudLayer::sphere()
+                    } else {
+                        floptle_core::CloudLayer::default()
+                    };
+                    world.insert(e, fresh);
+                }
+                if let Some(c) = world.get_mut::<floptle_core::CloudLayer>(e) {
+                    apply_cloud_layer_fields(c, &fields);
+                }
+            }
             RichSet::Celestial(fields) => {
                 if world.get::<floptle_core::CelestialBody>(e).is_none() {
                     world.insert(e, floptle_core::CelestialBody::default());
@@ -3561,6 +3594,108 @@ pub(crate) const CELESTIAL_KEYS: &[&str] = &[
     "atmoHeight", "atmoDensity", "clouds", "luminosity", "starColor", "occluderRadius", "reach", "cloudColor",
     "cloudDarkness", "cloudHeight", "aureoleSize", "aureole",
 ];
+
+/// Every key `node:setCloudLayer{...}` reads: the layer's numbers by their
+/// mirror names, its whole vectors and remaps, and its words.
+pub(crate) const CLOUD_LAYER_KEYS: &[&str] = &[
+    "geometry", "body", "units", "map", "radius", "bottom", "top", "size", "edgeFade", "mapOrigin", "mapSize", "mapTile",
+    "coverageChannel", "coverageRemap", "typeRemap", "densityRemap", "coverage", "typeBias", "weatherScale", "wind",
+    "evolution", "offset", "phase", "autoAdvance", "shapeScale", "shapeOctaves", "detailScale", "detailStrength", "curl",
+    "density", "edgeSharpness", "bottomFlatness", "forwardG", "backG", "lobeMix", "silverLining", "silverSpread",
+    "absorption", "scattering", "powder", "multiScatter", "ambientTop", "ambientBottom", "tint", "darkness", "lightSteps",
+    "lightDistance", "maxDistance",
+];
+
+/// A two-number field of `node:setCloudLayer{...}` (`size`, `mapOrigin`,
+/// `mapSize`, a remap): `{a, b}`, `{x =, z =}` or `{lo =, hi =}`.
+fn pair_of(v: &Value) -> Option<[f64; 2]> {
+    let Value::Table(t) = v else { return None };
+    for (a, b) in [("lo", "hi"), ("x", "z")] {
+        if let (Ok(Some(x)), Ok(Some(y))) = (t.get::<Option<f64>>(a), t.get::<Option<f64>>(b)) {
+            return Some([x, y]);
+        }
+    }
+    let x = t.raw_get::<Option<f64>>(1).ok().flatten()?;
+    let y = t.raw_get::<Option<f64>>(2).ok().flatten()?;
+    Some([x, y])
+}
+
+/// `node:setCloudLayer{...}`'s table as fields, every value checked here at
+/// the call so a misspelt word or a wrong kind names the line that wrote it.
+pub(crate) fn cloud_layer_fields(t: &Table) -> mlua::Result<Vec<(String, crate::CompVal)>> {
+    use crate::CompVal;
+    let bad = |k: &str, want: &str| mlua::Error::runtime(format!("node:setCloudLayer: '{k}' must be {want}"));
+    let mut out = Vec::new();
+    for pair in t.pairs::<String, Value>() {
+        let (k, v) = pair?;
+        let cv = match k.as_str() {
+            "geometry" | "body" | "units" | "map" => {
+                let Value::String(st) = &v else { return Err(bad(&k, "a string")) };
+                let s = st.to_string_lossy().to_string();
+                match k.as_str() {
+                    "geometry" if floptle_core::CloudGeometry::from_name(&s).is_none() => return Err(bad(&k, "\"sphere\" or \"plane\"")),
+                    "units" if floptle_core::CloudUnits::from_name(&s).is_none() => return Err(bad(&k, "\"metres\" or \"atmosphere\"")),
+                    _ => {}
+                }
+                CompVal::Str(s)
+            }
+            "coverageChannel" => match &v {
+                Value::String(st) => {
+                    let s = st.to_string_lossy().to_string();
+                    let c = floptle_core::CloudLayer::channel_from_name(&s).ok_or_else(|| bad(&k, "\"r\", \"g\", \"b\" or \"a\""))?;
+                    CompVal::Num(f64::from(c))
+                }
+                Value::Integer(n) if (0..=3).contains(n) => CompVal::Num(*n as f64),
+                Value::Number(n) if (0.0..=3.0).contains(n) => CompVal::Num(n.round()),
+                _ => return Err(bad(&k, "\"r\", \"g\", \"b\" or \"a\"")),
+            },
+            "size" | "mapOrigin" | "mapSize" | "coverageRemap" | "typeRemap" | "densityRemap" => {
+                let p = pair_of(&v).ok_or_else(|| bad(&k, "a pair, {a, b}"))?;
+                CompVal::Vec3([p[0], p[1], 0.0])
+            }
+            "wind" | "offset" | "ambientTop" | "ambientBottom" | "tint" => {
+                CompVal::Vec3(triple_of(&v).ok_or_else(|| bad(&k, "a vec3, {x, y, z} or {r, g, b}"))?)
+            }
+            _ => match &v {
+                Value::Number(n) => CompVal::Num(*n),
+                Value::Integer(n) => CompVal::Num(*n as f64),
+                Value::Boolean(b) => CompVal::Num(if *b { 1.0 } else { 0.0 }),
+                _ => return Err(bad(&k, "a number")),
+            },
+        };
+        out.push((k, cv));
+    }
+    Ok(out)
+}
+
+/// Lay `fields` (checked by [`cloud_layer_fields`]) over a layer.
+pub(crate) fn apply_cloud_layer_fields(c: &mut floptle_core::CloudLayer, fields: &[(String, crate::CompVal)]) {
+    use crate::CompVal;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("geometry", CompVal::Str(s)) => c.geometry = floptle_core::CloudGeometry::from_name(s).unwrap_or(c.geometry),
+            ("units", CompVal::Str(s)) => c.units = floptle_core::CloudUnits::from_name(s).unwrap_or(c.units),
+            ("body", CompVal::Str(s)) => c.body = s.clone(),
+            ("map", CompVal::Str(s)) => c.map = s.clone(),
+            ("size", CompVal::Vec3(p)) => c.size = [p[0], p[1]],
+            ("mapOrigin", CompVal::Vec3(p)) => c.map_origin = [p[0], p[1]],
+            ("mapSize", CompVal::Vec3(p)) => c.map_size = [p[0], p[1]],
+            ("coverageRemap", CompVal::Vec3(p)) => c.coverage_remap = [p[0] as f32, p[1] as f32],
+            ("typeRemap", CompVal::Vec3(p)) => c.type_remap = [p[0] as f32, p[1] as f32],
+            ("densityRemap", CompVal::Vec3(p)) => c.density_remap = [p[0] as f32, p[1] as f32],
+            ("wind", CompVal::Vec3(p)) => c.wind = [p[0] as f32, p[1] as f32, p[2] as f32],
+            ("offset", CompVal::Vec3(p)) => c.offset = *p,
+            ("ambientTop", CompVal::Vec3(p)) => c.ambient_top = [p[0] as f32, p[1] as f32, p[2] as f32],
+            ("ambientBottom", CompVal::Vec3(p)) => c.ambient_bottom = [p[0] as f32, p[1] as f32, p[2] as f32],
+            ("tint", CompVal::Vec3(p)) => c.tint = [p[0] as f32, p[1] as f32, p[2] as f32],
+            (key, CompVal::Num(n)) => {
+                c.set_number(key, *n);
+            }
+            _ => {}
+        }
+    }
+    c.clamp();
+}
 
 /// Every key `node:setTilemap{...}` reads.
 pub(crate) const TILEMAP_KEYS: &[&str] = &["cols", "rows", "tile", "data", "tileset"];
@@ -6855,6 +6990,31 @@ fn node_construction_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlu
                 let e: u32 = this.raw_get("__id")?;
                 crate::opts::check_keys(&t, CELESTIAL_KEYS, "node:setCelestial")?;
                 q.borrow_mut().push((e, crate::RichSet::Celestial(fo(&t)?)));
+                Ok(())
+            })?,
+        )?;
+    }
+    // node:setCloudLayer{ coverage = 0.6, map = gtex.name, ... } — set (and
+    // make, if absent) the node's volumetric cloud layer; node:removeCloudLayer()
+    {
+        let q = q.clone();
+        methods.set(
+            "setCloudLayer",
+            lua.create_function(move |_, (this, t): (Table, Table)| {
+                let e: u32 = this.raw_get("__id")?;
+                crate::opts::check_keys(&t, CLOUD_LAYER_KEYS, "node:setCloudLayer")?;
+                q.borrow_mut().push((e, crate::RichSet::CloudLayer(Some(cloud_layer_fields(&t)?))));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let q = q.clone();
+        methods.set(
+            "removeCloudLayer",
+            lua.create_function(move |_, this: Table| {
+                let e: u32 = this.raw_get("__id")?;
+                q.borrow_mut().push((e, crate::RichSet::CloudLayer(None)));
                 Ok(())
             })?,
         )?;

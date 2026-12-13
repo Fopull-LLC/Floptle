@@ -449,10 +449,14 @@ type AtmoItem = (f64, [f32; 4], [f32; 4], [f32; 4], [f32; 4], [f32; 4]);
 /// first — the one order [`atmo_uniforms`] and [`atmo_style`] both index by.
 fn atmo_items(world: &World, cam_world: DVec3) -> Vec<AtmoItem> {
     let mut items: Vec<AtmoItem> = Vec::new();
+    // A body a volumetric cloud layer wraps draws that layer instead of its
+    // flat deck: no deck in its sky and none shading its ground.
+    let layered = crate::cloud_layers::bound_bodies(world);
     for (e, cb) in world.query::<floptle_core::CelestialBody>() {
         if cb.atmo_height <= 0.0 || cb.atmo_density <= 0.0 {
             continue;
         }
+        let deck = if layered.contains(&e) { 0.0 } else { cb.clouds.clamp(0.0, 1.0) };
         let wp = floptle_core::world_transform(world, e).translation;
         let rel = wp - cam_world;
         let frac = (rel.length() - cb.body_radius) / cb.atmo_height;
@@ -468,7 +472,7 @@ fn atmo_items(world: &World, cam_world: DVec3) -> Vec<AtmoItem> {
                 cb.atmo_density.clamp(0.0, 1.0),
             ],
             [r.x, r.y, r.z, cb.body_radius as f32],
-            [cb.atmo_height as f32, cb.clouds.clamp(0.0, 1.0), air, cb.cloud_height.clamp(0.01, 1.0)],
+            [cb.atmo_height as f32, deck, air, cb.cloud_height.clamp(0.01, 1.0)],
             [cc[0].max(0.0), cc[1].max(0.0), cc[2].max(0.0), cb.cloud_darkness.clamp(0.0, 1.0)],
             [cb.aureole_size.max(0.0), cb.aureole.max(0.0), 0.0, 0.0],
         ));

@@ -177,6 +177,29 @@ pub(crate) fn install_weather_api(lua: &Lua, shared: WeatherShared) {
         let _ = t.set("bolt", f);
     }
 
+    // weather.cubeFace(dir) → face, u, v: where a body-frame direction falls
+    // on a sphere cloud layer's cube3x2 weather map (docs/clouds.md). `face`
+    // is 0..5 (+X −X +Y −Y +Z −Z), `u` and `v` −1..1 across it, `v` running
+    // down the atlas rows. weather.cubeDir(face, u, v) is the way back.
+    if let Ok(f) = lua.create_function(|_, d: Value| {
+        let Some(d) = crate::math_api::vec3_of(&d).filter(|d| d.length_squared() > 0.0) else {
+            return Err(mlua::Error::RuntimeError("weather.cubeFace(dir): dir is a non-zero vec3".into()));
+        };
+        let (face, u, v) = floptle_core::cloud_layer::cube_dir_face(d.as_vec3());
+        Ok((face, f64::from(u), f64::from(v)))
+    }) {
+        let _ = t.set("cubeFace", f);
+    }
+    if let Ok(f) = lua.create_function(|_, (face, u, v): (i64, f64, f64)| {
+        if !(0..=5).contains(&face) {
+            return Err(mlua::Error::RuntimeError(format!("weather.cubeDir(face, u, v): face is 0..5, got {face}")));
+        }
+        let d = floptle_core::cloud_layer::cube_face_dir(face as u8, u as f32, v as f32);
+        Ok(crate::math_api::LuaVec3(d.as_dvec3()))
+    }) {
+        let _ = t.set("cubeDir", f);
+    }
+
     let _ = lua.globals().set("weather", t);
 }
 

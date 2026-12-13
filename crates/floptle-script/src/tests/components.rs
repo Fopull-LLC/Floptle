@@ -1216,6 +1216,68 @@ fn a_script_reads_and_styles_a_celestial_bodys_sky() {
     assert!((c.cloud_height - 0.6).abs() < 1e-6);
 }
 
+/// **A cloud layer is a script's to make, steer and take away.** A script
+/// makes a layer on a planet (a shell, since it is on a CelestialBody), points
+/// it at a map's alpha channel with remaps and a wind, reads its numbers back
+/// through `getcomponent` and writes one there; a second node's layer is taken
+/// off. A misspelt word is refused at the call.
+#[test]
+fn a_script_makes_steers_and_removes_a_cloud_layer() {
+    use floptle_core::{CloudGeometry, CloudLayer};
+    let dir = std::env::temp_dir().join(format!("floptle_cloud_layer_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    write_script(
+        &dir,
+        "weather",
+        concat!(
+            "local made = false\n",
+            "function update(node, dt)\n",
+            "  if not made then\n",
+            "    made = true\n",
+            "    node:setCloudLayer{ map = 'gpu:3', coverageChannel = 'a', coverageRemap = {0.2, 0.9}, wind = {4, 0, -2}, ",
+            "top = 0.7, autoAdvance = false, tint = {1, 0.9, 0.8} }\n",
+            "    return\n",
+            "  end\n",
+            "  local c = node:getcomponent('CloudLayer')\n",
+            "  node.x = c.windX + c.coverageHi + c.coverageChannel\n",
+            "  c.coverage = 0.25\n",
+            "  c.offsetX = 120\n",
+            "  local ok, err = pcall(function() node:setCloudLayer{ geometry = 'cube' } end)\n",
+            "  node.y = ok and 1 or 0\n",
+            "  find('Other'):removeCloudLayer()\n",
+            "  local f, u, v = weather.cubeFace(vec3(0, 0, 2))\n",
+            "  local back = weather.cubeDir(weather.cubeFace(vec3(1, 2, -3)))\n",
+            "  node.z = f * 10 + u + v + (back - vec3(1, 2, -3):normalized()):length()\n",
+            "end\n",
+        ),
+    );
+    let (mut world, e) = world_with_script("weather");
+    world.insert(e, floptle_core::CelestialBody::default());
+    let other = world.spawn();
+    world.insert(other, floptle_core::Name("Other".into()));
+    world.insert(other, floptle_core::Transform::default());
+    world.insert(other, CloudLayer::default());
+    let mut host = ScriptHost::new();
+    host.run(&mut world, &dir, 0.1, 0.1);
+    assert!(host.errors().is_empty(), "{:?}", host.errors());
+    let c = world.get::<CloudLayer>(e).expect("the script made a layer").clone();
+    assert_eq!(c.geometry, CloudGeometry::Sphere, "a layer made on a planet is a shell round it");
+    assert_eq!(c.map, "gpu:3");
+    assert_eq!(c.coverage_channel, 3);
+    assert_eq!(c.coverage_remap, [0.2, 0.9]);
+    assert_eq!(c.wind, [4.0, 0.0, -2.0]);
+    assert!(!c.auto_advance);
+    host.run(&mut world, &dir, 0.1, 0.1);
+    assert!(host.errors().is_empty(), "{:?}", host.errors());
+    let t = world.get::<floptle_core::Transform>(e).unwrap().translation;
+    assert!((t.x - (4.0 + 0.9 + 3.0)).abs() < 1e-4, "windX + coverageHi + coverageChannel read back as {}", t.x);
+    assert_eq!(t.y, 0.0, "a geometry of 'cube' was accepted");
+    assert!((t.z - 40.0).abs() < 1e-4, "weather.cubeFace put +Z off its face's middle, or cubeDir did not lead back: {}", t.z);
+    let c = world.get::<CloudLayer>(e).unwrap();
+    assert!((c.coverage - 0.25).abs() < 1e-6 && c.offset[0] == 120.0, "the component writes did not land: {c:?}");
+    assert!(world.get::<CloudLayer>(other).is_none(), "removeCloudLayer left the layer on");
+}
+
 /// **Turning a camera on through its component makes it the only one on**, as
 /// `setCamera{ active = true }` and the Inspector do. Two cameras, the first
 /// active; the second's component is set `active = true`. The first reads

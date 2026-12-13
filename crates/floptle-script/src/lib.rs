@@ -2503,6 +2503,10 @@ pub enum CompVal {
 #[derive(Debug)]
 pub enum RichSet {
     Celestial(Vec<(String, CompVal)>),
+    /// `node:setCloudLayer{...}`: the layer, already checked and laid over
+    /// the node's own (or a new one) by [`api::cloud_layer_from_fields`].
+    /// `None`: `node:removeCloudLayer()`.
+    CloudLayer(Option<Vec<(String, CompVal)>>),
     Material(Vec<(String, CompVal)>),
     MatterTerrain(u32),
     /// `el:scrollTo(row [, align])`: the row's node id and where it lands.
@@ -3015,6 +3019,7 @@ pub fn option_keys(call: &str) -> Option<&'static [&'static str]> {
         "scatter.setTint" => scatter_api::MARK_KEYS,
         "node:setMaterial" => api::MATERIAL_KEYS,
         "node:setCelestial" => api::CELESTIAL_KEYS,
+        "node:setCloudLayer" => api::CLOUD_LAYER_KEYS,
         "node:setTilemap" => api::TILEMAP_KEYS,
         "node:setSorting" => api::SORTING_KEYS,
         "node:setSprite" => api::SPRITE_KEYS,

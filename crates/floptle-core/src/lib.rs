@@ -20,6 +20,7 @@
 
 pub mod access;
 pub mod camera2d;
+pub mod cloud_layer;
 pub mod ecs;
 pub mod gpu;
 pub mod event;
@@ -46,6 +47,7 @@ pub mod water;
 pub mod water_ribbon;
 
 pub use ecs::{Change, ChangeCursor, ChangeKind, Entity, TransformBefore, World};
+pub use cloud_layer::{CloudGeometry, CloudLayer, CloudUnits};
 pub use layers::Layers;
 pub use material::{BlendMode, Material, MaterialPatch, ObjectMaterials, Refraction, Retro, Shading, Tiling, Tint};
 pub use matter::{

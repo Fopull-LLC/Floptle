@@ -654,6 +654,10 @@ bodies: the radius of a ball at the node's center that geometry never pierces
 it skip their draw calls, so the far side of a planet costs nothing. Keep it
 conservative — below anything diggable — and `0` (the default) turns it off.
 
+`node:setCloudLayer{ … }` gives a node a volumetric cloud layer — on a
+CelestialBody, a shell round it that replaces its flat deck — and
+`node:removeCloudLayer()` takes it off; see [clouds.md](../clouds.md).
+
 `setCelestial` / `setMaterial` create the component when absent and take
 camelCase fields. A colour takes any of `{r,g,b}`, `{x,y,z}`, `{1,0.5,0.2}` or
 `vec3(...)`, whichever reads best where you are.

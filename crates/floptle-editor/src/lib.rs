@@ -69,6 +69,9 @@ mod doctor;
 mod ship;
 #[cfg(feature = "editor-ui")]
 mod cloud_collections;
+mod cloud_layers;
+#[cfg(feature = "editor-ui")]
+mod cloud_layer_ui;
 #[cfg(feature = "editor-ui")]
 mod anim_ui;
 #[cfg(feature = "editor-ui")]
@@ -519,6 +522,9 @@ struct EditorCmd {
     make_physics_object: Option<Entity>,
     add_celestial: Option<Entity>,
     remove_celestial: Option<Entity>,
+    /// Add or take off a volumetric Cloud Layer.
+    add_cloud_layer: Option<Entity>,
+    remove_cloud_layer: Option<Entity>,
     /// Add a Networked (replication) component on this entity.
     add_networked: Option<Entity>,
     /// Multiplayer harness intents (the 🌐 panel).
@@ -2134,6 +2140,9 @@ struct Editor {
     window: Option<Arc<Window>>,
     raster: Option<Raster>,
     raymarch: Option<Raymarch>,
+    /// The volumetric cloud passes, made the first frame a scene has a
+    /// CloudLayer (their shaders cost nothing to a scene without one).
+    clouds: Option<floptle_render::Clouds>,
     /// Per-pass GPU timings — `None` on a device without timestamp queries, so
     /// the panel says so rather than reporting zeros.
     gpu_timer: Option<floptle_render::GpuTimer>,

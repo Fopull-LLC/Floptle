@@ -100,6 +100,8 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---@field particles fun(self: Node): ParticleSystemHandle The particle handle for this node's Particle System: play / stop / restart the effect and read its live state.
 ---@field setShaderParam fun(self: Node, name: string, x: number|table, y?: number, z?: number, w?: number) Drive a `.flsl` uniform on this node every tick (a GPU uniform write, never a recompile): the node's Material shader, or its UI element's `stage ui` shader (instruments like the navball). Unset lanes are 0. A list fills a uniform array of the node's surface shader, or on the Post Processing node a screen shader's: `{ {x, y, z, w}, ... }`, or a list of numbers for a `float[n]`.
 ---@field setCelestial fun(self: Node, t: table) Construction API: set (and create if absent) the node's CelestialBody. Fields (camelCase): mu, bodyRadius, soi, parent (name string), a, e, i, lan, argPe, m0, atmoColor {r,g,b}, atmoHeight, atmoDensity, clouds, cloudColor {r,g,b}, cloudDarkness (0..1, 1 = storm), cloudHeight (share of atmoHeight), aureole, aureoleSize (the star's glow: strength, spread; 1 = natural), luminosity, starColor, occluderRadius (occlusion culling: radius of the solid core geometry never pierces — chunks fully behind it skip their draws; keep it BELOW the deepest cave/dig; 0 = off), reach (with soi 0, the least the SOI reaches, in its own radii; 4 by default).
+---@field setCloudLayer fun(self: Node, t: table) Give the node a volumetric cloud layer, or change the one it has (a shell round a CelestialBody, else a slab over a flat world). Keys (camelCase): geometry (\"sphere\"|\"plane\"), body, radius, bottom, top, units (\"metres\"|\"atmosphere\"), size {x,z}, edgeFade, map, mapOrigin {x,z}, mapSize {x,z}, mapTile, coverageChannel (\"r\"|\"g\"|\"b\"|\"a\"), coverageRemap/typeRemap/densityRemap {lo,hi}, coverage, typeBias, weatherScale, wind {x,y,z}, evolution, offset {x,y,z}, phase, autoAdvance, shapeScale, shapeOctaves, detailScale, detailStrength, curl, density, edgeSharpness, bottomFlatness, forwardG, backG, lobeMix, silverLining, silverSpread, absorption, scattering, powder, multiScatter, ambientTop/ambientBottom {r,g,b}, tint {r,g,b}, darkness, lightSteps, lightDistance, maxDistance.
+---@field removeCloudLayer fun(self: Node) Take the node's cloud layer off.
 ---@field setShaderTexture fun(self: Node, slot: string, ref: string) Point one of this node's `.flsl` shader texture SLOTS somewhere else, at runtime. `slot` is the name the shader declares (`texture ramp` gives \"ramp\"); `ref` is a project-relative image path, an `rt:<name>` render target (what another camera sees, live), or \"\" to clear the slot. A shader can declare up to 8 slots. On the Post Processing node it reaches a screen shader's slots: `\"caustics.pattern\"`, or bare for every pass.
 ---@field setMaterial fun(self: Node, t: table) Construction API — SETUP-TIME, not per-frame: set (and create if absent) the node's Material. It inserts the component and queues a deferred write, so call it on transitions and use `setShaderParam` for values that change every tick. Fields: color/emissive/specular/rim (a colour takes {r,g,b}, {x,y,z}, {1,0.5,0.2} or vec3), emissiveStrength, shininess, specularStrength, rimStrength, unlit (bool), ambient, alpha, texture (path or \"rt:<name>\"), sheetCols/sheetRows/cell (spritesheet grid + which cell draws — `cell` is also a live mirror field, see MaterialHandle).
 ---@field setTerrain fun(self: Node, id: number) Construction API: make this node a Terrain volume with the given id (generate its field with `terrain.generatePlanet`).
@@ -1945,6 +1947,21 @@ function weather.removeWind(id) end
 ---@param point Vec3
 ---@return Vec3
 function weather.windAt(point) end
+---Where a planet-frame direction falls on a sphere cloud layer's cube3x2
+---weather map: face 0..5 (+X -X +Y -Y +Z -Z), u and v -1..1 across it.
+---@param dir Vec3
+---@return integer face
+---@return number u
+---@return number v
+function weather.cubeFace(dir) end
+
+---The planet-frame unit direction a point on a cube3x2 weather map stands for.
+---@param face integer
+---@param u number
+---@param v number
+---@return Vec3
+function weather.cubeDir(face, u, v) end
+
 ---A lightning bolt's strands to draw, the main channel from `from` to `to`
 ---first; forks name it as `parent`. The same seed is the same bolt everywhere.
 ---@param from Vec3
