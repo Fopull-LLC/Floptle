@@ -266,6 +266,7 @@ pub(crate) fn light2d_uniform(
     world: &floptle_core::World,
     two_d: &crate::shading::LightSlots,
     view_proj: floptle_core::math::Mat4,
+    translucent_shadows: bool,
 ) -> floptle_render::Light2dUniform {
     let (n, pos, color, mask, falloff) = (two_d.count, two_d.pos, two_d.color, two_d.mask, two_d.falloff);
     // The scene's 2D base light, always — not the 3D ambient, and not a
@@ -293,7 +294,8 @@ pub(crate) fn light2d_uniform(
         *slot = [flat.x, flat.y, two_d.cone[i][0], two_d.cone[i][1]];
     }
     floptle_render::Light2dUniform {
-        count: [n as f32, 0.0, 0.0, 0.0],
+        // w = casters stop light by their alpha (the project's setting).
+        count: [n as f32, 0.0, 0.0, if translucent_shadows { 1.0 } else { 0.0 }],
         ambient,
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
         // `view_proj`, `viewport` and the shadow budget are stamped by

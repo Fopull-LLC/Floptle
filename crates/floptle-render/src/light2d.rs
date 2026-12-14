@@ -125,13 +125,15 @@ pub enum Casts2d {
 }
 
 impl Casts2d {
-    /// The G-buffer's surface alpha: 0 passes, 1 casts, a half casts but not
-    /// onto its own layer. An 8-bit target holds the half as 128/255, which
-    /// the shader reads between its 0.25 and 0.75 thresholds.
+    /// The G-buffer's surface alpha: 0 passes, ¾ casts, ½ casts but not onto
+    /// its own layer. A full 1 is kept for a tilemap's solid squares
+    /// ([`Light2dInstance::occluder`]), which stop light whatever the art
+    /// under them looks like. The shader reads the levels in bands a quarter
+    /// wide, so an 8-bit target's rounding cannot move one into the next.
     pub fn flag(self) -> f32 {
         match self {
             Casts2d::No => 0.0,
-            Casts2d::Yes => 1.0,
+            Casts2d::Yes => 0.75,
             Casts2d::OntoOthers => 0.5,
         }
     }

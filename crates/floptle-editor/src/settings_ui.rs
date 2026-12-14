@@ -1362,6 +1362,21 @@ impl<'a> SettingsCtx<'a> {
                 }
             },
         );
+        row(
+            ui,
+            "2D shadows",
+            Some("whether a 2D caster stops light by its alpha: a 30%-opaque curtain or pane lets \
+                  70% of a light through, and art under 5% never casts. Off, every caster stops \
+                  light fully wherever it is drawn, as 2D casters did before this setting. New \
+                  projects start with it on"),
+            |ui| {
+                let mut on = project.translucent_shadows_2d_resolved();
+                if check(ui, &mut on, "translucent casters let light through").changed() {
+                    project.translucent_shadows_2d = Some(on);
+                    out.save_project = true;
+                }
+            },
+        );
         row(ui, "Retro", Some("render at a low resolution and upscale"), |ui| {
             out.save_project |= check(ui, &mut project.retro, "pixelization").changed();
         });

@@ -210,7 +210,8 @@ fn fs_occlude(in: FillOut) -> GBuffer {
 struct Lights {
     // x = how many lights, y = 1 when the pass should run at all, z = the most
     // steps the shadow march may take (0 = nothing in this frame casts, so the
-    // march never runs and the pass costs what it did before shadows existed).
+    // march never runs and the pass costs what it did before shadows existed),
+    // w = 1 when casters stop light by their alpha (the project's setting).
     count: vec4<f32>,
     // rgb = the flat ambient every 2D surface gets. Without it an unlit scene
     // with no lights in it would come out black, which reads as the feature
@@ -332,9 +333,9 @@ fn falloff_at(i: u32, d: f32) -> f32 {
 /// not: every caster on that layer is then passed through, the surface's own
 /// body among them, so a big painted surface does not shade itself in streaks
 /// wherever its art has a soft-edged detail line to "leave" through.
-fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool, own_rank: i32) -> bool {
+fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool, own_rank: i32) -> f32 {
     if (steps < 1.0 || L.falloff[i].z <= 0.0) {
-        return false;
+        return 0.0;
     }
     let seg = light_px - origin_px;
     // One sample per pixel of the segment, up to the budget. A fixed count
@@ -342,25 +343,46 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     // pixels, so neighbouring pixels disagreed about a thin wall and the floor
     // streaked in lines fanning out from the lamp.
     let n = i32(min(ceil(length(seg)), steps));
+    let translucent = L.count.w > 0.5;
     var left_self = !self_casts;
+    // What gets through, and the most opaque texel of the caster being
+    // crossed: a caster stops light once, by its densest part, so a solid
+    // wall stops it all however thick, a curtain stops its alpha's share, and
+    // two curtains one after the other stop more than one.
+    var through = 1.0;
+    var run = 0.0;
     for (var s = 1; s <= n; s = s + 1) {
         let p = vec2<i32>(floor(origin_px + seg * (f32(s) / f32(n + 1))));
         let g = textureLoad(g_surface, p, 0);
-        // `a` is 1 only where a surface that casts was written. Empty space —
+        // `a` is set only where a surface that casts was written. Empty space —
         // the holes a tilemap is mostly made of — never blocks anything,
         // because `fs_fill` discards there rather than writing a clear pixel.
         let r = u32(round(g.r * 63.0));
-        let solid = g.a > 0.25 && reaches(i, r) && i32(r) != own_rank;
+        var solid = g.a > 0.25 && reaches(i, r) && i32(r) != own_rank;
+        // A tilemap's solid square (a full 1) stops light whatever is drawn
+        // under it; anything else, under the setting, by its own alpha.
+        var alpha = 1.0;
+        if (solid && translucent && g.a < 0.875) {
+            alpha = textureLoad(g_albedo, p, 0).a;
+            solid = alpha >= 0.05;
+        }
         if (!left_self) {
             // Still inside our own body. Everything up to leaving it is ours.
             left_self = !solid;
             continue;
         }
         if (solid) {
-            return true;
+            if (alpha >= 0.996) {
+                return 1.0;
+            }
+            run = max(run, alpha);
+        } else if (run > 0.0) {
+            through = through * (1.0 - run);
+            run = 0.0;
         }
     }
-    return false;
+    through = through * (1.0 - run);
+    return 1.0 - through;
 }
 
 fn shade(in: FullOut) -> Delta {
@@ -400,7 +422,7 @@ fn shade(in: FullOut) -> Delta {
     let self_casts = surf.a > 0.25;
     // `shadow_2d: others`, stored as a half: nothing on this layer shades it.
     var own_rank = -1;
-    if (self_casts && surf.a < 0.75) {
+    if (surf.a > 0.375 && surf.a < 0.625) {
         own_rank = i32(rank);
     }
     for (var i = 0u; i < n; i = i + 1u) {
@@ -451,8 +473,9 @@ fn shade(in: FullOut) -> Delta {
         }
         // In shadow: what the light's shadow strength lets through, which is
         // nothing at the default of 1.
-        if (occluded(i, in.clip.xy, light_px, steps, self_casts, own_rank)) {
-            x = x * (1.0 - L.falloff[i].z);
+        let blocked = occluded(i, in.clip.xy, light_px, steps, self_casts, own_rank);
+        if (blocked > 0.0) {
+            x = x * (1.0 - L.falloff[i].z * blocked);
             if (x <= 0.0) {
                 continue;
             }

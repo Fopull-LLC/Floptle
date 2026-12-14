@@ -9,6 +9,10 @@
 //!   hole traces back through the hole into more of itself and goes dark: the
 //!   streaks a low sun drew across painted ground. Set `others`, the ground stays
 //!   lit, and the background beyond it is still in its shadow.
+//! * **curtain** — the same square at 30% alpha. With the project's
+//!   translucent shadows on it lets 70% of the sun through; off, it stops it
+//!   all, as every caster did before the setting. A 3% helper shape never
+//!   casts with the setting on.
 //! * **spot** — a lamp above the floor aimed straight down with a narrow cone:
 //!   the floor under it is lit, the floor beside it, inside its range but
 //!   outside the cone, is not.
@@ -123,6 +127,36 @@ fn main() {
     assert!(on_in < oth_in - 0.15, "`on` shades its own art past a hole: {on_in:.3} vs others {oth_in:.3}");
     assert!(oth_behind < oth_before - 0.15, "`others` still shadows the layer behind it: {oth_behind:.3} vs {oth_before:.3}");
     assert!((on_behind - oth_behind).abs() < 0.01, "and as darkly as `on`: {on_behind:.3} vs {oth_behind:.3}");
+
+    // ---- curtain ----
+    let tinted = |a: u8| -> Vec<u8> { (0..n * n).flat_map(|_| [150u8, 150, 150, a]).collect() };
+    let curtain_tex = raster.register_texture(&gpu, &TextureData { pixels: tinted(77), width: n, height: n }, TexSampling::default());
+    let faint_tex = raster.register_texture(&gpu, &TextureData { pixels: tinted(8), width: n, height: n }, TexSampling::default());
+    let mut curtain = Vec::new();
+    for (name, translucent, block_tex) in
+        [("opaque-rule", false, curtain_tex), ("curtain", true, curtain_tex), ("faint", true, faint_tex)]
+    {
+        let mut l = sun;
+        l.count[3] = if translucent { 1.0 } else { 0.0 };
+        let flat = [
+            (floor, Some::<TexId>(tex), Light2dInstance::from_raster(&raw, RANK, false)),
+            (block, Some::<TexId>(block_tex), Light2dInstance::from_raster(&block_raw, RANK, true)),
+        ];
+        let px = shot(&gpu, &mut raster, S, view_proj, floor, tex, &raw, &flat, Some(&l));
+        save_png(&px, S, &format!("{dir}/light2d_{name}.png"));
+        let (rx, ry) = px_of(2.5, 0.5);
+        let r = luma(&px, S, rx, ry);
+        println!("{name}: beyond the square {r:.3} (open {or:.3}, blocked {br:.3})");
+        curtain.push(r);
+    }
+    let (rule, through, faint) = (curtain[0], curtain[1], curtain[2]);
+    assert!((rule - br).abs() < 0.01, "without the setting a 30% square stops the sun like a solid one: {rule:.3} vs {br:.3}");
+    // In linear light: the picture is sRGB-encoded, and 70% of a light is 70%
+    // before the encoding, not after it.
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let share = (lin(through) - lin(br)) / (lin(or) - lin(br));
+    assert!((share - 0.7).abs() < 0.03, "a 30% curtain lets 70% of the sun through: {:.0}%", share * 100.0);
+    assert!((faint - or).abs() < 0.01, "a 3% helper shape never casts: {faint:.3} vs open {or:.3}");
 
     // ---- spot ----
     let mut spot = base;

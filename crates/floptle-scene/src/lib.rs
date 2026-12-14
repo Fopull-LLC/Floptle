@@ -3909,6 +3909,13 @@ pub struct ProjectConfigDoc {
     /// [`ProjectConfigDoc::model_texture_filter_resolved`] keeps it so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_texture_filter: Option<ModelTextureFilterDoc>,
+    /// Whether a 2D caster stops light by its alpha: a 30%-opaque curtain
+    /// lets 70% through, and art under 5% never casts. `None` means the file
+    /// predates the setting: its casters stopped light fully wherever their
+    /// art was drawn at all, and
+    /// [`ProjectConfigDoc::translucent_shadows_2d_resolved`] keeps it so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translucent_shadows_2d: Option<bool>,
     /// How glass bends the view through it, for every material that leaves it
     /// to the project; see [`floptle_core::Refraction`]. `None` means the file
     /// predates the setting: its glass bent the view once, as a solid, and
@@ -4054,6 +4061,7 @@ impl ProjectConfigDoc {
             // A config made in code is a new project's; a file without these
             // fields is an old one's, and reads `None` (field-level defaults).
             model_texture_filter: Some(ModelTextureFilterDoc::AsFile),
+            translucent_shadows_2d: Some(true),
             // A new project's glass reads its own shape: panes clear, balls lenses.
             glass_refraction: Some(RefractionDoc::Auto),
             imported_materials: Some(ImportedMaterialsDoc::AsFile),
@@ -4125,6 +4133,13 @@ impl ProjectConfigDoc {
     /// the setting drew every model crisp, and still does.
     pub fn model_texture_filter_resolved(&self) -> ModelTextureFilterDoc {
         self.model_texture_filter.unwrap_or(ModelTextureFilterDoc::Crisp)
+    }
+
+    /// Whether this project's 2D casters stop light by their alpha. A project
+    /// file from before the setting had every caster stop light fully, and
+    /// still does.
+    pub fn translucent_shadows_2d_resolved(&self) -> bool {
+        self.translucent_shadows_2d.unwrap_or(false)
     }
 
     /// How this project's wheels take their friction. A project file from
@@ -8219,5 +8234,26 @@ mod surface_depth_doc_tests {
         assert!(text.contains("surface_depth:false"), "the setting was not written: {text}");
         let back: MaterialDoc = ron::from_str(&text).unwrap();
         assert!(!back.to_material().surface_depth, "the setting did not survive a save and a load");
+    }
+}
+
+#[cfg(test)]
+mod translucent_shadows_2d_tests {
+    use super::ProjectConfigDoc;
+
+    /// **A project made before translucent 2D casters keeps its solid ones.**
+    /// A project.ron without the field reads as off and is written back without
+    /// it; a new project starts with it on.
+    #[test]
+    fn an_old_project_keeps_solid_casters_and_a_new_one_starts_translucent() {
+        let old: ProjectConfigDoc = ron::from_str("(retro: true, retro_height: 240)").expect("an old project.ron parses");
+        assert_eq!(old.translucent_shadows_2d, None);
+        assert!(!old.translucent_shadows_2d_resolved(), "an old project's casters stay solid");
+        let text = ron::to_string(&old).unwrap();
+        assert!(!text.contains("translucent_shadows_2d"), "and nothing is written into its file: {text}");
+        assert!(ProjectConfigDoc::for_new_project().translucent_shadows_2d_resolved(), "a new project starts translucent");
+        let chosen = ProjectConfigDoc { translucent_shadows_2d: Some(true), ..old };
+        let back: ProjectConfigDoc = ron::from_str(&ron::to_string(&chosen).unwrap()).unwrap();
+        assert!(back.translucent_shadows_2d_resolved(), "a choice survives a save");
     }
 }
