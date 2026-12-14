@@ -727,14 +727,20 @@ pub(crate) fn render_frame_pixels(
     ed.scatter_cache.settle_all = true;
     // …and none for a texture-quality change to finish over either.
     ed.finish_texture_requality();
-    // A vector texture is drawn at the size a frame shows it, which takes
-    // a frame to measure: one is drawn and thrown away when there are any.
+    let mut color = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
+    // A vector texture is drawn at the size a frame shows it, which takes a
+    // frame to measure. That frame is this one: a scene's textures are first
+    // read while it draws, so asking before it whether there are any found
+    // none, and the picture showed every SVG at its authored size, magnified.
+    // When it asked for any SVG to be drawn bigger, that is done now and the
+    // picture taken again.
     if !ed.svg_textures.is_empty() {
-        let _ = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
         ed.pump_svg_textures();
-        ed.finish_svg_textures();
+        if ed.svg_textures.is_drawing() {
+            ed.finish_svg_textures();
+            color = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
+        }
     }
-    let color = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
     ed.scatter_cache.settle_all = false;
     let color = color?;
     // The readback waits on the device, which is also what lands the timing

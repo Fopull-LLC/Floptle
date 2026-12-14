@@ -80,6 +80,12 @@ impl SvgTextures {
         self.entries.is_empty()
     }
 
+    /// Whether any vector texture is being drawn at a new size now.
+    #[cfg(feature = "editor-ui")]
+    pub(crate) fn is_drawing(&self) -> bool {
+        self.entries.values().any(|e| e.job.is_some())
+    }
+
     /// Measure this frame's draws: for each quad (`plane`) drawn with a
     /// vector texture, how big the whole picture is on a `viewport`-pixel
     /// target through `view_proj`, kept if it is the largest so far.
