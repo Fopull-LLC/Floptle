@@ -147,6 +147,38 @@ struct GBuffer {
 
 @fragment
 fn fs_fill(in: FillOut) -> GBuffer {
+    return fill(in);
+}
+
+// The front layer's depth, for the second fill below.
+@group(2) @binding(2) var front_depth: texture_2d<f32>;
+
+/// The **second** layer: for each pixel, the nearest surface behind the one
+/// `fs_fill` kept there — the background an anti-aliased edge or a
+/// translucent sprite lets through.
+///
+/// The raster pass put `C·a + B·(1-a)` on screen at such a pixel, and the
+/// front layer alone holds only `C` and `a`: the background's share `B·(1-a)`
+/// would never be lit, and every soft edge over a lit surface would keep a
+/// rim of unlit background — pale in a dark scene, dark under a bright
+/// light. A depth peel: the same geometry again, keeping only what lies
+/// strictly behind the front layer.
+@fragment
+fn fs_fill_back(in: FillOut) -> GBuffer {
+    // Sampled first, in uniform control flow: the discard below would make
+    // every implicit-derivative sample after it non-uniform.
+    let g = fill(in);
+    // The front surface itself lands on exactly its own depth (both passes
+    // are `@invariant`), and anything nearer is not behind it. Nor is a
+    // solid surface's cut-out texel: the raster pass drew nothing there.
+    if (in.clip.z <= textureLoad(front_depth, vec2<i32>(in.clip.xy), 0).x || g.albedo.a < 0.0) {
+        discard;
+    }
+    return g;
+}
+
+/// What a surface writes into the G-buffer at one pixel.
+fn fill(in: FillOut) -> GBuffer {
     var tex = textureSample(albedo_tex, albedo_samp, in.uv);
     var nt = textureSample(normal_tex, normal_samp, in.uv).xy * 2.0 - 1.0;
     // A hex-tiled UV material (`Tiling::Uv { antitile }`): the same taps and
@@ -170,14 +202,26 @@ fn fs_fill(in: FillOut) -> GBuffer {
         nt = n1 * ww.x + n2 * ww.y + n3 * ww.z;
     }
     let c = tex * in.tint;
+    // How the raster pass drew this texel: a blended surface by its alpha, a
+    // solid one (`w` = -1 - its cutoff) whole where its alpha reaches the
+    // cutoff and not at all below it — and at a cutoff of 0 whole everywhere.
+    let solid_cut = -in.info.w - 1.0;
+    let solid = in.info.w < -0.5;
     // A tilemap is mostly holes. Discarding rather than writing a transparent
     // pixel keeps the empty squares out of the G-buffer's depth as well as its
     // colour, so a light shining through a gap is not stopped by the gap.
-    if (c.a < 0.004) {
+    if (c.a < 0.004 && !(solid && solid_cut <= 0.0)) {
         discard;
     }
     var g: GBuffer;
-    g.albedo = vec4<f32>(c.rgb, c.a);
+    // `a` carries both the share of the pixel the raster pass gave this
+    // surface and the art's own alpha, which is what a translucent caster
+    // stops light by — see `coverage` and `art_alpha`.
+    var a = c.a;
+    if (solid) {
+        a = select(-c.a, 2.0 + c.a, c.a >= solid_cut);
+    }
+    g.albedo = vec4<f32>(c.rgb, a);
     // The normal map's tilt, in screen x/y. Texture v runs down the art while
     // the art's y axis runs up, hence the minus.
     let n = in.axis_x * nt.x - in.axis_y * nt.y;
@@ -254,6 +298,11 @@ struct Lights {
 @group(1) @binding(0) var g_albedo: texture_2d<f32>;
 @group(1) @binding(1) var g_surface: texture_2d<f32>;
 @group(1) @binding(2) var g_depth: texture_2d<f32>; // the depth, bound as a float: GLSL cannot fetch from a depth sampler
+// The second layer (`fs_fill_back`): the nearest surface behind each pixel's
+// front one, in the same three shapes.
+@group(1) @binding(3) var b_albedo: texture_2d<f32>;
+@group(1) @binding(4) var b_surface: texture_2d<f32>;
+@group(1) @binding(5) var b_depth: texture_2d<f32>;
 // Which sorting ranks have a caster anywhere in each BLOCK × BLOCK square of
 // the frame, as a 64-bit set — written by `fs_casters` from `g_surface`, read
 // by the march to step over whole squares nothing in can stop the light.
@@ -574,7 +623,7 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
         // under it; anything else, under the setting, by its own alpha.
         var alpha = 1.0;
         if (solid && translucent && g.a < 0.875) {
-            alpha = textureLoad(g_albedo, p, 0).a;
+            alpha = art_alpha(textureLoad(g_albedo, p, 0).a);
             solid = alpha >= 0.05;
         }
         if (!left_self) {
@@ -596,6 +645,19 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     return 1.0 - through;
 }
 
+/// The share of a pixel the raster pass gave a G-buffer surface, from its
+/// albedo's `a`: a blended surface's alpha as it is (0..1); a solid one drawn
+/// whole (2 + its alpha, 2..3); a solid one cut out there (minus its alpha).
+fn coverage(a: f32) -> f32 {
+    return select(clamp(a, 0.0, 1.0), 1.0, a > 1.5);
+}
+
+/// The art's own alpha at a G-buffer texel, whichever way it was drawn: what
+/// a translucent caster stops light by.
+fn art_alpha(a: f32) -> f32 {
+    return select(abs(a), a - 2.0, a > 1.5);
+}
+
 /// The ranks with any caster in this frame, stamped by `light2d_pass`.
 fn frame_casters() -> vec2<u32> {
     return L.casters.xy;
@@ -604,8 +666,9 @@ fn frame_casters() -> vec2<u32> {
 fn shade(in: FullOut) -> Delta {
     let px = vec2<i32>(in.clip.xy);
     let alb = textureLoad(g_albedo, px, 0);
+    let cov = coverage(alb.a);
     var out: Delta;
-    if (alb.a < 0.004) {
+    if (art_alpha(alb.a) < 0.004 && cov < 0.004) {
         // No flat surface here. Depth 1.0 puts the fragment behind everything,
         // so the depth test rejects it and the scene underneath is untouched.
         out.rgb = vec3<f32>(0.0);
@@ -614,10 +677,40 @@ fn shade(in: FullOut) -> Delta {
     }
     let surf = textureLoad(g_surface, px, 0);
     let depth = textureLoad(g_depth, px, 0).x;
+    let acc = light_on(in.clip.xy, in.uv, surf, depth, false);
+    // Premultiplied by the surface's own alpha, because that is exactly the
+    // share of this pixel the raster pass gave it.
+    var rgb = alb.rgb * cov * (acc - vec3<f32>(1.0));
+    // The other `1 - a` is whatever the front surface lets through. When that
+    // is another flat surface — the background behind an anti-aliased edge,
+    // the floor under a translucent sprite — it is lit for its share too, by
+    // its own layer's lights, or the edge keeps a rim of unlit background.
+    // Nothing flat behind (the sky, a 3D model) and it is left alone.
+    if (cov < 0.996) {
+        let back = textureLoad(b_albedo, px, 0);
+        let back_cov = coverage(back.a);
+        if (back_cov >= 0.004) {
+            // Its shadow trace starts under the front surface, which hangs in
+            // front of it rather than between it and the light: when that
+            // casts, the trace leaves it first, as a caster leaves its own body.
+            let bacc = light_on(in.clip.xy, in.uv, textureLoad(b_surface, px, 0), textureLoad(b_depth, px, 0).x, surf.a > 0.25);
+            rgb = rgb + back.rgb * back_cov * (1.0 - cov) * (bacc - vec3<f32>(1.0));
+        }
+    }
+    out.rgb = rgb;
+    out.depth = depth;
+    return out;
+}
+
+/// The light a G-buffer surface ends up under — the base light plus every 2D
+/// light that reaches its layer and is not stopped on the way — at screen
+/// pixel `px` (`uv` the same point in 0..1). `inside` says its trace starts
+/// inside a caster it is not, to be left first.
+fn light_on(px: vec2<f32>, uv: vec2<f32>, surf: vec4<f32>, depth: f32, inside: bool) -> vec3<f32> {
     let rank = u32(round(surf.r * 63.0));
 
     // Put the pixel back in the world so distance to a light means something.
-    let ndc = vec4<f32>(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0, depth, 1.0);
+    let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
     let p = L.inv_view_proj * ndc;
     let world = p.xyz / p.w;
 
@@ -635,7 +728,7 @@ fn shade(in: FullOut) -> Delta {
 
     var acc = L.ambient.rgb;
     let n = min(u32(L.count.x), 16u);
-    let self_casts = surf.a > 0.25;
+    let self_casts = surf.a > 0.25 || inside;
     // `shadow_2d: others`, stored as a half: nothing on this layer shades it.
     var ignore = vec2<u32>(0u);
     if (surf.a > 0.375 && surf.a < 0.625) {
@@ -650,7 +743,7 @@ fn shade(in: FullOut) -> Delta {
         }
         var x = 1.0;
         var to_light = vec3<f32>(0.0, 0.0, 1.0);
-        var light_px = in.clip.xy;
+        var light_px = px;
         var steps = L.count.z;
         let travel = L.aim[i].xy / max(length(L.aim[i].xy), 1e-6);
         let mode = L.shape[i].w;
@@ -659,7 +752,7 @@ fn shade(in: FullOut) -> Delta {
             // above the plane for normal maps. Its shadows run a quarter of the
             // screen away from it, one sample a pixel like a lamp's.
             to_light = normalize(vec3<f32>(-travel, 1.0));
-            light_px = in.clip.xy + vec2<f32>(-travel.x, travel.y) * length(L.viewport.xy) * 0.25;
+            light_px = px + vec2<f32>(-travel.x, travel.y) * length(L.viewport.xy) * 0.25;
         } else if (mode > 1.5) {
             // A window: sky light falling through the shape along the sun's
             // travel, fading over the range past it. The march runs back
@@ -720,7 +813,7 @@ fn shade(in: FullOut) -> Delta {
         }
         // In shadow: what the light's shadow strength lets through, which is
         // nothing at the default of 1.
-        let blocked = occluded(i, in.clip.xy, light_px, steps, self_casts, ignore);
+        let blocked = occluded(i, px, light_px, steps, self_casts, ignore);
         if (blocked > 0.0) {
             x = x * (1.0 - L.falloff[i].z * blocked);
             if (x <= 0.0) {
@@ -737,12 +830,7 @@ fn shade(in: FullOut) -> Delta {
         }
         acc = acc + L.color[i].rgb * x * relief;
     }
-    // Premultiplied by the surface's own alpha, because that is exactly the
-    // share of this pixel the raster pass gave it. The other `1 - a` is the
-    // background, and this pass must not touch it.
-    out.rgb = alb.rgb * alb.a * (acc - vec3<f32>(1.0));
-    out.depth = depth;
-    return out;
+    return acc;
 }
 
 /// The negative half, through a `ReverseSubtract` pipeline (`dst - src`).

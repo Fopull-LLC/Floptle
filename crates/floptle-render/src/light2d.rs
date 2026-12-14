@@ -35,7 +35,10 @@ pub struct Light2dInstance {
     /// x = sorting-layer rank, y = 1 when this surface blocks light,
     /// z = the raster pass's packed tiling flags (`InstanceRaw::rim.w`:
     /// `mode + round(rotation_degrees * 10) * 4`), w = 1 for an occluder (see
-    /// [`Light2dInstance::occluder`]).
+    /// [`Light2dInstance::occluder`]), else how the raster pass draws it:
+    /// `-1 - ext_index` from [`Light2dInstance::from_raster`], which
+    /// `light2d_pass` turns into `0` for a blended surface and `-1 - cutoff`
+    /// for a solid one.
     pub meta: [f32; 4],
     /// The same tiling lanes the raster pass gets (`InstanceRaw::tile`):
     /// Uv mode = (count.x, count.y, offset.x, offset.y).
@@ -82,7 +85,10 @@ impl Light2dInstance {
             // rim.w is the raster pass's packed tiling flags, carried across
             // whole rather than unpacked and repacked — the two passes then
             // cannot disagree about what mode this surface is sampled in.
-            meta: [rank as f32, casts.into().flag(), raw.rim[3], 0.0],
+            // Which of the raster pass's surface settings it draws with, so the
+            // pass can tell a blended surface from a cut-out one: the two put
+            // different shares of a soft edge on screen.
+            meta: [rank as f32, casts.into().flag(), raw.rim[3], -1.0 - crate::raster::ext_index_of(raw) as f32],
             tile: raw.tile,
         }
     }
@@ -325,10 +331,16 @@ struct Targets {
     albedo: wgpu::TextureView,
     surface: wgpu::TextureView,
     depth: wgpu::TextureView,
+    /// The second layer: the nearest surface behind each front one.
+    back_albedo: wgpu::TextureView,
+    back_surface: wgpu::TextureView,
+    back_depth: wgpu::TextureView,
     casters: wgpu::TextureView,
     casters_far: wgpu::TextureView,
-    /// group(1) for the accumulation: the three above.
+    /// group(1) for the accumulation: both layers' three targets.
     read: wgpu::BindGroup,
+    /// group(2) for the back fill: the front layer's depth.
+    front: wgpu::BindGroup,
     /// group(2) for the accumulation: the caster maps.
     casters_read: wgpu::BindGroup,
     /// group(2) for building the far map: the near one.
@@ -338,6 +350,9 @@ struct Targets {
 /// Pipelines and per-frame targets for the 2D lighting pass.
 pub struct Light2d {
     pub(crate) fill_pipeline: wgpu::RenderPipeline,
+    /// The second layer: the same geometry again, keeping only what lies
+    /// behind the front layer (`fs_fill_back`).
+    pub(crate) fill_back_pipeline: wgpu::RenderPipeline,
     /// Draws [`Light2dInstance::occluder`]s after the fill: the surface
     /// target's alpha only, depth-tested and never depth-written.
     pub(crate) occlude_pipeline: wgpu::RenderPipeline,
@@ -362,6 +377,7 @@ pub struct Light2d {
     read_layout: wgpu::BindGroupLayout,
     casters_layout: wgpu::BindGroupLayout,
     near_layout: wgpu::BindGroupLayout,
+    front_layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
     instance_cap: u32,
     targets: Option<Targets>,
@@ -408,45 +424,28 @@ impl Light2d {
 
         let fill_layout = uniform_layout(device, "light2d-fill", true);
         let lights_layout = uniform_layout(device, "light2d-lights", false);
+        // Every G-buffer target is read by integer texel as an unfilterable
+        // float. The depths too, not as depth textures: GLSL has no texelFetch
+        // for a depth sampler, and the GL backend would refuse the pipeline.
+        let gbuffer_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        // 0..2 the front layer's albedo, surface and depth; 3..5 the back's.
         let read_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light2d-gbuffer"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        // The depth texture bound as an unfilterable float, not as a depth
-                        // texture: GLSL has no texelFetch for a depth sampler, and the
-                        // GL backend would refuse the pipeline.
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
+            entries: &[0, 1, 2, 3, 4, 5].map(gbuffer_entry),
         });
-
+        let front_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light2d-front-depth"),
+            entries: &[gbuffer_entry(2)],
+        });
         let caster_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -473,9 +472,14 @@ impl Light2d {
             bind_group_layouts: &[Some(&fill_layout), Some(tex_layout)],
             immediate_size: 0,
         });
-        let fill_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("light2d-fill"),
-            layout: Some(&fill_pl),
+        let fill_back_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light2d-fill-back"),
+            bind_group_layouts: &[Some(&fill_layout), Some(tex_layout), Some(&front_layout)],
+            immediate_size: 0,
+        });
+        let fill = |label: &str, layout: &wgpu::PipelineLayout, entry: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
             vertex: wgpu::VertexState {
                 module: &module,
                 entry_point: Some("vs_fill"),
@@ -484,7 +488,7 @@ impl Light2d {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: Some("fs_fill"),
+                entry_point: Some(entry),
                 targets: &[
                     Some(wgpu::ColorTargetState {
                         format: ALBEDO_FORMAT,
@@ -518,6 +522,8 @@ impl Light2d {
             multiview_mask: None,
             cache: None,
         });
+        let fill_pipeline = fill("light2d-fill", &fill_pl, "fs_fill");
+        let fill_back_pipeline = fill("light2d-fill-back", &fill_back_pl, "fs_fill_back");
 
         let occlude_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("light2d-occlude"),
@@ -710,6 +716,7 @@ impl Light2d {
 
         Self {
             fill_pipeline,
+            fill_back_pipeline,
             occlude_pipeline,
             darken_pipeline,
             brighten_pipeline,
@@ -723,6 +730,7 @@ impl Light2d {
             read_layout,
             casters_layout,
             near_layout,
+            front_layout,
             instances,
             instance_cap: 256,
             targets: None,
@@ -767,6 +775,9 @@ impl Light2d {
         let albedo = make("light2d-albedo", ALBEDO_FORMAT);
         let surface = make("light2d-surface", SURFACE_FORMAT);
         let depth = make("light2d-depth", Gpu::DEPTH_FORMAT);
+        let back_albedo = make("light2d-back-albedo", ALBEDO_FORMAT);
+        let back_surface = make("light2d-back-surface", SURFACE_FORMAT);
+        let back_depth = make("light2d-back-depth", Gpu::DEPTH_FORMAT);
         let map = |label: &str, side: u32| {
             gpu.device
                 .create_texture(&wgpu::TextureDescriptor {
@@ -807,7 +818,15 @@ impl Light2d {
                 wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&albedo) },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&surface) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&back_albedo) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&back_surface) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&back_depth) },
             ],
+        });
+        let front = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light2d-front-depth"),
+            layout: &self.front_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) }],
         });
         self.targets = Some(Targets {
             width: w,
@@ -815,9 +834,13 @@ impl Light2d {
             albedo,
             surface,
             depth,
+            back_albedo,
+            back_surface,
+            back_depth,
             casters,
             casters_far,
             read,
+            front,
             casters_read,
             near_read,
         });
@@ -862,6 +885,14 @@ impl Light2d {
 
     pub(crate) fn views(&self) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView)> {
         self.targets.as_ref().map(|t| (&t.albedo, &t.surface, &t.depth))
+    }
+
+    /// The second layer's targets, and the front depth it is peeled against.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn back(
+        &self,
+    ) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::BindGroup)> {
+        self.targets.as_ref().map(|t| (&t.back_albedo, &t.back_surface, &t.back_depth, &t.front))
     }
 
     pub(crate) fn read_bind(&self) -> Option<&wgpu::BindGroup> {

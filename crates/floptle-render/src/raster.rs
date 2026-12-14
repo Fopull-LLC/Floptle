@@ -6366,11 +6366,29 @@ impl Raster {
         let mut raws: Vec<crate::light2d::Light2dInstance> = Vec::with_capacity(flat.len());
         let mut buckets: Vec<(usize, Option<u32>, u32, u32)> = Vec::new();
         let mut occluder_buckets: Vec<(usize, Option<u32>, u32, u32)> = Vec::new();
+        // How the raster pass drew each surface, as the fill has to: blended by
+        // its alpha (0), or solid, whole down to its cutoff and nothing below
+        // it (-1 - cutoff). The colour pass's own test (`raster.wgsl`): a
+        // surface blends when its material says so or its opacity is under 1.
+        let ext_flags: Vec<u32> = self.mat_ext_cpu.as_chunks::<EXT_LANES>().0.iter().map(|c| c[1][0] as u32).collect();
+        let drawn = |mut inst: crate::light2d::Light2dInstance| {
+            if !inst.is_occluder() {
+                let ext = (-inst.meta[3] - 1.0).max(0.0) as usize;
+                let f = ext_flags.get(ext).copied().unwrap_or(0);
+                inst.meta[3] = if f & EXT_BLEND != 0 || inst.tint[3] < 0.999 {
+                    0.0
+                } else {
+                    let q = (f >> EXT_CUTOFF_SHIFT) & 255;
+                    -1.0 - if q == 0 { 0.5 } else { (q - 1) as f32 / 254.0 }
+                };
+            }
+            inst
+        };
         for occluders in [false, true] {
             let groups = group_by_key(
                 flat.iter()
                     .filter(|(_, _, inst)| inst.is_occluder() == occluders)
-                    .map(|(id, tex, inst)| ((id.0 as usize, tex.map(|t| t.0)), *inst)),
+                    .map(|(id, tex, inst)| ((id.0 as usize, tex.map(|t| t.0)), drawn(*inst))),
             );
             for ((mesh_idx, tex_key), members) in groups {
                 let start = raws.len() as u32;
@@ -6382,23 +6400,23 @@ impl Raster {
         self.light2d.begin(gpu, size.0, size.1, view_proj, lights, &raws);
         let Some((albedo, surface, gdepth)) = self.light2d.views() else { return };
 
+        fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        }
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("light2d") });
         let rec = floptle_core::profile::Span::new();
         let mut counts = EncodeStats::default();
         {
-            fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
-                Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })
-            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light2d-fill"),
                 color_attachments: &[attach(albedo), attach(surface)],
@@ -6441,6 +6459,44 @@ impl Raster {
                         .unwrap_or(&mesh.tex_bind);
                     b.mesh(&mut rp, &mesh.gpu_mesh, bind, start, count);
                 }
+            }
+            counts.add(&b.n);
+        }
+        // The second layer: every surface again, keeping per pixel only the
+        // nearest one behind the front layer — what an anti-aliased edge or a
+        // translucent sprite lets through, so its share of the pixel is lit
+        // too. Surfaces only: an occluder marks where light stops, and that
+        // is read from the front layer.
+        {
+            let Some((back_albedo, back_surface, back_depth, front)) = self.light2d.back() else { return };
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("light2d-fill-back"),
+                color_attachments: &[attach(back_albedo), attach(back_surface)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: back_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            rp.set_viewport(0.0, 0.0, size.0.max(1) as f32, size.1.max(1) as f32, 0.0, 1.0);
+            let mut b = Bound::new(self.elide_state);
+            b.group(&mut rp, 0, &self.light2d.fill_bind);
+            b.group(&mut rp, 2, front);
+            b.vertex(&mut rp, 1, self.light2d.instance_buffer());
+            b.pipeline(&mut rp, &self.light2d.fill_back_pipeline);
+            for &(mesh_idx, tex_key, start, count) in &buckets {
+                let mesh = &self.meshes[mesh_idx];
+                let bind = tex_key
+                    .and_then(|t| self.textures.get(t as usize))
+                    .map(|t| &t.bind)
+                    .unwrap_or(&mesh.tex_bind);
+                b.mesh(&mut rp, &mesh.gpu_mesh, bind, start, count);
             }
             counts.add(&b.n);
         }
