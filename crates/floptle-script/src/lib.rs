@@ -3057,7 +3057,7 @@ pub fn option_keys(call: &str) -> Option<&'static [&'static str]> {
         "node:setJoint" => api::JOINT_KEYS,
         "node:setCamera" => api::CAMERA_KEYS,
         "input.pushContext" => input_api::CONTEXT_KEYS,
-        "input.simulate" => &["key", "button", "down", "mouse", "scroll", "text"],
+        "input.simulate" => host::SIMULATE_KEYS,
         "spawnEffect" => host::SPAWN_EFFECT_KEYS,
         "app.setDisplayMode" => app_api::DISPLAY_MODE_KEYS,
         "app.setDynamicResolution" => app_api::DYNRES_KEYS,
@@ -3072,10 +3072,16 @@ pub fn option_keys(call: &str) -> Option<&'static [&'static str]> {
 /// a mouse button numbered as `input.button` numbers them (0 left, 1 right,
 /// 2 middle, 3 and 4 the side buttons), the pointer moved to a point in the
 /// pixels `input.mouse()` reports, the wheel turned, or text typed.
+///
+/// `Source` is a named action's binding, pressed as itself: `{ action =
+/// "Fire" }` resolves to the keyboard or mouse source the project bound, so a
+/// key that two script names share (left and right Shift are both `"shift"`)
+/// is still the one the binding names.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SimulatedInput {
     Key(String, bool),
     Button(usize, bool),
+    Source(floptle_input::Source, bool),
     Mouse(f32, f32),
     Scroll(f32),
     Text(String),

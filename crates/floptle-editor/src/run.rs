@@ -23,9 +23,13 @@
 //! collider's triangles are read from the file, and so are scripts, input
 //! actions, terrain and the tick pass.
 //!
-//! No input. Every key reads as up and every action as inactive, so a project
-//! whose `start` waits for a press sits still and reports nothing wrong. "No
-//! errors" from this verb means "nothing raised", not "the game is good".
+//! No input but what a script simulates. Every key reads as up and every
+//! action as inactive, so a project whose `start` waits for a press sits still
+//! and reports nothing wrong. "No errors" from this verb means "nothing
+//! raised", not "the game is good". A test harness presses keys, mouse buttons
+//! and named actions with `input.simulate`, and each frame opens and closes its
+//! input the way the windowed frame does, so a press is `justPressed` for one
+//! frame, as it is for a player.
 //!
 //! `perf.counts()` is honest about the same gap. `scripts` and `physics` are
 //! real numbers here; `draws`, `instances`, `lights`, `nodes` and the rest of
@@ -630,6 +634,12 @@ pub(crate) fn run(root: &Path, scene: Option<&str>, span: Span, opts: Options) -
         let dt = pace.dt(step);
         stepped += dt;
         ed.tick_headless_ui_clock(dt);
+        // The frame's input, opened the way the windowed frame opens it:
+        // last frame's edges forgotten before anything resolves. Without it a
+        // simulated press stayed a press, and `input.justPressed` answered
+        // true on every frame after the first. No gamepads: see
+        // `begin_input_frame`.
+        ed.begin_input_frame(false);
         ed.play_step(dt, true);
         // After the step, so a ghost sees the tick the server has just
         // finished rather than the one before it.
@@ -645,8 +655,14 @@ pub(crate) fn run(root: &Path, scene: Option<&str>, span: Span, opts: Options) -
             c.push(ms, ed.play_t > was, &ed.script_host.profile().borrow());
         }
         steps += 1;
-        // The same drain the editor's frame does, for the same reason it does it
-        // per frame rather than at the end: the host holds every line until
+        // …and closed the way the windowed frame closes it: the per-frame key,
+        // button, wheel and text edges cleared, so `input.pressed` and
+        // `input.clicked` are true for one frame and not for the rest of the
+        // run. Outside the timed region because it also drains the script log,
+        // which is this file's bookkeeping rather than the game's frame.
+        //
+        // That drain is the editor's, done per frame rather than at the end for
+        // the same reason the editor does it: the host holds every line until
         // somebody asks, and a long run of a script that logs each step would
         // otherwise grow that buffer without limit. The Console it drains into
         // merges consecutive repeats into a count and caps its history, so
@@ -656,7 +672,7 @@ pub(crate) fn run(root: &Path, scene: Option<&str>, span: Span, opts: Options) -
         // collect it all anyway. What was missing before was any drain at all,
         // which is why a run of a project raising on every step reported
         // "nothing raised".
-        ed.drain_script_logs();
+        ed.finish_input_frame();
         // Fold this step into the profiler's history, the way `Editor::render`
         // folds one windowed frame. Without this, `perf.ms`
         // and friends read every bucket as "no frame has completed yet" for

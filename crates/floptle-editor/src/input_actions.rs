@@ -104,33 +104,25 @@ impl Editor {
         for ev in self.script_host.take_simulated_input() {
             match ev {
                 floptle_script::SimulatedInput::Key(name, down) => {
-                    if down {
-                        if self.input_keys.insert(name.clone()) {
-                            self.input_keys_pressed.insert(name.clone());
-                            self.tick_keys_pressed.insert(name.clone());
-                        }
-                    } else if self.input_keys.remove(&name) {
-                        self.input_keys_released.insert(name.clone());
-                        self.tick_keys_released.insert(name.clone());
-                    }
-                    if let Some(key) = floptle_input::Key::from_script_name(&name) {
-                        let src = Source::Key(key);
-                        if down {
-                            if self.raw_input.keys.insert(key) {
-                                self.tick_input_edges.0.insert(src);
-                                self.raw_input.pressed.insert(src);
-                            }
-                        } else if self.raw_input.keys.remove(&key) {
-                            self.tick_input_edges.1.insert(src);
-                            self.raw_input.released.insert(src);
-                        }
-                    }
+                    let key = floptle_input::Key::from_script_name(&name);
+                    self.simulate_key(name, key, down);
                 }
                 // The window's own handler, so the press banks for the frame,
                 // the tick and the game's UI alike, and its release clicks.
                 floptle_script::SimulatedInput::Button(i, down) => {
                     self.track_mouse_button(i, down);
                 }
+                // A named action's binding, already resolved by the script
+                // host: the exact key or button the project bound.
+                floptle_script::SimulatedInput::Source(Source::Key(key), down) => {
+                    self.simulate_key(key.script_name().to_string(), Some(key), down);
+                }
+                floptle_script::SimulatedInput::Source(Source::Mouse(b), down) => {
+                    self.track_mouse_button(b.index(), down);
+                }
+                // The host only resolves to keys and buttons; anything else
+                // has no simulated hand to move it.
+                floptle_script::SimulatedInput::Source(_, _) => {}
                 floptle_script::SimulatedInput::Mouse(x, y) => {
                     self.cursor = Some(floptle_core::math::Vec2::new(x, y));
                 }
@@ -143,6 +135,32 @@ impl Editor {
                     self.input_typed.push_str(&t);
                     self.tick_typed.push_str(&t);
                 }
+            }
+        }
+    }
+
+    /// A simulated key, into the raw `input` sets (by its script name) and the
+    /// action layer (by the physical key, when there is one).
+    fn simulate_key(&mut self, name: String, key: Option<floptle_input::Key>, down: bool) {
+        if down {
+            if self.input_keys.insert(name.clone()) {
+                self.input_keys_pressed.insert(name.clone());
+                self.tick_keys_pressed.insert(name);
+            }
+        } else if self.input_keys.remove(&name) {
+            self.input_keys_released.insert(name.clone());
+            self.tick_keys_released.insert(name);
+        }
+        if let Some(key) = key {
+            let src = Source::Key(key);
+            if down {
+                if self.raw_input.keys.insert(key) {
+                    self.tick_input_edges.0.insert(src);
+                    self.raw_input.pressed.insert(src);
+                }
+            } else if self.raw_input.keys.remove(&key) {
+                self.tick_input_edges.1.insert(src);
+                self.raw_input.released.insert(src);
             }
         }
     }
@@ -162,6 +180,21 @@ impl Editor {
     /// Pump the gamepads and refresh per-frame device levels. Call once per
     /// frame, before anything resolves.
     pub(crate) fn pump_input_devices(&mut self) {
+        self.begin_input_frame(true);
+    }
+
+    /// The start of an input frame: forget last frame's edges and refresh the
+    /// device levels the action layer resolves from. One half of the pair
+    /// every frame loop runs around [`Self::play_step`]; the other half is
+    /// [`Self::finish_input_frame`]. A loop that skips this one keeps a
+    /// simulated press's edge in `raw_input.pressed` for ever, and
+    /// `input.justPressed` answers true on every frame after it.
+    ///
+    /// `pads` says whether to read the machine's gamepads. The windowed frame
+    /// does, through [`Self::pump_input_devices`]; a headless run does not,
+    /// because its only input is what a script simulates, and a controller
+    /// left on the desk of the machine running it must not play the game.
+    pub(crate) fn begin_input_frame(&mut self, pads: bool) {
         // A fresh frame's banked pad edges; keyboard/mouse edges live in
         // `tick_input_edges` and are drained per tick instead.
         self.raw_input.pressed.clear();
@@ -169,7 +202,11 @@ impl Editor {
         // No gamepads on a dedicated server: gilrs links libudev at load time
         // and nobody is holding a controller.
         #[cfg(feature = "devices")]
-        self.pads.pump(&mut self.raw_input);
+        if pads {
+            self.pads.pump(&mut self.raw_input);
+        }
+        #[cfg(not(feature = "devices"))]
+        let _ = pads;
         // Pad edges must reach the tick domain too.
         for s in self.raw_input.pressed.iter() {
             self.tick_input_edges.0.insert(*s);

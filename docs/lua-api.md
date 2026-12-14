@@ -2140,7 +2140,7 @@ input.setMouseLocked(true/false) — lock or unlock the mouse from a boolean (e.
 
 ### `input.simulate`
 
-input.simulate{ key = "w", down = true }, { button = 0, down = true } (0 left, 1 right, 2 middle, as input.button numbers them), { mouse = {x, y} }, { scroll = 1 } or { text = "hello" } — a testing aid: input as if the player gave it, from the next frame, for every script (input.key, pressed, released, mouse, scroll, typed and the actions alike) and for the game's UI, so a simulated click clicks a button and text types into a focused field. Several in one call apply pointer, wheel, text, key, button in that order. For probes and scripted test runs.
+input.simulate{ key = "w", down = true }, { button = 0, down = true } (0 left, 1 right, 2 middle, as input.button numbers them), { action = "Fire", down = true }, { mouse = {x, y} }, { scroll = 1 } or { text = "hello" } — a testing aid: input as if the player gave it, from the next frame, for every script (input.key, pressed, released, mouse, scroll, typed and the actions alike) and for the game's UI, so a simulated click clicks a button and text types into a focused field. A press holds until the same call with down = false. action presses the key or mouse button the project bound that action to, modifiers included, so a bot can press Fire or Block without knowing they are mouse buttons, and keeps pressing them after a rebind; an action bound only to a gamepad or a mouse axis is an error. Several in one call apply pointer, wheel, text, key, button, action in that order. Works the same under floptle run and floptle shot, where a press reads as input.justPressed for one frame, as it does for a player. For probes and scripted test runs.
 
 ### `input.startRebind`
 

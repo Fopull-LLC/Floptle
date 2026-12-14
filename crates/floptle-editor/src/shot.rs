@@ -179,6 +179,10 @@ fn play_for(
         feed_view(ed, view.0, view.1, view.2);
         let dt = pace.dt(step);
         ed.tick_headless_ui_clock(dt);
+        // The frame's input opened and (below) closed as `run` and the
+        // windowed frame do it, so a simulated press is `justPressed` for one
+        // frame rather than for the rest of the span.
+        ed.begin_input_frame(false);
         ed.play_step(dt, true);
         pump_terrain_meshes(ed);
         // Render targets before captures, in the frame loop's order: a capture
@@ -189,7 +193,8 @@ fn play_for(
         // readback as it waits for the terrain workers.
         ed.pump_captures();
         ed.wait_for_captures(deadline);
-        ed.drain_script_logs();
+        // Clears the frame's input edges and drains the script log.
+        ed.finish_input_frame();
         // Fold the step into the profiler's history, as `run` does: without
         // it every `perf` reading in a shot was "no frame has completed yet",
         // so `perf.scriptMs` read 0 for every script however long it played.
@@ -502,11 +507,13 @@ pub(crate) fn run(args: Args) -> i32 {
                 // is 144 pictures a second of game time.
                 let dt = pace.dt(i);
                 ed.tick_headless_ui_clock(dt);
+                ed.begin_input_frame(false);
                 ed.play_step(dt, true);
                 pump_terrain_meshes(&mut ed);
                 ed.update_render_targets(ed.play_t);
                 ed.pump_captures();
-                ed.drain_script_logs();
+                // Clears the frame's input edges and drains the script log.
+                ed.finish_input_frame();
             }
             let f = i as f32 / (frames - 1).max(1) as f32;
             // The pose the scene holds THIS frame, so a camera the game moves

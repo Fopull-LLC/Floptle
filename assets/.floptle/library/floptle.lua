@@ -1246,6 +1246,16 @@ function input.button(i) end
 ---@param i integer
 ---@return boolean
 function input.clicked(i) end
+---A testing aid: input as if the player gave it, from the next frame, for
+---every script and for the game's UI. `key` is an input.key name, `button` is
+---numbered as input.button numbers it, and `action` presses the key or mouse
+---button the project bound that action to (with its modifiers), so a bot can
+---press `"Fire"` without knowing it is the left button. `down = false`
+---releases; a press holds until then. In one call the pointer moves first,
+---then the wheel, the text, the key, the button and the action.
+---  input.simulate{ action = "Fire" }  input.simulate{ action = "Fire", down = false }
+---@param opts { key?: string, button?: integer, action?: string, down?: boolean, mouse?: number[]|Vec2|Vec3, scroll?: number, text?: string }
+function input.simulate(opts) end
 
 --- ACTIONS ---------------------------------------------------------------
 --- Named actions from Project Settings → Input. Prefer these over the raw

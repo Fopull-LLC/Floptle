@@ -384,6 +384,73 @@ fn install_console(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>, dropped_lines:
     }
 }
 
+/// The option keys `input.simulate` takes.
+pub(crate) const SIMULATE_KEYS: &[&str] = &["key", "button", "action", "down", "mouse", "scroll", "text"];
+
+/// The binding `input.simulate{ action = name }` presses: the first one a
+/// keyboard and mouse can reach (its source and every modifier a key or a
+/// mouse button) that serves player 1, preferring one with no modifiers. The
+/// error says why there is none — an action nobody defined, or one bound only
+/// to a gamepad or a mouse axis, which a simulated press has no way to move.
+pub(crate) fn simulated_binding(map: &floptle_input::InputMap, name: &str) -> Result<floptle_input::Binding, String> {
+    use floptle_input::Source;
+    let Some(action) = map.actions.iter().find(|a| a.name == name) else {
+        return Err(format!("no action called \"{name}\" (the names input.action takes; input.actions() lists them)"));
+    };
+    let pressable = |s: &Source| matches!(s, Source::Key(_) | Source::Mouse(_));
+    let reachable = |b: &&floptle_input::Binding| {
+        b.serves(0) && pressable(&b.source) && b.modifiers.iter().all(pressable)
+    };
+    action
+        .bindings
+        .iter()
+        .filter(reachable)
+        .find(|b| b.modifiers.is_empty())
+        .or_else(|| action.bindings.iter().find(reachable))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "\"{name}\" has no keyboard or mouse binding to press: simulate presses keys and mouse \
+                 buttons, not a gamepad or a mouse axis"
+            )
+        })
+}
+
+#[cfg(test)]
+mod simulated_binding_tests {
+    use super::simulated_binding;
+    use floptle_input::{Action, Binding, InputMap, Key, MouseButton, PadButton, PadControl, PadId, Source};
+
+    fn map(bindings: Vec<Binding>) -> InputMap {
+        InputMap { actions: vec![Action { name: "Fire".into(), bindings }], ..Default::default() }
+    }
+
+    /// **An action presses what a keyboard and mouse can reach.** A pad
+    /// binding listed first is passed over for the mouse button after it; a
+    /// plain binding wins over a chord; another player's key is not player
+    /// 1's; and an action with nothing pressable, or no action at all, says so.
+    #[test]
+    fn an_action_resolves_to_its_first_reachable_key_or_button() {
+        let pad = Binding::new(Source::Pad { id: PadId::Any, ctrl: PadControl::Button(PadButton::South) });
+        let mouse = Binding::new(Source::Mouse(MouseButton::Left));
+        let chord = Binding::with_modifiers(Source::Key(Key::KeyF), vec![Source::Key(Key::ShiftRight)]);
+        let p2 = Binding { player: Some(1), ..Binding::new(Source::Key(Key::KeyJ)) };
+
+        let got = simulated_binding(&map(vec![pad.clone(), mouse.clone()]), "Fire").unwrap();
+        assert_eq!(got.source, Source::Mouse(MouseButton::Left), "past the pad, to the mouse");
+        let got = simulated_binding(&map(vec![chord.clone(), mouse]), "Fire").unwrap();
+        assert_eq!(got.source, Source::Mouse(MouseButton::Left), "a plain binding before a chord");
+        let got = simulated_binding(&map(vec![p2.clone(), chord]), "Fire").unwrap();
+        assert_eq!(got.source, Source::Key(Key::KeyF), "player 2's key is not player 1's");
+        assert_eq!(got.modifiers, vec![Source::Key(Key::ShiftRight)], "a chord keeps its exact modifier");
+
+        let err = simulated_binding(&map(vec![pad, p2]), "Fire").unwrap_err();
+        assert!(err.contains("no keyboard or mouse binding"), "{err}");
+        let err = simulated_binding(&map(vec![]), "Jump").unwrap_err();
+        assert!(err.contains("no action called \"Jump\""), "{err}");
+    }
+}
+
 /// What [`install_input`] hands back to the host.
 struct InputCells {
     input: Rc<RefCell<InputSnapshot>>,
@@ -658,22 +725,29 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
         // coexist for as long as a game wants them to.
         crate::input_api::install(lua, &t, &input_sys, &input_domain);
         // input.simulate{ key = "w", down = true } / { button = 0, down = … } /
-        // { mouse = {x, y} } / { scroll = n } / { text = "…" } — a testing
-        // aid: queues the input for the driver, which feeds it through the
-        // same path a real keyboard and mouse take, from the next frame on.
-        // Every script sees it, through `input.key`, `input.pressed`,
-        // `input.action`, `input.mouse`, `input.typed` and the rest alike, and
-        // so does the game's UI: a click at a button's centre clicks it, and
-        // text lands in a focused field. Buttons are numbered as
-        // `input.button` numbers them. In one call the pointer moves first,
-        // then the wheel, the text, the key and the button, so `{ mouse =
-        // {x, y}, button = 0 }` presses where it points.
+        // { action = "Fire", down = … } / { mouse = {x, y} } / { scroll = n } /
+        // { text = "…" } — a testing aid: queues the input for the driver,
+        // which feeds it through the same path a real keyboard and mouse
+        // take, from the next frame on. Every script sees it, through
+        // `input.key`, `input.pressed`, `input.action`, `input.mouse`,
+        // `input.typed` and the rest alike, and so does the game's UI: a click
+        // at a button's centre clicks it, and text lands in a focused field.
+        // Buttons are numbered as `input.button` numbers them. In one call the
+        // pointer moves first, then the wheel, the text, the key, the button
+        // and the action, so `{ mouse = {x, y}, button = 0 }` presses where it
+        // points.
+        //
+        // `action` presses whatever key or mouse button the project bound the
+        // action to (with its modifiers), so a bot can press `Fire` without
+        // knowing it is the left mouse button, and keeps pressing it after the
+        // player rebinds it.
         let q = input_sim.clone();
+        let sys = input_sys.clone();
         let _ = t.set(
             "simulate",
             lua.create_function(move |_, opts: mlua::Table| {
                 const CALL: &str = "input.simulate";
-                crate::opts::check_keys(&opts, &["key", "button", "down", "mouse", "scroll", "text"], CALL)?;
+                crate::opts::check_keys(&opts, SIMULATE_KEYS, CALL)?;
                 let down: bool = opts.get::<Option<bool>>("down")?.unwrap_or(true);
                 let mut evs = Vec::new();
                 match opts.get::<Value>("mouse")? {
@@ -714,9 +788,25 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
                         )));
                     }
                 }
+                if let Some(name) = opts.get::<Option<String>>("action")? {
+                    let binding = simulated_binding(sys.borrow().map(), &name).map_err(|why| {
+                        mlua::Error::runtime(format!("{CALL}: {why}"))
+                    })?;
+                    // Modifiers go down before the key and come up after it,
+                    // the order a hand on a keyboard has to use.
+                    let source = crate::SimulatedInput::Source(binding.source, down);
+                    let mods = binding.modifiers.iter().map(|m| crate::SimulatedInput::Source(*m, down));
+                    if down {
+                        evs.extend(mods);
+                        evs.push(source);
+                    } else {
+                        evs.push(source);
+                        evs.extend(mods);
+                    }
+                }
                 if evs.is_empty() {
                     return Err(mlua::Error::runtime(format!(
-                        "{CALL}{{ key = \"w\" }}, {{ button = 0 }}, {{ mouse = {{x, y}} }}, {{ scroll = n }} or {{ text = \"...\" }}: say what to simulate"
+                        "{CALL}{{ key = \"w\" }}, {{ button = 0 }}, {{ action = \"Fire\" }}, {{ mouse = {{x, y}} }}, {{ scroll = n }} or {{ text = \"...\" }}: say what to simulate"
                     )));
                 }
                 q.borrow_mut().extend(evs);
