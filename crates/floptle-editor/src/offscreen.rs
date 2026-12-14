@@ -1165,6 +1165,17 @@ impl Editor {
         // views too (previews + the split Game viewport).
         let (_, rm_ao_params) = post_process_uniforms(&self.world);
         let terrain_mat = self.terrain_materials();
+        // Shapes scripts drew with a material, as the window's gather draws
+        // them; a stacked camera's layer leaves them out with the other
+        // script shapes.
+        if !opts.overlay
+            && let (Some(gpu), Some(raster)) = (self.gpu.as_ref(), self.raster.as_mut())
+        {
+            crate::script_material::push_script_material_draws(
+                &self.script_mat_draws, &self.script_mat_flsl_binds, &self.texture_registry,
+                raster, gpu, cam.world_position, &mut instances, &mut flsl_draws,
+            );
+        }
         // Terrain 2.0 (P2): the meshed terrain draws in this offscreen/Game view too, or a
         // docked Game viewport would show empty ground (its volume is `w = 3`, not drawn by
         // the raymarch). Same instance push as the main Scene view.

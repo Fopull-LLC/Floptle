@@ -2369,6 +2369,11 @@ impl Editor {
         );
         // Decals: one blended surface per picture, over the ground they lie on.
         crate::decals::push_decal_instances(&self.decal_batches, &self.world, raster, cam.world_position, &mut instances);
+        // Shapes scripts drew with a material: one surface per material.
+        crate::script_material::push_script_material_draws(
+            &self.script_mat_draws, &self.script_mat_flsl_binds, &self.texture_registry,
+            raster, gpu, cam.world_position, &mut instances, &mut flsl_draws,
+        );
 
         // Scatter: thousands of props from a seed, resolved to
         // instances and drawn through the ordinary raster path — so they get the

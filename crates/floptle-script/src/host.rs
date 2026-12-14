@@ -2560,7 +2560,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
             }
             // ── filled triangle layer: solid gizmos & world markers ──
             // `draw.tri(x1..z3, r,g,b[,a][, { blend = "add" }])` — one raw
-            // triangle.
+            // triangle; `{ material = "Lava", uv = {...} }` draws it with a
+            // project material instead.
             {
                 let q = draw_tris.clone();
                 let fr = frames.clone();
@@ -2578,6 +2579,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                             c: [n[6], n[7], n[8]],
                             color: [n[9] as f32, n[10] as f32, n[11] as f32, a.first().copied().flatten().unwrap_or(1.0)],
                             add: opts.add,
+                            material: opts.material,
+                            uv: opts.uv,
                             frame: fr.now(),
                         });
                         Ok(())
@@ -2589,7 +2592,9 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
             // `draw.quad(texture, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b[,a
             // [,u0,v0,u1,v1]][, { blend = "add", wrap = true }])` — one textured
             // quad in the world, depth-tested against the scene and blended with
-            // the image's alpha (or added to what is behind it). The corners
+            // the image's alpha (or added to what is behind it); with
+            // `{ material = "Lava" }` it is drawn by that project material
+            // through the mesh path instead, and the texture is unused. The corners
             // run around the quad; the UV rectangle defaults to the whole image,
             // corner 0 at (u0, v0) and corner 2 at (u1, v1). A ribbon is one quad
             // per segment with `u` walking along it.
@@ -2611,6 +2616,7 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                             texture,
                             add: opts.add,
                             wrap: opts.wrap,
+                            material: opts.material,
                             frame: fr.now(),
                         });
                         Ok(())
@@ -2658,6 +2664,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 c: apex.into(),
                                 color: col,
                                 add: false,
+                                material: None,
+                                uv: None,
                                 frame,
                             });
                             // base cap
@@ -2667,6 +2675,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 c: base.into(),
                                 color: col,
                                 add: false,
+                                material: None,
+                                uv: None,
                                 frame,
                             });
                         }
@@ -2708,6 +2718,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 c: o1.into(),
                                 color: col,
                                 add: false,
+                                material: None,
+                                uv: None,
                                 frame,
                             });
                             q.push(crate::DrawTri {
@@ -2716,6 +2728,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 c: i1.into(),
                                 color: col,
                                 add: false,
+                                material: None,
+                                uv: None,
                                 frame,
                             });
                         }
@@ -2899,15 +2913,26 @@ fn quad_args(args: mlua::MultiValue) -> mlua::Result<QuadArgs> {
     let g = draw_num(it.next(), "draw.quad", 13)? as f32;
     let b = draw_num(it.next(), "draw.quad", 14)? as f32;
     let (rest, opts) = draw_tail(it, "draw.quad", true)?;
+    // A material draws its own pictures: a path here would be ignored, and
+    // an ignored argument reads as a bug in the material.
+    if opts.material.is_some() && !texture.is_empty() {
+        return Err(mlua::Error::runtime(format!(
+            "draw.quad: a quad drawn with a material shows the material's own textures; pass \"\" for the texture, not \"{texture}\""
+        )));
+    }
     let at = |i: usize| rest.get(i).copied().flatten();
     Ok(QuadArgs { texture, c, r, g, b, a: at(0), u0: at(1), v0: at(2), u1: at(3), v1: at(4), opts })
 }
 
 /// What a draw call's options table asked for.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DrawOpts {
     add: bool,
     wrap: bool,
+    /// The project material it is drawn with (`material = "Lava"`).
+    material: Option<String>,
+    /// A triangle's three texture coordinates (`uv = {u1,v1, u2,v2, u3,v3}`).
+    uv: Option<[[f32; 2]; 3]>,
 }
 
 /// The `i`th required number of a draw call: corners first, then `r, g, b`.
@@ -2941,6 +2966,9 @@ fn draw_tail(
     let mut nums = Vec::new();
     let mut opts = DrawOpts::default();
     let mut table_seen = false;
+    // Which of `blend` and `wrap` the table named, so a material beside
+    // either is refused whatever order the keys come out in.
+    let mut styled: Option<&str> = None;
     for v in it {
         if table_seen {
             return Err(mlua::Error::runtime(format!(
@@ -2964,23 +2992,44 @@ fn draw_tail(
                     };
                     match (key.as_str(), v) {
                         ("blend", mlua::Value::String(s)) => match &*s.to_str()? {
-                            "add" => opts.add = true,
-                            "alpha" => opts.add = false,
+                            "add" => (opts.add, styled) = (true, Some("blend")),
+                            "alpha" => (opts.add, styled) = (false, Some("blend")),
                             other => {
                                 return Err(mlua::Error::runtime(format!(
                                     "{call}: blend is \"alpha\" or \"add\", got \"{other}\""
                                 )));
                             }
                         },
-                        ("wrap", mlua::Value::Boolean(b)) if quad => opts.wrap = b,
-                        ("blend", v) | ("wrap", v) => {
+                        ("wrap", mlua::Value::Boolean(b)) if quad => (opts.wrap, styled) = (b, Some("wrap")),
+                        ("material", mlua::Value::String(s)) => {
+                            let name = s.to_str()?.trim().to_string();
+                            if name.is_empty() {
+                                return Err(mlua::Error::runtime(format!(
+                                    "{call}: material is a project material's name or path, as in {{ material = \"Lava\" }}"
+                                )));
+                            }
+                            opts.material = Some(name);
+                        }
+                        ("uv", mlua::Value::Table(uv)) if !quad => {
+                            let n: Vec<f32> = uv.sequence_values::<f32>().collect::<mlua::Result<_>>().map_err(|_| {
+                                mlua::Error::runtime(format!("{call}: uv is six numbers, u and v for each corner"))
+                            })?;
+                            let [u1, v1, u2, v2, u3, v3] = n[..] else {
+                                return Err(mlua::Error::runtime(format!(
+                                    "{call}: uv is six numbers, u and v for each corner, got {}",
+                                    n.len()
+                                )));
+                            };
+                            opts.uv = Some([[u1, v1], [u2, v2], [u3, v3]]);
+                        }
+                        (k, v) if matches!(k, "blend" | "material") || (k == "wrap" && quad) || (k == "uv" && !quad) => {
                             return Err(mlua::Error::runtime(format!(
                                 "{call}: {key} cannot be a {}",
                                 v.type_name()
                             )));
                         }
                         _ => {
-                            let known = if quad { "blend, wrap" } else { "blend" };
+                            let known = if quad { "blend, wrap, material" } else { "blend, material, uv" };
                             return Err(mlua::Error::runtime(format!(
                                 "{call}: no option called {key} (it takes {known})"
                             )));
@@ -3000,6 +3049,16 @@ fn draw_tail(
                 )));
             }
         }
+    }
+    if let (Some(what), Some(_)) = (styled, &opts.material) {
+        return Err(mlua::Error::runtime(format!(
+            "{call}: {what} does not go with material: the material says how it is drawn"
+        )));
+    }
+    if opts.uv.is_some() && opts.material.is_none() {
+        return Err(mlua::Error::runtime(format!(
+            "{call}: uv goes with material; a plain triangle has no picture to map"
+        )));
     }
     Ok((nums, opts))
 }
@@ -12500,6 +12559,7 @@ function update() synced.hx = synced.hx + 1 end
                 texture: "textures/VFX/SlashTrail.png".into(),
                 add: false,
                 wrap: false,
+                material: None,
                 frame: None,
             }
         );
@@ -12543,9 +12603,20 @@ function update() synced.hx = synced.hx + 1 end
              \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, { blend = 'add' })\n\
              \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, 0.5)\n\
              \x20 elseif n == 2 then\n\
-             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { material = 'lava.mat' })\n\
+             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { shader = 'lava.flsl' })\n\
              \x20 elseif n == 3 then\n\
              \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, { blend = 'glow' })\n\
+             \x20 elseif n == 4 then\n\
+             \x20   draw.quad('', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, 0.5, { material = 'materials/Lava.ron' })\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,1,1, { material = 'Lava', uv = { 0,0, 2,0, 0,3 } })\n\
+             \x20 elseif n == 5 then\n\
+             \x20   draw.quad('', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { material = 'Lava', blend = 'add' })\n\
+             \x20 elseif n == 6 then\n\
+             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { material = 'Lava' })\n\
+             \x20 elseif n == 7 then\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,1,1, { uv = { 0,0, 1,0, 0,1 } })\n\
+             \x20 elseif n == 8 then\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,1,1, { material = 'Lava', uv = { 0,0, 1,0 } })\n\
              \x20 end\n\
              end\n",
         )
@@ -12569,13 +12640,39 @@ function update() synced.hx = synced.hx + 1 end
 
         host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 1.0 / 60.0);
         let msg = format!("{:?}", host.errors());
-        assert!(msg.contains("no option called material"), "{msg}");
+        assert!(msg.contains("no option called shader") && msg.contains("blend, wrap, material"), "{msg}");
         assert!(host.take_draw_quads().is_empty(), "a refused call queues nothing");
 
         host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 2.0 / 60.0);
         let msg = format!("{:?}", host.errors());
         assert!(msg.contains("draw.tri: blend is") && msg.contains("glow"), "{msg}");
         assert!(host.take_draw_tris().is_empty(), "a refused call queues nothing");
+
+        // A material reaches the quad and the triangle by the name written,
+        // with the triangle's own texture coordinates.
+        host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 3.0 / 60.0);
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+        let quads = host.take_draw_quads();
+        assert_eq!(quads.len(), 1, "{quads:?}");
+        assert_eq!(quads[0].material.as_deref(), Some("materials/Lava.ron"));
+        assert_eq!(quads[0].color, [1.0, 1.0, 1.0, 0.5]);
+        let tris = host.take_draw_tris();
+        assert_eq!(tris.len(), 1, "{tris:?}");
+        assert_eq!(tris[0].material.as_deref(), Some("Lava"));
+        assert_eq!(tris[0].uv, Some([[0.0, 0.0], [2.0, 0.0], [0.0, 3.0]]));
+
+        // What a material cannot be drawn beside is said by name.
+        for (t, want) in [
+            (4.0, "blend does not go with material"),
+            (5.0, "for the texture, not"),
+            (6.0, "uv goes with material"),
+            (7.0, "uv is six numbers"),
+        ] {
+            host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, t / 60.0);
+            let msg = format!("{:?}", host.errors());
+            assert!(msg.contains(want), "{want}: {msg}");
+            assert!(host.take_draw_quads().is_empty() && host.take_draw_tris().is_empty(), "a refused call queues nothing");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

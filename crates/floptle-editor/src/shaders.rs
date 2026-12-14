@@ -474,6 +474,48 @@ impl Editor {
         self.flsl_gate.cursor = (!missing).then(|| self.world.change_cursor());
     }
 
+    /// Bind the `.flsl` shader of a material scripts draw shapes with
+    /// (`draw.quad(..., { material = })`), under the name they wrote, as a
+    /// node's material is bound: its params, its texture slots, a shared
+    /// binding when another material is made of the same. A material with no
+    /// shader, or one that does not compile, lets its binding go and draws
+    /// through the built-in look. Hot reload is the node path's: a stat a
+    /// frame.
+    pub(crate) fn bind_script_material_shader(&mut self, key: &str, m: &Material) {
+        let planned = m.shader.as_deref().and_then(|rel| {
+            self.ensure_flsl_shader(rel);
+            let (compiled, shader) = self.flsl_cache.get(rel).and_then(|en| en.compiled.as_ref())?;
+            let params = compiled.pack_params_with(
+                &|name| m.shader_params.get(name).copied(),
+                &|slot| m.shader_tiling.get(slot).map(tiling_pack),
+                &|name| m.shader_arrays.get(name).map(Vec::as_slice),
+            );
+            let slot_paths: Vec<Option<String>> = compiled
+                .textures
+                .iter()
+                .zip(&compiled.texture_defaults)
+                .map(|(slot, dflt)| m.shader_textures.get(slot).cloned().or_else(|| dflt.clone()))
+                .collect();
+            Some((*shader, params, slot_paths, compiled.texture_data.clone()))
+        });
+        let Some((shader, params, slot_paths, data)) = planned else {
+            retire_binds(&mut self.script_mat_flsl_binds, &mut self.flsl_pool, |k, _| k != key);
+            return;
+        };
+        let textures: Vec<Option<TexId>> =
+            slot_paths.iter().map(|p| p.as_deref().and_then(|p| self.ensure_texture(p))).collect();
+        let (Some(gpu), Some(raster)) = (self.gpu.as_ref(), self.raster.as_mut()) else { return };
+        apply_flsl_bind(
+            &mut self.script_mat_flsl_binds, &mut self.flsl_pool, gpu, raster,
+            (key.to_string(), shader, params, textures, data),
+        );
+    }
+
+    /// Stop: the bindings of material-drawn shapes go back to the pool.
+    pub(crate) fn retire_script_material_binds(&mut self) {
+        retire_binds(&mut self.script_mat_flsl_binds, &mut self.flsl_pool, |_, _| false);
+    }
+
     /// Compile (or hot-reload) one `.flsl` by its Material path (asset-tree or
     /// project-relative). Keeps the last good pipeline on failure;
     /// Console-reports each new error once.
@@ -597,6 +639,7 @@ impl Editor {
         // same layout.
         retire_binds(&mut self.flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
         retire_binds(&mut self.obj_flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
+        retire_binds(&mut self.script_mat_flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
         self.flsl_gate.compiles += 1;
         self.flsl_cache
             .insert(rel.to_string(), FlslEntry { mtime, compiled: Some((compiled, id)), error: None });
@@ -611,6 +654,10 @@ impl Editor {
         self.flsl_cache.clear();
         self.flsl_binds.clear();
         self.obj_flsl_binds.clear();
+        self.script_mat_flsl_binds.clear();
+        // The raster pass was rebuilt: the slots material-drawn shapes held
+        // went with it.
+        self.script_mat_draws = Default::default();
         self.flsl_pool = Default::default();
         self.flsl_gate = Default::default();
         self.ui_flsl_cache.clear();
@@ -964,6 +1011,10 @@ pub(crate) type FlslBinds = HashMap<Entity, FlslMatBind>;
 /// One binding per named part of an `ObjectMaterials` override that names its
 /// own shader — see [`Editor::ensure_flsl_materials`].
 pub(crate) type ObjFlslBinds = HashMap<(Entity, String), FlslMatBind>;
+
+/// Live group(3) bindings of the materials scripts draw shapes with
+/// (`draw.quad(..., { material = })`), by the name the script wrote.
+pub(crate) type ScriptMatFlslBinds = HashMap<String, FlslMatBind>;
 
 /// One `stage ui` `.flsl` file's compile state, keyed by element shader path.
 pub(crate) struct UiFlslEntry {

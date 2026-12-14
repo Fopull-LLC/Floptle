@@ -1097,6 +1097,9 @@ impl Editor {
         }
         self.script_gizmos.clear();
         self.script_lines.clear();
+        self.script_tris.clear();
+        self.script_quads.clear();
+        self.release_script_material_draws();
         self.script_rects.clear();
         self.script_texts.clear();
         self.scene_fade = None;

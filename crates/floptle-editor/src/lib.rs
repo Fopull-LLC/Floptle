@@ -251,6 +251,7 @@ mod net_identity;
 mod voice;
 mod worker;
 mod runtime_textures;
+mod script_material;
 mod camera_stack;
 mod capture;
 mod compute_jobs;
@@ -2260,6 +2261,9 @@ struct Editor {
     script_quads: Vec<(floptle_render::TexId, floptle_script::DrawQuad)>,
     /// `decals.*`: one GPU mesh per picture, rebuilt when its marks change.
     decal_batches: crate::decals::DecalBatches,
+    /// Shapes drawn with a project material (`draw.quad(..., { material = })`):
+    /// one GPU mesh per material, repacked every frame.
+    script_mat_draws: crate::script_material::ScriptMatDraws,
     /// The water scripts declared for the engine to move (`shape = "sim"`).
     water_sims: crate::weather::WaterSims,
     /// Screen-space rectangles queued this frame (`draw.rect` / `draw.rectOutline`).
@@ -3859,6 +3863,8 @@ struct Editor {
     /// entry because a part's override is a whole material that can pick a
     /// different shader than the rest of the model, or none at all.
     obj_flsl_binds: shaders::ObjFlslBinds,
+    /// Live group(3) bindings of the materials scripts draw shapes with.
+    script_mat_flsl_binds: shaders::ScriptMatFlslBinds,
     /// Compiled `stage ui` `.flsl` shaders by path (mtime hot reload).
     ui_flsl_cache: shaders::UiFlslCache,
     /// Live UI-shader param bindings per element (keyed by entity index —

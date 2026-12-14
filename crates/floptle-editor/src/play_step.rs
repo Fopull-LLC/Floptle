@@ -1790,6 +1790,12 @@ impl Editor {
         // Shapes drawn in a node's frame go where that node is now, after
         // every tick and the late pass have moved it: where it is drawn.
         place_framed_draws(&self.world, &mut self.script_lines, &mut self.script_tris, &mut quads);
+        // Shapes drawn with a material leave the flat layers for the mesh
+        // path: one mesh per material, packed now and drawn with the scene.
+        let (mat_quads, quads): (Vec<_>, Vec<_>) = quads.into_iter().partition(|q| q.material.is_some());
+        let mat_tris: Vec<floptle_script::DrawTri> =
+            self.script_tris.extract_if(.., |t| t.material.is_some()).collect();
+        self.sync_script_material_draws(&mat_quads, &mat_tris);
         self.script_quads.clear();
         for q in quads {
             if let Some(id) = self.ensure_texture(&q.texture) {

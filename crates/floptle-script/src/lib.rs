@@ -143,7 +143,7 @@ pub struct DrawText {
 /// One world-space filled triangle a script queued via `draw.tri` / `draw.cone`
 /// / `draw.disc` this tick (immediate mode). Drawn by the runtime triangle
 /// layer alongside the lines — solid gizmo geometry, world markers.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct DrawTri {
     pub a: [f64; 3],
     pub b: [f64; 3],
@@ -151,6 +151,13 @@ pub struct DrawTri {
     pub color: [f32; 4],
     /// Added to what is behind it (`{ blend = "add" }`) instead of laid over it.
     pub add: bool,
+    /// Drawn with this project material (`{ material = "Lava" }`) through the
+    /// ordinary mesh path, lit, shadowed and shaded as the material says,
+    /// instead of by the flat triangle layer.
+    pub material: Option<String>,
+    /// The texture coordinates of `a`, `b` and `c` (`{ uv = {...} }`), for a
+    /// triangle drawn with a material; `None` is (0,0), (1,0), (0,1).
+    pub uv: Option<[[f32; 2]; 3]>,
     /// The node whose frame the points are in (`draw.setFrame`), by entity
     /// index; `None` for world space. The host moves them to where that node
     /// is drawn when it takes the frame's shapes.
@@ -174,6 +181,10 @@ pub struct DrawQuad {
     pub add: bool,
     /// UVs outside 0..1 repeat the image (`{ wrap = true }`).
     pub wrap: bool,
+    /// Drawn with this project material (`{ material = "Lava" }`) through the
+    /// ordinary mesh path instead of by the textured triangle layer: the
+    /// material's textures, lighting and `.flsl` shader, and `texture` unused.
+    pub material: Option<String>,
     /// The node whose frame the points are in (`draw.setFrame`), by entity
     /// index; `None` for world space. The host moves them to where that node
     /// is drawn when it takes the frame's shapes.
