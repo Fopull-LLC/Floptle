@@ -213,6 +213,8 @@ mod water_swell_tests;
 #[cfg(test)]
 mod tile_physics_tests;
 #[cfg(test)]
+mod platformer_tests;
+#[cfg(test)]
 mod water_tick_tests;
 #[cfg(test)]
 mod template_gen;

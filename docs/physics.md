@@ -325,6 +325,12 @@ body's velocity, grounded state, and up vector each frame, so it works on flat w
 around planets without changes. Tunables (`speed`, `jump`, etc.) are editable per-node in
 the Inspector. Full setup: [getting-started.md](./getting-started.md#3-add-a-player-you-control).
 
+For a 2D game, `scripts/platformer2d.lua` is the same kind of ready-made controller:
+attach it to a node with a 2D Box or Capsule Rigidbody for running, a jump set by its
+height, coyote time, a jump buffer, ladders, one-way platforms and respawn, with events
+and ability hooks for the rest. It owns its body's gravity. See
+[2d.md](./2d.md#a-platformer-character).
+
 **Ground checks:** the built-in `node.grounded` uses a contact test (robust for the
 capsule on SDF + mesh). For custom checks (step detection, edge detection, gameplay) use
 `raycast` (below).

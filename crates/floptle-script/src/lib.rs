@@ -3166,6 +3166,7 @@ const SHIPPED_SCRIPTS: &[(&str, &str)] = &[
         "third_person_camera.lua",
         include_str!("../../floptle-editor/builtin/scripts/third_person_camera.lua"),
     ),
+    ("platformer2d.lua", include_str!("../../floptle-editor/builtin/scripts/platformer2d.lua")),
     ("fighter.lua", include_str!("../../floptle-editor/builtin/scripts/fighter.lua")),
     // A starting point for strategy games: an isometric camera you pan with
     // Wasd or the screen edge, commandable units, and the mouse layer that
@@ -3221,6 +3222,7 @@ mod shipped_script_tests {
             "first_person",
             "third_person",
             "third_person_camera",
+            "platformer2d",
             "rts_camera",
             "rts_unit",
             "freelook",

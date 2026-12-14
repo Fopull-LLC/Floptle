@@ -23,6 +23,10 @@ pub(crate) const DEFAULT_SCRIPTS: &[(&str, &str)] = &[
         "third_person_camera.lua",
         include_str!("../builtin/scripts/third_person_camera.lua"),
     ),
+    // A 2D platformer character: coyote time, a jump buffer, a jump you set
+    // by its height, ladders, one-way platforms and respawn, with events and
+    // ability hooks so a game adds a double jump without forking it.
+    ("platformer2d.lua", include_str!("../builtin/scripts/platformer2d.lua")),
     // An arcade fighter on named actions: local versus off one script, with
     // input buffering and motion inputs. The worked example for the whole
     // action layer.

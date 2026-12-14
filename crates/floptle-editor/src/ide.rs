@@ -6509,7 +6509,7 @@ Master). Scripts get live control that reverts when Play stops:
     ),
     (
         "Start here",
-        "Recipe — a walkable character (first/third person)",
+        "Recipe — a walkable character (first/third person, 2D platformer)",
         "\
 Two ready-made controller setups ship in scripts/ — no glue code needed:
 
@@ -6523,6 +6523,13 @@ parent your character model to it as a child named \"Model\" (a rigged .glb
 animates as it moves: Idle/Walk/Run/Jump), then put `third_person_camera.lua`
 on an Active Camera. The mouse orbits, the scroll wheel zooms, and zooming all
 the way in goes first person.
+
+2D PLATFORMER — give a Sprite a 2D Box or Capsule Rigidbody and attach
+`platformer2d.lua`. A/D runs, Space jumps (hold for higher), W/S climbs a
+node tagged \"ladder\", down + Space drops through a one-way platform. Coyote
+time, a jump buffer, jump height, rise and fall gravity are all Inspector
+tunables; another script adds a double jump or a dash through
+`node:getScript(\"platformer2d\").addAbility`. See docs/2d.md.
 
 A minimal controller, to show the velocity loop:
 
@@ -6547,7 +6554,8 @@ A minimal controller, to show the velocity loop:
 • The Inspector edits a script's params live; errors show at the top of this tab.
 
 Bundled examples (in scripts/): first_person.lua + third_person.lua +
-third_person_camera.lua (see §7), freelook.lua (fly camera), the RTS trio
+third_person_camera.lua (see §7), platformer2d.lua (a 2D platformer
+character), freelook.lua (fly camera), the RTS trio
 (rts_camera.lua + rts_unit.lua + rts_commander.lua: isometric camera, units
 that take move orders, click/box select), rotate.lua, pulsate.lua, float.lua
 — open one for a working start.",
