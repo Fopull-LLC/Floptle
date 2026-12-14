@@ -639,6 +639,50 @@ mod tests {
 
 #[cfg(test)]
 mod simulate_tests {
+    /// **An input context ends with its scene.** A dialogue pushes "talk"
+    /// (masking everything but Esc) and loads the next scene before popping
+    /// it. The next scene's scripts start fresh and never pop it, so it used
+    /// to stay on the stack and leave jump, attack and the inventory dead
+    /// there. A full load clears the stack; so does stopping Play.
+    #[test]
+    fn a_pushed_context_ends_with_its_scene() {
+        let d = std::env::temp_dir().join(format!("floptle-ctx-scene-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for sub in ["scenes", "scripts"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        std::fs::write(d.join("project.ron"), "(title: Some(\"t\"), entry_scene: Some(\"scenes/first.ron\"))").unwrap();
+        let scene = |script: &str| format!("(name: \"s\", nodes: [(name: \"N\", scripts: [(kind: \"{script}\")])])");
+        std::fs::write(d.join("scenes/first.ron"), scene("talk")).unwrap();
+        std::fs::write(d.join("scenes/second.ron"), scene("idle")).unwrap();
+        std::fs::write(
+            d.join("scripts/talk.lua"),
+            "function start(node)\n  input.pushContext('talk', { priority = 50, consume = true, enabled = { 'Pause' } })\n  \
+             scene.load('second')\nend\n",
+        )
+        .unwrap();
+        std::fs::write(d.join("scripts/idle.lua"), "function update(node, dt) end\n").unwrap();
+        let mut ed = crate::Editor::default();
+        ed.open_project(d.clone());
+        ed.toggle_play();
+        for _ in 0..6 {
+            ed.play_step(1.0 / 60.0, true);
+        }
+        assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+        assert!(
+            ed.world.query::<floptle_core::Name>().any(|(_, n)| n.0 == "N") && ed.scene_name.contains("second"),
+            "the second scene is the one running ({})",
+            ed.scene_name
+        );
+        let left: Vec<String> = ed.script_host.input_system().borrow().contexts().names().map(String::from).collect();
+        assert!(left.is_empty(), "contexts outlived the scene that pushed them: {left:?}");
+        // Stopping Play clears one pushed in the running scene, too.
+        ed.script_host.input_system().borrow_mut().push_context(floptle_input::Context::consuming("menu", 10, &[]));
+        ed.toggle_play();
+        assert!(ed.script_host.input_system().borrow().contexts().is_empty(), "Stop left a context behind");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     use floptle_core::{Matter, Name, ScriptInst, Scripts, Transform};
 
     /// **A script can press a key for the rest of the game.** Probes wrote

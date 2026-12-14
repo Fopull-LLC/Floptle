@@ -2112,7 +2112,7 @@ input.pressed("space") — true only on the frame the key goes down (an edge).
 
 ### `input.pushContext`
 
-input.pushContext("menu", { priority = 100, consume = true, enabled = { "Pause" } }) — a consuming layer swallows every action it doesn't list, so a menu or dialogue eats movement without the player controller knowing. Pop it with input.popContext("menu").
+input.pushContext("menu", { priority = 100, consume = true, enabled = { "Pause" } }) — a consuming layer swallows every action it doesn't list, so a menu or dialogue eats movement without the player controller knowing. Pop it with input.popContext("menu"). A context ends with its scene: scene.load (a full load, not an additive one) and Play/Stop clear every pushed context, so a dialogue that loads the next scene mid-conversation cannot leave its mask behind. A script that survives the load pushes its context again in onSceneLoaded.
 
 ### `input.released`
 

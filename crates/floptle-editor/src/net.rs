@@ -1651,6 +1651,12 @@ impl Editor {
         }
         // The override belongs to the scene that earned it, same as the locks.
         self.cursor_freed = false;
+        // And so do its input contexts. A dialogue that pushed "talk" and
+        // loaded the next scene before popping it left jump, attack and the
+        // inventory masked there for good: the new scene's scripts start
+        // fresh and cannot know the context is on the stack. A script that
+        // survives the load pushes its context again in onSceneLoaded.
+        self.script_host.input_system().borrow_mut().clear_contexts();
         if self.net_server.is_some() {
             // Re-run the host's per-scene session setup against the new world:
             // slot ownership, script filters, fresh NetIds, a clean lag-comp

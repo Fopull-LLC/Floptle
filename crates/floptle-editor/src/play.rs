@@ -1104,6 +1104,9 @@ impl Editor {
         // while editing must not read as a press the instant Play starts, and a
         // half-finished motion must not survive into (or out of) the session.
         self.reset_action_state();
+        // Nor a context a script pushed: the scripts that would pop it are
+        // gone, and every action it masked would stay dead next session.
+        self.script_host.input_system().borrow_mut().clear_contexts();
         // The packages hear about it before anything else moves: a tool that
         // has to stand down for Play (an overlay, a pending edit) needs to do
         // so while the scene is still the one it was reasoning about.
