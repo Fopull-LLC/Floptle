@@ -26,6 +26,10 @@ material in the repo, alongside this guide.
    - `name.flimg` — the layered document. This is what you re-open and keep editing.
    - `name.png` — the flattened image. **This is the one scenes and materials use.**
 5. Assign that `.png` to a material like any other texture.
+
+A document in the **Vector** way of working saves `name.svg` instead of
+`name.png` (see [Vectors](#8-vectors)): a sprite drawn from it is sharp at every
+zoom.
 6. Tick **Live** in the toolbar, split the **⌖ Scene** tab beside this one, and
    keep drawing. The mesh updates as you paint.
 
@@ -302,6 +306,30 @@ than pen-tool handle etiquette:
 
 Vectors stay vectors in the file and rasterize at composite and export, so a logo
 re-exports crisply at any size.
+
+### Vector drawings and SVG
+
+A document whose way of working is **Vector** is a vector drawing, and it
+behaves like one:
+
+- **The canvas draws it at the screen's resolution.** Zoom in and the edges stay
+  one screen pixel wide, the way they will look on a sprite. (A Pixel or
+  Painterly document shows its own pixels, because that is what its PNG holds.)
+- **Saving writes `name.svg`** beside the `.flimg`, not a PNG. Point a sprite or a
+  material at the `.svg` and it is drawn sharp at any size
+  ([2D](2d.md#vector-art-use-the-svg)). Other vector editors open it too.
+- **New image… ▸ Vector** starts with a layer of shapes and no pixel layer. The
+  shape tools add to the selected vector layer rather than making a layer each.
+- **Double-click an `.svg` in the Assets tab** (or right-click ▸ Edit image) to open
+  it as shapes you can reshape. Fills, gradients, outlines, holes and clip paths
+  come in; masks, filters, pattern fills, embedded pictures and text do not (the
+  Console lists what was left out, and saving writes the SVG without them, so
+  convert text to outlines before you open it).
+- **Free transform (`T`)** on a vector layer moves, scales and rotates the
+  selected shape (or all of them) as shapes: they stay sharp and keep their
+  nodes. The arrow keys nudge the selected shape.
+- A pixel layer in a vector drawing is written into the SVG as an embedded
+  picture. Other SVG readers show it; the engine's SVG sprites do not.
 
 ---
 

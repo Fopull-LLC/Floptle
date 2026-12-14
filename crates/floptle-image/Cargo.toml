@@ -19,3 +19,11 @@ image = { workspace = true }
 # Vector paths / adjustment params ride RON inside the container.
 serde = { workspace = true }
 ron = { workspace = true }
+# SVG in and out of a vector document: usvg parses (the same version the
+# engine already draws SVG sprites with), so what opens here is what a sprite
+# shows. Without fonts, <text> is not read: convert text to outlines first.
+usvg = { version = "0.51", default-features = false }
+
+[dev-dependencies]
+# The svg_probe example draws each SVG with resvg, the reference the editor is compared to.
+resvg = { version = "0.51", default-features = false }

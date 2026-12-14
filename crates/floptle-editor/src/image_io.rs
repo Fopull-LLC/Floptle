@@ -157,7 +157,33 @@ impl Editor {
         // it, or repeat that to discard") would make a document you cannot save
         // yet — because it has no name — a document you cannot leave.
         self.park_image_doc();
-        let Some(doc) = fio::open_any(&file, Mode::Painterly) else {
+        // A bare SVG opens as shapes; say what it could not bring along.
+        let svg = fio::is_svg(&file) && !fio::doc_path_for(&file).is_file();
+        let opened = if svg {
+            match fio::import_svg_file(&file) {
+                Ok(i) => {
+                    if !i.simplified.is_empty() {
+                        self.console.push(
+                            floptle_script::LogLevel::Warn,
+                            format!(
+                                "🖼 {} opened without its {} — saving rewrites the SVG without them",
+                                file.display(),
+                                i.simplified.join(", ")
+                            ),
+                            None,
+                        );
+                    }
+                    Some(i.image)
+                }
+                Err(e) => {
+                    self.console.push(floptle_script::LogLevel::Error, format!("🖼 could not read {}: {e}", file.display()), None);
+                    None
+                }
+            }
+        } else {
+            fio::open_any(&file, Mode::Painterly)
+        };
+        let Some(doc) = opened else {
             let why = if is_image_doc(&file.to_string_lossy()) {
                 "the .flimg is from a different format version (refused rather than misread)"
             } else {
@@ -181,6 +207,7 @@ impl Editor {
         // marked Pixelated opens as pixel art without anyone choosing.
         let rel = crate::assets::asset_rel_path(&file.to_string_lossy(), &self.project_root);
         if !existed
+            && !svg
             && crate::assets::tex_setting(&self.texture_settings, &self.project_root, &rel).filter
                 != FilterMode::Pixelated
             && let Some(d) = self.image.doc.as_mut()
@@ -188,7 +215,13 @@ impl Editor {
             d.mode = Mode::Painterly;
             self.image.brush = crate::image_edit::default_brush_for(Mode::Painterly);
         }
-        self.image.toast(if existed { "document opened" } else { "opened as a one-layer document" });
+        self.image.toast(if existed {
+            "document opened"
+        } else if svg {
+            "opened as shapes — saving writes the .svg and a .flimg beside it"
+        } else {
+            "opened as a one-layer document"
+        });
         self.focus_image_tab();
     }
 
@@ -196,14 +229,29 @@ impl Editor {
     pub(crate) fn new_image_doc(&mut self, form: &NewForm) {
         self.park_image_doc();
         let mut doc = Image::new(form.w, form.h, form.mode);
-        if form.background
+        if form.mode == Mode::Vector {
+            // A vector drawing starts as shapes, with no pixel layer at all:
+            // what it saves is an SVG, sharp at every size.
+            let mut l = floptle_image::doc::Layer::vector("Shapes");
+            if form.background {
+                let mut bg = floptle_image::vector::VPath::rect(0.0, 0.0, form.w as f32, form.h as f32);
+                bg.fill = Some(floptle_image::vector::Paint::Solid([255, 255, 255, 255]));
+                l.kind = floptle_image::doc::LayerKind::Vector { paths: vec![bg] };
+            }
+            doc.layers = vec![l];
+        } else if form.background
             && let Some(g) = doc.layers[0].grid_mut(0)
         {
             g.fill([255, 255, 255, 255]);
             doc.layers[0].name = "Background".into();
         }
+        let vector = doc.mode == Mode::Vector;
         self.image.adopt(doc, None, None);
-        self.image.toast("new image — Save writes the .flimg and the .png");
+        self.image.toast(if vector {
+            "new vector drawing — Save writes the .flimg and the .svg"
+        } else {
+            "new image — Save writes the .flimg and the .png"
+        });
         self.focus_image_tab();
     }
 
@@ -400,7 +448,7 @@ impl Editor {
             self.image.save_name = Some("untitled".into());
             return;
         };
-        let fresh = !path.is_file() || !fio::png_path_for(&path).is_file();
+        let fresh = !path.is_file() || !fio::artifact_path_for(&path, &doc).is_file();
         match fio::save_document(&path, &doc) {
             Ok(png) => {
                 self.image.dirty = false;
@@ -472,10 +520,15 @@ impl Editor {
         self.image.last_live = Some(now);
         // only the PNG: re-encoding every layer into the .flimg four times a
         // second would be felt in the brush. Ctrl+S still writes the document.
-        let png = floptle_image::io::png_path_for(&path);
-        let flat = floptle_image::composite::flatten(&doc, self.image.frame);
+        let png = floptle_image::io::artifact_path_for(&path, &doc);
         let fresh = !png.is_file();
-        if floptle_image::io::save_png(&png, &flat, doc.w, doc.h).is_ok() {
+        let written = if doc.mode == Mode::Vector {
+            floptle_vfs::write(&png, floptle_image::svg::export(&doc, self.image.frame).into_bytes())
+        } else {
+            let flat = floptle_image::composite::flatten(&doc, self.image.frame);
+            floptle_image::io::save_png(&png, &flat, doc.w, doc.h)
+        };
+        if written.is_ok() {
             self.image.png_dirty = false;
             self.after_png_written(&png, &doc);
             if fresh {

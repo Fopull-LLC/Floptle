@@ -172,8 +172,8 @@ impl ImageCtx<'_> {
             ui.add_space(12.0);
             ui.label(
                 RichText::new(
-                    "Saving writes both the layered .flimg and a flat .png beside it. \
-                     Scenes and materials keep pointing at the .png.",
+                    "Saving writes both the layered .flimg and a flat .png beside it (an .svg \
+                     for a vector drawing). Scenes and materials keep pointing at the picture.",
                 )
                 .small()
                 .weak(),
@@ -504,7 +504,7 @@ impl ImageCtx<'_> {
                         .on_hover_text(match m {
                             Mode::Pixel => "no anti-aliasing, integer zoom, nearest export",
                             Mode::Painterly => "soft brushes, continuous zoom, mipmapped export",
-                            Mode::Vector => "shapes first — the same document, vector tools to hand",
+                            Mode::Vector => "shapes first: drawn sharp at any zoom, saves an .svg",
                         })
                         .clicked()
                     {

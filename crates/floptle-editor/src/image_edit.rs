@@ -228,6 +228,17 @@ pub(crate) struct FilterState {
     base: Image,
 }
 
+/// See [`ImageEditState::view_tex`].
+pub(crate) struct ViewTex {
+    tex: egui::TextureHandle,
+    size: (u32, u32),
+    /// The document pixels it shows.
+    region: Rect,
+    zoom: f32,
+    ppp: f32,
+    frame: usize,
+}
+
 /// A free transform in flight: the lifted pixels and where they're going.
 ///
 /// Same shape as the filter preview — a snapshot of the document plus live
@@ -246,6 +257,10 @@ pub(crate) struct XformSession {
     /// True for a transform (the pixels are being *moved*), false for a paste
     /// (they came from the clipboard — clearing would eat what's underneath).
     lift: bool,
+    /// A vector session: the shapes on the active layer that move (indices
+    /// into its paths). They are transformed as shapes, so they stay sharp
+    /// and stay editable; `src` is empty.
+    vector: Option<Vec<usize>>,
 }
 
 impl XformSession {
@@ -432,6 +447,13 @@ pub(crate) struct ImageEditState {
     tex: Option<egui::TextureHandle>,
     tex_size: (u32, u32),
     tex_nearest: bool,
+    /// A vector document's canvas, drawn at the screen's own resolution for
+    /// the part in view (and a margin round it, so a pan does not redraw
+    /// every frame). `None` for other documents, and at zoom 1 or below,
+    /// where the document's own pixels are already as sharp as the screen.
+    view_tex: Option<ViewTex>,
+    /// The document changed since `view_tex` was drawn.
+    view_stale: bool,
     /// The previous frame, composited once per frame change for the onion skin.
     onion_tex: Option<egui::TextureHandle>,
     /// Per-layer thumbnails for the layer list, rebuilt on a slow rate limit —
@@ -529,6 +551,8 @@ impl Default for ImageEditState {
             tex: None,
             tex_size: (0, 0),
             tex_nearest: true,
+            view_tex: None,
+            view_stale: true,
             onion_tex: None,
             thumbs: Vec::new(),
             thumbs_at: None,
@@ -560,7 +584,12 @@ impl ImageEditState {
 
     /// Adopt a freshly-loaded document. Resets the view exactly once (there is
     /// no previous view to preserve) and clears the undo history.
-    pub(crate) fn adopt(&mut self, doc: Image, path: Option<PathBuf>, mtime: Option<SystemTime>) {
+    pub(crate) fn adopt(&mut self, mut doc: Image, path: Option<PathBuf>, mtime: Option<SystemTime>) {
+        // A document saved before vector layers kept their moves in their
+        // shapes opens with its handles on the shapes they edit.
+        doc.fold_vector_offsets();
+        // In a vector document a shape is a shape, not pixels.
+        self.shape_vector = doc.mode == Mode::Vector;
         self.frame = 0;
         self.tool = match doc.mode {
             Mode::Vector => ImgTool::Reshape,
@@ -747,6 +776,7 @@ impl ImageEditState {
 
     /// The whole canvas needs recompositing (a layer/mode/selection changed).
     pub(crate) fn invalidate_all(&mut self) {
+        self.view_stale = true;
         self.pending = self.doc.as_ref().map(|d| d.bounds());
         self.ants_valid = false;
         self.flat_cache = None;
@@ -760,6 +790,7 @@ impl ImageEditState {
         if r.is_empty() {
             return;
         }
+        self.view_stale = true;
         self.flat_cache = None;
         self.pending = Some(self.pending.map_or(r, |p| p.union(r)));
     }
@@ -984,6 +1015,7 @@ impl ImageEditState {
             },
             grab: None,
             lift: false,
+            vector: None,
         });
         self.tool = ImgTool::Transform;
         self.apply_xform_preview();
@@ -1014,13 +1046,23 @@ impl ImageEditState {
             return;
         }
         self.begin_edit();
+        // On a vector layer the arrows move the selected shape, or all of
+        // them; the move lives in the shapes, where the handles look for it.
+        if let Some((pi, _)) = self.sel_node
+            && let Some(p) = self.active_paths_mut().and_then(|ps| ps.get_mut(pi))
+        {
+            p.translate(dx as f32, dy as f32);
+            self.invalidate_vectors();
+            return;
+        }
         if let Some(d) = &mut self.doc {
             let a = d.active;
             if let Some(l) = d.layers.get_mut(a) {
                 l.offset = (l.offset.0 + dx, l.offset.1 + dy);
             }
+            d.fold_vector_offsets();
         }
-        self.invalidate_all();
+        self.invalidate_vectors();
     }
 
     /// Keyboard zoom, about the middle of the view (there may be no cursor).
@@ -1174,6 +1216,7 @@ impl ImageEditState {
         }
         self.handle_input(ui, &resp, view);
         self.sync_texture(ui.ctx());
+        self.sync_view_texture(ui.ctx(), view);
         self.paint(ui, view);
         view
     }
@@ -1555,7 +1598,14 @@ impl ImageEditState {
                     self.apply_marquee(floptle_image::select::polygon_mask(w, h, &pts));
                 }
             }
-            Some(Drag::MoveLayer { .. }) => self.invalidate_all(),
+            Some(Drag::MoveLayer { .. }) => {
+                // A moved vector layer keeps the move in its shapes, so the
+                // reshape handles stay on them.
+                if let Some(d) = self.doc.as_mut() {
+                    d.fold_vector_offsets();
+                }
+                self.invalidate_vectors();
+            }
             None if self.tool == ImgTool::Transform => {
                 if let Some(t) = self.xform.as_mut() {
                     t.grab = None;
@@ -1731,8 +1781,20 @@ impl ImageEditState {
         }
         self.push_undo();
         let aa = !self.pixel_mode();
+        // On a vector layer a shape joins the layer's shapes, as every vector
+        // editor does; a layer per rectangle buried the drawing in layers.
+        let onto_vector = self.doc.as_ref().and_then(|d| d.layers.get(d.active)).is_some_and(|l| l.kind.is_vector() && !l.locked);
+        if onto_vector {
+            if let Some(ps) = self.active_paths_mut() {
+                ps.extend(paths);
+                let last = ps.len() - 1;
+                self.sel_node = Some((last, 0));
+            }
+            self.invalidate_vectors();
+            return;
+        }
         if self.shape_vector {
-            // Same tool, one modifier: spawn a vector layer instead of pixels.
+            // Same tool, one modifier: a new vector layer instead of pixels.
             let name = format!("{} shape", self.tool.label().0);
             if let Some(doc) = &mut self.doc {
                 let mut l = floptle_image::doc::Layer::vector(name);
@@ -1882,6 +1944,7 @@ impl ImageEditState {
             fill: Some(Paint::Solid(self.color)),
             stroke: None,
             even_odd: false,
+            more: Vec::new(), clips: Vec::new(),
         });
         // Clicking the first node again (or Shift-clicking) closes the path.
         let near_start = p
@@ -2097,8 +2160,15 @@ impl ImageEditState {
         let Some(doc) = self.doc.as_ref() else { return false };
         let layer = doc.layers.get(doc.active);
         let Some(layer) = layer else { return false };
-        if layer.locked || !layer.kind.is_raster() {
-            self.toast("free transform needs an unlocked pixel layer");
+        if layer.locked {
+            self.toast("this layer is locked");
+            return false;
+        }
+        if layer.kind.is_vector() {
+            return self.begin_vector_transform();
+        }
+        if !layer.kind.is_raster() {
+            self.toast("free transform needs a pixel or vector layer");
             return false;
         }
         let off = layer.offset;
@@ -2138,8 +2208,45 @@ impl ImageEditState {
             },
             grab: None,
             lift: true,
+            vector: None,
         });
         self.apply_xform_preview();
+        true
+    }
+
+    /// A transform session over vector shapes: the selected shape, or every
+    /// shape on the layer when none is selected.
+    fn begin_vector_transform(&mut self) -> bool {
+        let Some(doc) = self.doc.as_ref() else { return false };
+        let Some(LayerKind::Vector { paths }) = doc.layers.get(doc.active).map(|l| &l.kind) else { return false };
+        let picked: Vec<usize> = match self.sel_node {
+            Some((pi, _)) if pi < paths.len() => vec![pi],
+            _ => (0..paths.len()).collect(),
+        };
+        let mut ext: Option<(f32, f32, f32, f32)> = None;
+        for &i in &picked {
+            if let Some((a, b, c, d)) = paths[i].extent() {
+                ext = Some(ext.map_or((a, b, c, d), |e| (e.0.min(a), e.1.min(b), e.2.max(c), e.3.max(d))));
+            }
+        }
+        let Some((x0, y0, x1, y1)) = ext else {
+            self.toast("nothing to transform on this layer");
+            return false;
+        };
+        let (rx, ry) = (x0.floor() as i32, y0.floor() as i32);
+        let rect = Rect::new(rx, ry, (x1.ceil() as i32 - rx).max(1) as u32, (y1.ceil() as i32 - ry).max(1) as u32);
+        self.xform = Some(XformSession {
+            base: doc.clone(),
+            src: Vec::new(),
+            rect,
+            xf: floptle_image::transform::Xform {
+                pivot: (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0),
+                ..Default::default()
+            },
+            grab: None,
+            lift: true,
+            vector: Some(picked),
+        });
         true
     }
 
@@ -2257,6 +2364,20 @@ impl ImageEditState {
     fn apply_xform_preview(&mut self) {
         let Some(sess) = self.xform.clone() else { return };
         self.doc = Some(sess.base.clone());
+        if let Some(picked) = &sess.vector {
+            // The shapes go through the box's transform as shapes: sharp at
+            // any scale, and still made of nodes you can reshape after.
+            let m = floptle_image::vector::Affine::from_xform(&sess.xf);
+            if let Some(paths) = self.active_paths_mut() {
+                for &i in picked {
+                    if let Some(p) = paths.get_mut(i) {
+                        p.transform(&m);
+                    }
+                }
+            }
+            self.invalidate_vectors();
+            return;
+        }
         let frame = self.frame;
         let nearest = self.pixel_mode();
         let Some(doc) = self.doc.as_mut() else { return };
@@ -2543,6 +2664,62 @@ impl ImageEditState {
         }
     }
 
+    /// Keep [`Self::view_tex`] in step with the document and the view.
+    fn sync_view_texture(&mut self, ctx: &egui::Context, view: ERect) {
+        let Some(doc) = &self.doc else { return };
+        let ppp = ctx.pixels_per_point();
+        let scale = self.zoom * ppp;
+        if doc.mode != Mode::Vector || self.tiled_view || scale <= 1.0 {
+            self.view_tex = None;
+            return;
+        }
+        // The part of the document in view, in whole document pixels.
+        let (x0, y0) = self.to_canvas(view, view.min);
+        let (x1, y1) = self.to_canvas(view, view.max);
+        let (sx0, sy0) = (x0.floor() as i32, y0.floor() as i32);
+        let seen = Rect::new(sx0, sy0, (x1.ceil() as i32 - sx0).max(1) as u32, (y1.ceil() as i32 - sy0).max(1) as u32)
+            .intersect(doc.bounds());
+        if seen.is_empty() {
+            return;
+        }
+        let fresh = |t: &ViewTex| {
+            t.zoom == self.zoom && t.ppp == ppp && t.frame == self.frame && t.region.contains_rect(seen)
+        };
+        if !self.view_stale && self.view_tex.as_ref().is_some_and(fresh) {
+            return;
+        }
+        // Half a view of margin each side, within the document, and no
+        // texture past 4096 a side (the region shrinks to the seen part first).
+        let (mx, my) = (seen.w as i32 / 2, seen.h as i32 / 2);
+        let mut region = Rect::new(seen.x - mx, seen.y - my, seen.w + 2 * mx as u32, seen.h + 2 * my as u32)
+            .intersect(doc.bounds());
+        if region.w as f32 * scale > 4096.0 || region.h as f32 * scale > 4096.0 {
+            region = seen;
+        }
+        let s = scale.min(4096.0 / region.w.max(1) as f32).min(4096.0 / region.h.max(1) as f32);
+        let (w, h) = (((region.w as f32 * s).ceil() as u32).max(1), ((region.h as f32 * s).ceil() as u32).max(1));
+        let shown = doc.view_of(self.frame, region, w, h);
+        let px = composite::flatten(&shown, 0);
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+        match &mut self.view_tex {
+            Some(t) if t.size == (w, h) => t.tex.set(img, egui::TextureOptions::LINEAR),
+            _ => {
+                self.view_tex = Some(ViewTex {
+                    tex: ctx.load_texture("flimg-view", img, egui::TextureOptions::LINEAR),
+                    size: (w, h),
+                    region,
+                    zoom: self.zoom,
+                    ppp,
+                    frame: self.frame,
+                });
+            }
+        }
+        if let Some(t) = self.view_tex.as_mut() {
+            (t.size, t.region, t.zoom, t.ppp, t.frame) = ((w, h), region, self.zoom, ppp, self.frame);
+        }
+        self.view_stale = false;
+    }
+
     fn paint(&mut self, ui: &mut egui::Ui, view: ERect) {
         let Some(doc) = &self.doc else { return };
         let (w, h) = (doc.w as f32, doc.h as f32);
@@ -2583,6 +2760,14 @@ impl ImageEditState {
                 EStroke::new(1.0, Color32::from_rgb(120, 190, 255).gamma_multiply(0.8)),
                 egui::StrokeKind::Outside,
             );
+        } else if let Some(v) = &self.view_tex {
+            // A vector document at its screen resolution.
+            let r = v.region;
+            let at = ERect::from_min_max(
+                self.to_screen(view, r.x as f32, r.y as f32),
+                self.to_screen(view, r.right() as f32, r.bottom() as f32),
+            );
+            p.image(v.tex.id(), at, uv, tint);
         } else {
             p.image(tex.id(), img_rect, uv, tint);
         }
@@ -3603,6 +3788,81 @@ mod tests {
         st.commit_shape((16.0, 16.0), (24.0, 24.0));
         assert_eq!(st.doc.as_ref().unwrap().layers.len(), 2);
         assert!(st.doc.as_ref().unwrap().layers[1].kind.is_vector());
+    }
+
+    fn vector_doc() -> ImageEditState {
+        let mut doc = Image::new(32, 32, Mode::Vector);
+        let mut l = floptle_image::doc::Layer::vector("Shapes");
+        l.kind = LayerKind::Vector { paths: vec![VPath::rect(4.0, 4.0, 8.0, 8.0)] };
+        doc.layers = vec![l];
+        let mut st = ImageEditState::default();
+        st.adopt(doc, None, None);
+        st
+    }
+
+    fn extent(st: &ImageEditState, i: usize) -> (f32, f32, f32, f32) {
+        st.active_paths().unwrap()[i].extent().unwrap()
+    }
+
+    /// **A shape drawn on a vector layer joins it.** It used to be refused
+    /// ("shapes need a pixel layer"), or, with the vector switch on, to make
+    /// a new layer per rectangle.
+    #[test]
+    fn a_shape_on_a_vector_layer_joins_its_shapes() {
+        let mut st = vector_doc();
+        st.tool = ImgTool::Ellipse;
+        st.commit_shape((16.0, 16.0), (24.0, 24.0));
+        st.tool = ImgTool::Rectangle;
+        st.commit_shape((2.0, 20.0), (8.0, 28.0));
+        let d = st.doc.as_ref().unwrap();
+        assert_eq!(d.layers.len(), 1, "no layer per shape");
+        assert_eq!(st.active_paths().unwrap().len(), 3);
+    }
+
+    /// **Free transform scales vector shapes as shapes.** Twice the size about
+    /// the box's middle, the square's nodes land twice as far out: no pixels
+    /// lifted, nothing blurred, the nodes still there to reshape. One undo
+    /// puts it back.
+    #[test]
+    fn free_transform_scales_vector_shapes() {
+        let mut st = vector_doc();
+        st.tool = ImgTool::Transform;
+        assert!(st.begin_transform(), "a vector layer takes the transform");
+        let mut xf = st.xform.as_ref().unwrap().xf;
+        xf.scale = (2.0, 2.0);
+        st.set_xform(xf);
+        let (x0, y0, x1, y1) = extent(&st, 0);
+        assert!((x0 - 0.0).abs() < 0.01 && (y0 - 0.0).abs() < 0.01, "({x0}, {y0})");
+        assert!((x1 - 16.0).abs() < 0.01 && (y1 - 16.0).abs() < 0.01, "({x1}, {y1})");
+        assert_eq!(st.active_paths().unwrap()[0].nodes.len(), 4, "still four nodes");
+        st.commit_transform();
+        st.undo();
+        let (x0, _, x1, _) = extent(&st, 0);
+        assert!((x0 - 4.0).abs() < 0.01 && (x1 - 12.0).abs() < 0.01, "undo puts the square back");
+    }
+
+    /// **A moved vector layer keeps its handles on its shapes.** The Move
+    /// tool used to leave the move in the layer's offset: the picture moved,
+    /// the reshape handles stayed behind.
+    #[test]
+    fn moving_a_vector_layer_moves_its_shapes() {
+        let mut st = vector_doc();
+        st.tool = ImgTool::Move;
+        st.begin_drag(5.0, 5.0, false, false);
+        st.continue_drag(15.0, 8.0, false);
+        st.end_drag(15.0, 8.0, false);
+        let d = st.doc.as_ref().unwrap();
+        assert_eq!(d.layers[0].offset, (0, 0), "the move is in the shapes");
+        let (x0, y0, ..) = extent(&st, 0);
+        assert!((x0 - 14.0).abs() < 0.01 && (y0 - 7.0).abs() < 0.01, "({x0}, {y0})");
+        // The handles are hit where the shape is drawn now.
+        st.tool = ImgTool::Reshape;
+        assert!(st.hit_vector(14.0, 7.0).is_some(), "the corner is grabbable where it moved to");
+        // The arrows move the selected shape.
+        st.sel_node = Some((0, 0));
+        st.nudge(1, 0);
+        let (x0, ..) = extent(&st, 0);
+        assert!((x0 - 15.0).abs() < 0.01);
     }
 
     #[test]

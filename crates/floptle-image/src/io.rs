@@ -409,10 +409,33 @@ pub fn save_document(path: &Path, img: &Image) -> std::io::Result<std::path::Pat
         floptle_vfs::create_dir_all(parent)?;
     }
     floptle_vfs::write(path, encode(img))?;
-    let png_path = png_path_for(path);
-    let flat = crate::composite::flatten(img, 0);
-    save_png(&png_path, &flat, img.w, img.h)?;
-    Ok(png_path)
+    let out = artifact_path_for(path, img);
+    if img.mode == Mode::Vector {
+        // A vector document's picture is an SVG: sharp at every zoom in a
+        // sprite, and open in any other vector editor.
+        floptle_vfs::write(&out, crate::svg::export(img, 0).into_bytes())?;
+    } else {
+        let flat = crate::composite::flatten(img, 0);
+        save_png(&out, &flat, img.w, img.h)?;
+    }
+    Ok(out)
+}
+
+/// The picture a document saves beside itself: `art/thing.svg` for a vector
+/// document, `art/thing.png` for any other.
+pub fn artifact_path_for(doc: &Path, img: &Image) -> std::path::PathBuf {
+    if img.mode == Mode::Vector { doc.with_extension("svg") } else { png_path_for(doc) }
+}
+
+/// Whether a path is an SVG file.
+pub fn is_svg(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Read an `.svg` into a vector document, with what was simplified on the way.
+pub fn import_svg_file(path: &Path) -> Result<crate::svg::Imported, String> {
+    let bytes = floptle_vfs::read(path).map_err(|e| e.to_string())?;
+    crate::svg::import(&bytes)
 }
 
 /// The PNG that belongs to a document path (`art/thing.flimg` → `art/thing.png`).
@@ -443,6 +466,9 @@ pub fn open_any(path: &Path, default_mode: Mode) -> Option<Image> {
         && let Some(img) = load_document(&doc)
     {
         return Some(img);
+    }
+    if is_svg(path) {
+        return import_svg_file(path).ok().map(|i| i.image);
     }
     let (px, w, h) = load_image(path)?;
     // A tiny image is almost certainly pixel art; a big one almost certainly

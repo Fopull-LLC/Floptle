@@ -100,6 +100,23 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// Everything but the pixels, the shapes and the mask: a layer to fill in.
+    fn clone_header(&self) -> Layer {
+        Layer {
+            name: self.name.clone(),
+            kind: LayerKind::Vector { paths: Vec::new() },
+            blend: self.blend,
+            opacity: self.opacity,
+            visible: self.visible,
+            locked: self.locked,
+            clip_below: self.clip_below,
+            mask: None,
+            mask_enabled: self.mask_enabled,
+            effects: self.effects.clone(),
+            offset: self.offset,
+        }
+    }
+
     pub fn raster(name: impl Into<String>, w: u32, h: u32) -> Self {
         Layer {
             name: name.into(),
@@ -497,6 +514,106 @@ impl Image {
         self.h = h;
     }
 
+    /// Move each vector layer's offset into its shapes, leaving the offset at
+    /// zero. A vector layer moved by the Move tool used to keep the move as an
+    /// offset that the picture honoured and the node handles did not, so the
+    /// handles sat away from the shape they edit.
+    pub fn fold_vector_offsets(&mut self) {
+        for l in &mut self.layers {
+            if let LayerKind::Vector { paths } = &mut l.kind
+                && l.offset != (0, 0)
+            {
+                for p in paths.iter_mut() {
+                    p.translate(l.offset.0 as f32, l.offset.1 as f32);
+                }
+                l.offset = (0, 0);
+            }
+        }
+    }
+
+    /// `region` of the document as a document of its own, `w`×`h` pixels:
+    /// what the canvas shows of a vector document zoomed in. Every shape is
+    /// drawn again at the new size (sharp, not magnified); pixel layers and
+    /// masks are resampled smoothly, and only `frame` is kept. The selection
+    /// is left out.
+    pub fn view_of(&self, frame: usize, region: Rect, w: u32, h: u32) -> Image {
+        use crate::vector::Affine;
+        let (w, h) = (w.max(1), h.max(1));
+        let (rw, rh) = (region.w.max(1), region.h.max(1));
+        let (sx, sy) = (w as f32 / rw as f32, h as f32 / rh as f32);
+        let to_view = Affine::scaling(sx, sy).then_after(&Affine::translate(-region.x as f32, -region.y as f32));
+        let mut out = Image { w, h, selection: None, layers: Vec::with_capacity(self.layers.len()), ..self.clone_empty() };
+        for l in &self.layers {
+            let mut v = Layer { kind: LayerKind::Vector { paths: Vec::new() }, mask: None, ..l.clone_header() };
+            v.kind = match &l.kind {
+                LayerKind::Raster { .. } => {
+                    let Some(g) = l.grid(frame) else { continue };
+                    let local = Rect::new(region.x - l.offset.0, region.y - l.offset.1, rw, rh);
+                    let px = crate::transform::resample(&g.read_rect(local), rw, rh, w, h, false);
+                    LayerKind::Raster { frames: vec![TileGrid::from_rgba(w, h, &px)] }
+                }
+                LayerKind::Vector { paths } => {
+                    let m = to_view.then_after(&Affine::translate(l.offset.0 as f32, l.offset.1 as f32));
+                    LayerKind::Vector {
+                        paths: paths
+                            .iter()
+                            .map(|p| {
+                                let mut p = p.clone();
+                                p.transform(&m);
+                                p
+                            })
+                            .collect(),
+                    }
+                }
+                LayerKind::Adjust(a) => LayerKind::Adjust(a.clone()),
+            };
+            v.offset = (0, 0);
+            if let Some(m) = &l.mask {
+                // Masks are canvas-sized: crop the region, resample as grey.
+                let mut grey = vec![0u8; rw as usize * rh as usize * 4];
+                for y in 0..rh as i32 {
+                    for x in 0..rw as i32 {
+                        let (mx, my) = (region.x + x, region.y + y);
+                        let k = if mx >= 0 && my >= 0 && (mx as u32) < m.w && (my as u32) < m.h {
+                            m.data[my as usize * m.w as usize + mx as usize]
+                        } else {
+                            0
+                        };
+                        let o = (y as usize * rw as usize + x as usize) * 4;
+                        grey[o..o + 4].copy_from_slice(&[k, k, k, 255]);
+                    }
+                }
+                let big = crate::transform::resample(&grey, rw, rh, w, h, false);
+                v.mask = Some(Mask { w, h, data: big.as_chunks::<4>().0.iter().map(|c| c[0]).collect() });
+            }
+            out.layers.push(v);
+        }
+        out.active = self.active.min(out.layers.len().saturating_sub(1));
+        out.frames = 1;
+        out
+    }
+
+    /// Every field but the layers and the selection: a template for a document
+    /// built from this one.
+    fn clone_empty(&self) -> Image {
+        Image {
+            w: self.w,
+            h: self.h,
+            mode: self.mode,
+            layers: Vec::new(),
+            active: 0,
+            frames: self.frames,
+            fps: self.fps,
+            palette: self.palette.clone(),
+            palette_lock: self.palette_lock,
+            selection: None,
+            tiling: false,
+            sheet: None,
+            holds: Vec::new(),
+            tags: Vec::new(),
+        }
+    }
+
     /// Resample every layer to a new pixel size. `nearest` keeps pixel art crisp.
     pub fn scale_to(&mut self, w: u32, h: u32, nearest: bool) {
         let (w, h) = (w.clamp(1, 16384), h.clamp(1, 16384));
@@ -519,19 +636,15 @@ impl Image {
                     l.offset = ((l.offset.0 as f32 * sx) as i32, (l.offset.1 as f32 * sy) as i32);
                 }
                 LayerKind::Vector { paths } => {
+                    // Through the one transform, so gradients and compound
+                    // rings scale with the shape (they used to stay put), and
+                    // the layer's offset is folded in at the new scale.
+                    let m = crate::vector::Affine::scaling(sx, sy)
+                        .then_after(&crate::vector::Affine::translate(l.offset.0 as f32, l.offset.1 as f32));
                     for p in paths.iter_mut() {
-                        for n in &mut p.nodes {
-                            n.p[0] *= sx;
-                            n.p[1] *= sy;
-                            n.h_in[0] *= sx;
-                            n.h_in[1] *= sy;
-                            n.h_out[0] *= sx;
-                            n.h_out[1] *= sy;
-                        }
-                        if let Some(s) = &mut p.stroke {
-                            s.width *= (sx + sy) * 0.5;
-                        }
+                        p.transform(&m);
                     }
+                    l.offset = (0, 0);
                 }
                 LayerKind::Adjust(_) => {}
             }
@@ -817,6 +930,34 @@ fn rot_vec(v: [f32; 2], t: i32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A zoomed view of a vector document is drawn, not magnified.** A
+    /// circle 10 pixels across, viewed eight times larger, has an edge one
+    /// screen pixel wide all the way round; the document's own pixels blown up
+    /// would show a staircase of 8×8 blocks, each soft along its whole width.
+    /// The view also keeps a moved layer where it is drawn.
+    #[test]
+    fn a_vector_view_is_redrawn_at_its_own_size() {
+        let mut img = Image::new(16, 16, Mode::Vector);
+        let mut l = Layer::vector("shapes");
+        l.kind = LayerKind::Vector { paths: vec![crate::vector::VPath::ellipse(8.0, 8.0, 5.0, 5.0)] };
+        img.layers = vec![l];
+        let view = img.view_of(0, img.bounds(), 128, 128);
+        let px = crate::composite::flatten(&view, 0);
+        let soft = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 8 && p[3] < 247).count();
+        // The circumference is about 2π·40 ≈ 250 screen pixels.
+        assert!(soft < 450, "{soft} soft pixels: the edge is magnified, not redrawn");
+        assert!(soft > 100, "{soft} soft pixels: no anti-aliased edge at all");
+        // A region: the right half, at 8×, puts the circle's centre on the left edge.
+        let half = img.view_of(0, Rect::new(8, 0, 8, 16), 64, 128);
+        let hp = crate::composite::flatten(&half, 0);
+        assert_eq!(hp[((64 * 64 + 2) * 4 + 3) as usize], 255, "the circle's middle is at the view's left edge");
+        // A vector layer with an offset is shown where the offset puts it.
+        img.layers[0].offset = (-4, 0);
+        let moved = crate::composite::flatten(&img.view_of(0, img.bounds(), 16, 16), 0);
+        let direct = crate::composite::flatten(&img, 0);
+        assert_eq!(moved, direct, "a 1:1 view of a moved layer is the document itself");
+    }
 
     /// A canvas flip takes the layer's mask with it. The tab used to flip only
     /// the pixels and drop every mask on the floor — silently.

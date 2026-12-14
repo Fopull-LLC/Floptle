@@ -53,7 +53,7 @@ fn vector_doc() -> Image {
     paths.push(blob);
 
     // A star, testing miter joins and self-overlapping strokes.
-    let mut star = VPath { nodes: Vec::new(), closed: true, fill: None, stroke: None, even_odd: true };
+    let mut star = VPath { nodes: Vec::new(), closed: true, fill: None, stroke: None, even_odd: true, more: Vec::new(), clips: Vec::new() };
     for i in 0..10 {
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
         let r = if i % 2 == 0 { 45.0 } else { 18.0 };
@@ -76,6 +76,7 @@ fn vector_doc() -> Image {
         fill: None,
         stroke: Some(Stroke { color: [120, 230, 200, 255], width: 9.0, cap: Cap::Round, join: Join::Round }),
         even_odd: false,
+        more: Vec::new(), clips: Vec::new(),
     };
     wave.nodes[0].kind = floptle_image::NodeKind::Curve;
 

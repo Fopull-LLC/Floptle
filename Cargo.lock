@@ -1908,8 +1908,10 @@ version = "0.121.0-rc2"
 dependencies = [
  "floptle-vfs",
  "image",
+ "resvg",
  "ron",
  "serde",
+ "usvg",
 ]
 
 [[package]]

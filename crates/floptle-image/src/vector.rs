@@ -145,6 +145,36 @@ pub struct VPath {
     /// Even-odd instead of nonzero winding (donut holes from one ring).
     #[serde(default)]
     pub even_odd: bool,
+    /// More closed rings of the same shape, filled together with `nodes` under
+    /// its fill rule: the hole in a letter O, or the islands of one SVG path.
+    /// Empty for every shape drawn in the editor, and then not written, so a
+    /// document without one still opens in an engine from before it existed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<Vec<VNode>>,
+    /// The shape shows only inside every one of these (an SVG `clip-path`):
+    /// fill and outline alike. In canvas space, moving with the shape.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<Clip>,
+}
+
+/// An area a shape is clipped to: the union of its shapes.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Clip {
+    pub shapes: Vec<ClipShape>,
+}
+
+/// One shape of a [`Clip`]: closed rings and the rule they fill by.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct ClipShape {
+    pub rings: Vec<Vec<VNode>>,
+    #[serde(default)]
+    pub even_odd: bool,
+}
+
+impl ClipShape {
+    fn flat(&self) -> Vec<Vec<(f32, f32)>> {
+        self.rings.iter().map(|r| VPath { nodes: r.clone(), closed: true, ..Default::default() }.flatten()).collect()
+    }
 }
 
 impl Default for VPath {
@@ -155,7 +185,73 @@ impl Default for VPath {
             fill: Some(Paint::Solid([220, 220, 230, 255])),
             stroke: None,
             even_odd: false,
+            more: Vec::new(), clips: Vec::new(),
         }
+    }
+}
+
+/// A 2D affine transform: `x' = a·x + c·y + e`, `y' = b·x + d·y + f`, the
+/// same six numbers and order as SVG's `matrix(a b c d e f)`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Affine(pub [f32; 6]);
+
+impl Default for Affine {
+    fn default() -> Self {
+        Affine::IDENTITY
+    }
+}
+
+impl Affine {
+    pub const IDENTITY: Affine = Affine([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    pub fn translate(dx: f32, dy: f32) -> Self {
+        Affine([1.0, 0.0, 0.0, 1.0, dx, dy])
+    }
+
+    pub fn scale(&self) -> f32 {
+        let [a, b, c, d, ..] = self.0;
+        (a * d - b * c).abs().sqrt()
+    }
+
+    pub fn scaling(sx: f32, sy: f32) -> Self {
+        Affine([sx, 0.0, 0.0, sy, 0.0, 0.0])
+    }
+
+    /// `self` after `first`: a point goes through `first`, then `self`.
+    pub fn then_after(&self, first: &Affine) -> Affine {
+        let [a, b, c, d, e, f] = self.0;
+        let [a2, b2, c2, d2, e2, f2] = first.0;
+        Affine([
+            a * a2 + c * b2,
+            b * a2 + d * b2,
+            a * c2 + c * d2,
+            b * c2 + d * d2,
+            a * e2 + c * f2 + e,
+            b * e2 + d * f2 + f,
+        ])
+    }
+
+    pub fn apply(&self, p: [f32; 2]) -> [f32; 2] {
+        let [a, b, c, d, e, f] = self.0;
+        [a * p[0] + c * p[1] + e, b * p[0] + d * p[1] + f]
+    }
+
+    /// A direction (a handle) through the transform, without the move.
+    pub fn linear(&self, v: [f32; 2]) -> [f32; 2] {
+        let [a, b, c, d, ..] = self.0;
+        [a * v[0] + c * v[1], b * v[0] + d * v[1]]
+    }
+
+    /// The free-transform box's [`crate::transform::Xform`] as an affine.
+    pub fn from_xform(x: &crate::transform::Xform) -> Self {
+        let (c, s) = (x.rotate.cos(), x.rotate.sin());
+        let (sx, sy) = x.scale;
+        let (px, py) = x.pivot;
+        // p' = pivot + R·S·(p - pivot) + translate
+        let (a, b, cc, d) = (c * sx, s * sx, -s * sy, c * sy);
+        let e = px - (a * px + cc * py) + x.translate.0;
+        let f = py - (b * px + d * py) + x.translate.1;
+        Affine([a, b, cc, d, e, f])
     }
 }
 
@@ -214,6 +310,7 @@ impl VPath {
             fill: None,
             stroke: Some(stroke),
             even_odd: false,
+            more: Vec::new(), clips: Vec::new(),
         }
     }
 
@@ -300,9 +397,33 @@ impl VPath {
         out
     }
 
+    /// Every ring flattened: the main one, then each of [`VPath::more`]
+    /// (always closed).
+    pub fn rings(&self) -> Vec<Vec<(f32, f32)>> {
+        let mut out = vec![self.flatten()];
+        for nodes in &self.more {
+            let ring = VPath { nodes: nodes.clone(), closed: true, ..Default::default() };
+            out.push(ring.flatten());
+        }
+        out
+    }
+
+    /// The box the shape covers, as floats: (x0, y0, x1, y1), stroke included.
+    pub fn extent(&self) -> Option<(f32, f32, f32, f32)> {
+        let pad = self.stroke.as_ref().map_or(0.0, |s| s.width) * 0.5;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in self.rings().into_iter().flatten() {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        (x0 <= x1).then_some((x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+    }
+
     /// Bounding box in layer pixels, stroke width included.
     pub fn bounds(&self) -> Rect {
-        let pts = self.flatten();
+        let pts: Vec<(f32, f32)> = self.rings().into_iter().flatten().collect();
         if pts.is_empty() {
             return Rect::EMPTY;
         }
@@ -324,23 +445,52 @@ impl VPath {
 
     /// Move every node by (dx, dy).
     pub fn translate(&mut self, dx: f32, dy: f32) {
-        for n in &mut self.nodes {
-            n.p[0] += dx;
-            n.p[1] += dy;
+        self.transform(&Affine::translate(dx, dy));
+    }
+
+    /// Put the whole shape through `m`: every node, its handles, a gradient's
+    /// points, and the stroke's width (by the transform's average scale, so a
+    /// shape scaled to twice its size has an outline twice as thick, as in
+    /// any vector editor).
+    pub fn transform(&mut self, m: &Affine) {
+        let map_nodes = |nodes: &mut Vec<VNode>| {
+            for n in nodes.iter_mut() {
+                n.p = m.apply(n.p);
+                n.h_in = m.linear(n.h_in);
+                n.h_out = m.linear(n.h_out);
+            }
+        };
+        // A curve node with no handles of its own takes them from its
+        // neighbours; under a non-uniform scale or a shear that stays right,
+        // because the neighbours moved by the same transform. Nothing to bake.
+        map_nodes(&mut self.nodes);
+        for ring in &mut self.more {
+            map_nodes(ring);
         }
+        for clip in &mut self.clips {
+            for shape in &mut clip.shapes {
+                for ring in &mut shape.rings {
+                    map_nodes(ring);
+                }
+            }
+        }
+        let k = m.scale();
         match &mut self.fill {
             Some(Paint::Linear { a, b, .. }) => {
-                a[0] += dx;
-                a[1] += dy;
-                b[0] += dx;
-                b[1] += dy;
+                *a = m.apply(*a);
+                *b = m.apply(*b);
             }
-            Some(Paint::Radial { c, .. }) => {
-                c[0] += dx;
-                c[1] += dy;
+            Some(Paint::Radial { c, r, .. }) => {
+                *c = m.apply(*c);
+                *r *= k;
             }
             _ => {}
         }
+        if let Some(s) = &mut self.stroke {
+            s.width *= k;
+        }
+        // A mirror turns the winding round; nonzero fills do not care, and the
+        // stroker winds its own pieces, so nothing else changes.
     }
 
     /// Index of the node within `tol` pixels of (x, y), nearest first.
@@ -385,6 +535,52 @@ impl VPath {
         best.map(|(_, i, t)| (i, t))
     }
 
+    /// The shape as SVG path data (`M … C … Z`), every ring, with the handles a
+    /// curve node derives from its neighbours written out: what is drawn here
+    /// is what any other SVG reader draws.
+    pub fn svg_d(&self) -> String {
+        use std::fmt::Write;
+        let mut d = String::new();
+        let mut ring = |p: &VPath| {
+            let n = p.nodes.len();
+            if n == 0 {
+                return;
+            }
+            let _ = write!(d, "M{} {}", num(p.nodes[0].p[0]), num(p.nodes[0].p[1]));
+            let last = if p.closed { n } else { n - 1 };
+            for i in 0..last {
+                let j = (i + 1) % n;
+                let (p0, p3) = (p.nodes[i].p, p.nodes[j].p);
+                let (ho, hi) = (p.h_out(i), p.h_in(j));
+                if ho == [0.0, 0.0] && hi == [0.0, 0.0] {
+                    if p.closed && j == 0 {
+                        continue; // Z draws the closing line
+                    }
+                    let _ = write!(d, "L{} {}", num(p3[0]), num(p3[1]));
+                } else {
+                    let _ = write!(
+                        d,
+                        "C{} {} {} {} {} {}",
+                        num(p0[0] + ho[0]),
+                        num(p0[1] + ho[1]),
+                        num(p3[0] + hi[0]),
+                        num(p3[1] + hi[1]),
+                        num(p3[0]),
+                        num(p3[1])
+                    );
+                }
+            }
+            if p.closed {
+                d.push('Z');
+            }
+        };
+        ring(self);
+        for nodes in &self.more {
+            ring(&VPath { nodes: nodes.clone(), closed: true, ..Default::default() });
+        }
+        d
+    }
+
     /// Insert a node on segment `seg` at parameter `t` — click an edge to add a point.
     pub fn insert_node(&mut self, seg: usize, t: f32) -> usize {
         let n = self.nodes.len();
@@ -412,6 +608,13 @@ impl VPath {
         self.nodes.insert(seg + 1, node);
         seg + 1
     }
+}
+
+/// A coordinate for SVG text: three decimals at most, no trailing zeros.
+pub(crate) fn num(v: f32) -> String {
+    let s = format!("{:.3}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s == "-0" || s.is_empty() { "0".into() } else { s.to_string() }
 }
 
 fn cubic(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], p3: [f32; 2], t: f32) -> (f32, f32) {
@@ -535,32 +738,112 @@ pub fn render(paths: &[VPath], w: u32, h: u32, aa: bool) -> Vec<u8> {
     let mut out = vec![0u8; w as usize * h as usize * 4];
     let mut cov = vec![0f32; w as usize * h as usize];
     for path in paths {
+        // Only the shape's own box is cleared and painted: a canvas of a
+        // hundred small shapes costs the shapes, not a hundred canvases.
+        // A miter join reaches past half the width (up to the miter limit), so
+        // the stroke widens the box by more than the extent does.
+        let reach = path.stroke.as_ref().map_or(0.0, |s| s.width * 2.0);
+        let Some(area) = path
+            .extent()
+            .and_then(|(x0, y0, x1, y1)| PixBox::of((x0 - reach, y0 - reach, x1 + reach, y1 + reach), w, h))
+        else {
+            continue;
+        };
+        // What the clips leave visible, multiplied into each coverage below.
+        let visible = (!path.clips.is_empty()).then(|| clip_coverage(&path.clips, w, h, area));
+        let clip = |cov: &mut [f32]| {
+            if let Some(v) = &visible {
+                for y in area.y0..area.y1 {
+                    for x in area.x0..area.x1 {
+                        cov[y * w as usize + x] *= v[(y - area.y0) * (area.x1 - area.x0) + (x - area.x0)];
+                    }
+                }
+            }
+        };
         // --- fill ---
         if let Some(paint) = &path.fill
             && path.nodes.len() >= 3
         {
-            cov.iter_mut().for_each(|c| *c = 0.0);
-            coverage(&[path.flatten()], w, h, path.even_odd, &mut cov);
-            blit(&mut out, &cov, w, h, paint, aa);
+            area.clear(&mut cov, w);
+            coverage(&path.rings(), w, h, path.even_odd, &mut cov);
+            clip(&mut cov);
+            blit(&mut out, &cov, w, area, paint, aa);
         }
         // --- stroke ---
         if let Some(stroke) = &path.stroke
             && stroke.width > 0.0
             && path.nodes.len() >= 2
         {
-            cov.iter_mut().for_each(|c| *c = 0.0);
-            let rings = stroke_rings(&path.flatten(), path.closed, stroke);
+            area.clear(&mut cov, w);
+            let mut rings = stroke_rings(&path.flatten(), path.closed, stroke);
+            for ring in path.rings().iter().skip(1) {
+                rings.extend(stroke_rings(ring, true, stroke));
+            }
             // Nonzero unions the overlapping pieces; even-odd would punch holes.
             coverage(&rings, w, h, false, &mut cov);
-            blit(&mut out, &cov, w, h, &Paint::Solid(stroke.color), aa);
+            clip(&mut cov);
+            blit(&mut out, &cov, w, area, &Paint::Solid(stroke.color), aa);
         }
     }
     out
 }
 
-fn blit(out: &mut [u8], cov: &[f32], w: u32, h: u32, paint: &Paint, aa: bool) {
-    for y in 0..h as usize {
-        for x in 0..w as usize {
+/// How visible each pixel of `area` is through all of `clips` (0..1, row by
+/// row over the area): each clip the union of its shapes, the clips together
+/// their intersection.
+fn clip_coverage(clips: &[Clip], w: u32, h: u32, area: PixBox) -> Vec<f32> {
+    let aw = area.x1 - area.x0;
+    let mut vis = vec![1.0f32; aw * (area.y1 - area.y0)];
+    let mut tmp = vec![0f32; w as usize * h as usize];
+    for clip in clips {
+        let mut union = vec![0f32; vis.len()];
+        for shape in &clip.shapes {
+            area.clear(&mut tmp, w);
+            coverage(&shape.flat(), w, h, shape.even_odd, &mut tmp);
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    let u = &mut union[(y - area.y0) * aw + (x - area.x0)];
+                    *u = (*u + tmp[y * w as usize + x].clamp(0.0, 1.0)).min(1.0);
+                }
+            }
+        }
+        for (v, u) in vis.iter_mut().zip(&union) {
+            *v *= u;
+        }
+    }
+    vis
+}
+
+/// The whole pixels a shape can touch, clipped to the canvas.
+#[derive(Clone, Copy)]
+struct PixBox {
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+}
+
+impl PixBox {
+    fn of((x0, y0, x1, y1): (f32, f32, f32, f32), w: u32, h: u32) -> Option<Self> {
+        // A pixel of slack each side for the anti-aliased edge and round joins.
+        let x0 = (x0 - 2.0).floor().max(0.0) as usize;
+        let y0 = (y0 - 2.0).floor().max(0.0) as usize;
+        let x1 = ((x1 + 2.0).ceil().max(0.0) as usize).min(w as usize);
+        let y1 = ((y1 + 2.0).ceil().max(0.0) as usize).min(h as usize);
+        (x0 < x1 && y0 < y1).then_some(PixBox { x0, y0, x1, y1 })
+    }
+
+    fn clear(&self, cov: &mut [f32], w: u32) {
+        for y in self.y0..self.y1 {
+            let row = y * w as usize;
+            cov[row + self.x0..row + self.x1].iter_mut().for_each(|c| *c = 0.0);
+        }
+    }
+}
+
+fn blit(out: &mut [u8], cov: &[f32], w: u32, area: PixBox, paint: &Paint, aa: bool) {
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
             let mut c = cov[y * w as usize + x].clamp(0.0, 1.0);
             if !aa {
                 c = if c >= 0.5 { 1.0 } else { 0.0 };
@@ -840,7 +1123,7 @@ mod tests {
 
     #[test]
     fn curve_nodes_without_handles_still_bend() {
-        let mut p = VPath { nodes: vec![VNode::curve(2.0, 10.0), VNode::curve(10.0, 2.0), VNode::curve(18.0, 10.0)], closed: false, fill: None, stroke: Some(Stroke::default()), even_odd: false };
+        let mut p = VPath { nodes: vec![VNode::curve(2.0, 10.0), VNode::curve(10.0, 2.0), VNode::curve(18.0, 10.0)], closed: false, fill: None, stroke: Some(Stroke::default()), even_odd: false, more: Vec::new(), clips: Vec::new() };
         let flat = p.flatten();
         assert!(flat.len() > 3, "auto handles must produce a subdivided curve");
         // Corner nodes give a straight polyline instead.

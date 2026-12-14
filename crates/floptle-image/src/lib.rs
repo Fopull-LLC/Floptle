@@ -28,6 +28,7 @@ pub mod io;
 pub mod palette;
 pub mod select;
 pub mod sheet;
+pub mod svg;
 pub mod tiles;
 pub mod transform;
 pub mod vector;
@@ -85,6 +86,12 @@ impl Rect {
     }
     pub fn bottom(&self) -> i32 {
         self.y + self.h as i32
+    }
+
+    /// Whether `other` lies wholly inside this rect (an empty one always does).
+    pub fn contains_rect(&self, other: Rect) -> bool {
+        other.is_empty()
+            || (other.x >= self.x && other.y >= self.y && other.right() <= self.right() && other.bottom() <= self.bottom())
     }
 
     pub fn contains(&self, x: i32, y: i32) -> bool {
