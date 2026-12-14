@@ -225,6 +225,14 @@ pub(crate) fn examine(root: &Path) -> Report {
         if name.ends_with(".palette") {
             check_palette_paths(root, path, &where_, &mut r);
         }
+        // An SVG is written by hand in a text editor, and one stray `--` in a
+        // comment makes it a file no parser takes: the sprite draws as the
+        // missing-texture squares. Said here, with the parser's reason.
+        if floptle_assets::svg::is_svg_path(path)
+            && let Some(why) = floptle_assets::texture_error(path)
+        {
+            r.error(Some(where_.clone()), format!("this picture will not load: {why}"));
+        }
         if name.ends_with(".vfx.ron") {
             r.effects += 1;
             match floptle_scene::load_vfx_effect(path) {
@@ -1737,6 +1745,29 @@ mod tests {
         let r = examine(&d);
         assert_eq!(r.errors(), 1);
         assert_eq!(r.findings[0].file.as_deref(), Some("scenes/first.ron"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// **An SVG no parser takes is named, with the reason.** A `--` inside an
+    /// XML comment is invalid, and drew as a white square with nothing said
+    /// anywhere; a good SVG beside it is not reported.
+    #[test]
+    fn an_svg_that_will_not_parse_is_named_with_the_parsers_reason() {
+        let d = temp("badsvg");
+        std::fs::write(d.join("scenes/first.ron"), scene("(name: \"Hero\")")).unwrap();
+        std::fs::create_dir_all(d.join("sprites")).unwrap();
+        let good = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>";
+        std::fs::write(d.join("sprites/good.svg"), good).unwrap();
+        std::fs::write(d.join("sprites/bad.svg"), good.replace("<rect", "<!-- cell 0 -- roll --><rect")).unwrap();
+        let r = examine(&d);
+        let bad: Vec<&Finding> = r.findings.iter().filter(|f| f.file.as_deref() == Some("sprites/bad.svg")).collect();
+        assert_eq!(bad.len(), 1, "the broken SVG was not reported once: {:?}", r.findings);
+        assert!(bad[0].message.contains("not a valid SVG"), "no parser reason: {}", bad[0].message);
+        assert!(
+            !r.findings.iter().any(|f| f.file.as_deref() == Some("sprites/good.svg")),
+            "the good SVG was reported: {:?}",
+            r.findings
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

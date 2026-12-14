@@ -4020,6 +4020,10 @@ struct Editor {
     /// Last-seen mtime per registered texture, for the hot-reload poll. This is
     /// what makes an external Aseprite save show up on the mesh.
     texture_mtime: HashMap<String, SystemTime>,
+    /// Textures already said in the Console to not load, so a broken file is
+    /// one line however many frames draw it. A path leaves when its file
+    /// changes on disk, so a second mistake is said too.
+    texture_load_warned: std::collections::HashSet<String>,
     /// When the mtime poll last ran (it stats files at most twice a second).
     texture_poll_at: Option<Instant>,
     /// When the `.aseprite` poll last ran — see `ase_sync.rs`.

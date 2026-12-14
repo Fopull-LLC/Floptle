@@ -33,6 +33,39 @@ fn decode_any(path: &Path) -> Option<Decoded> {
         .map(Decoded::Raster)
 }
 
+/// Why the picture at `path` will not load, or `None` when it loads: the
+/// read error, the SVG parser's message, or the image decoder's. What a
+/// Console line and `floptle check` say about a picture that drew as nothing.
+pub fn texture_error(path: &Path) -> Option<String> {
+    let bytes = match floptle_vfs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Some(e.to_string()),
+    };
+    if crate::svg::looks_like_svg(&bytes) {
+        return crate::svg::parse(&bytes).err().map(|e| format!("not a valid SVG: {e}"));
+    }
+    let reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+        Ok(r) => r,
+        Err(e) => return Some(e.to_string()),
+    };
+    reader.decode().err().map(|e| e.to_string())
+}
+
+/// The picture drawn in place of one that will not load: magenta and black
+/// squares, which no game means, so a broken file is seen and not mistaken
+/// for a white sprite.
+pub fn missing_texture() -> TextureData {
+    const SIDE: u32 = 16;
+    let mut pixels = Vec::with_capacity((SIDE * SIDE * 4) as usize);
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let on = ((x / 4) + (y / 4)) % 2 == 0;
+            pixels.extend_from_slice(if on { &[255, 0, 255, 255] } else { &[0, 0, 0, 255] });
+        }
+    }
+    TextureData { pixels, width: SIDE, height: SIDE }
+}
+
 /// Decode an image file to tightly-packed RGBA8. `None` on any error. An SVG
 /// is drawn at the size it was authored at.
 pub fn load_texture(path: &Path) -> Option<TextureData> {

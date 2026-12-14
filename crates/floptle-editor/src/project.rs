@@ -149,15 +149,47 @@ impl Editor {
         let max = self.gpu.as_ref()?.device.limits().max_texture_dimension_2d;
         // A warm already decoding it is waited on, never decoded again beside.
         if let Some(data) = self.adopt_warm_texture(path) {
-            return self.register_decoded_texture(path, &data?, want);
+            return match data {
+                Some(data) => self.register_decoded_texture(path, &data, want),
+                None => self.texture_will_not_load(path, want),
+            };
         }
         // The registry stays keyed by the ref as written; only the fs read resolves.
         let file = self.resolve_asset_path(path);
         let decode = floptle_core::profile::Span::new();
         self.warm.decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let data = decode_texture_file(&file, max, path)?;
+        let Some(data) = decode_texture_file(&file, max, path) else {
+            return self.texture_will_not_load(path, want);
+        };
         self.note_asset(path, "assetDecode", decode.ms());
         self.register_decoded_texture(path, &data, want)
+    }
+
+    /// A picture at `path` that did not decode. A missing file draws nothing,
+    /// as it always has (`floptle check` names it). A file that is there and
+    /// will not decode, an SVG with a stray `--` in a comment, say, is said
+    /// once in the Console with the parser's reason, and draws as the
+    /// magenta-and-black missing-texture squares rather than a plain white
+    /// sprite. It is registered under its path like any picture, so the
+    /// hot-reload poll brings the real one in once the file is fixed.
+    fn texture_will_not_load(&mut self, path: &str, want: crate::assets::TexSetting) -> Option<TexId> {
+        let file = self.resolve_asset_path(path);
+        if !floptle_vfs::is_file(&file) {
+            return None;
+        }
+        if self.texture_load_warned.insert(path.to_string()) {
+            let why = floptle_assets::texture_error(&file).unwrap_or_else(|| "it did not decode".into());
+            self.console.push(
+                floptle_script::LogLevel::Warn,
+                format!("texture \"{path}\" will not load: {why}"),
+                None,
+            );
+        }
+        let (gpu, raster) = (self.gpu.as_ref()?, self.raster.as_mut()?);
+        let id = raster.register_texture(gpu, &floptle_assets::missing_texture(), want.to_sampling());
+        self.texture_registry.insert(path.to_string(), id);
+        self.texture_registry_setting.insert(path.to_string(), want);
+        Some(id)
     }
 
     /// Put a decoded image on the GPU under `path`, with the import settings
@@ -4269,6 +4301,51 @@ pub(crate) fn decode_texture_file(file: &Path, max: u32, path: &str) -> Option<f
         data = floptle_assets::load_texture_sized(file, w, h)?;
     }
     Some(data)
+}
+
+#[cfg(test)]
+mod broken_texture_tests {
+    /// **A picture that will not decode says why, once, and is seen.** An SVG
+    /// with `--` inside a comment drew as a plain white square and nothing
+    /// said so. It is one Console line naming the file and the parser's
+    /// reason, it draws as the 16-pixel missing-texture squares, and once the
+    /// file is fixed on disk the real picture takes its place.
+    #[test]
+    fn a_broken_svg_warns_once_draws_the_missing_pattern_and_reloads_when_fixed() {
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        let dir = std::env::temp_dir().join(format!("floptle_badsvg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sprites")).unwrap();
+        let good = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>";
+        let file = dir.join("sprites/roll.svg");
+        std::fs::write(&file, good.replace("<rect", "<!-- cell 0 -- roll --><rect")).unwrap();
+        ed.project_root = dir.clone();
+        let path = "sprites/roll.svg";
+
+        let id = ed.ensure_texture(path).expect("a broken picture must still draw something");
+        assert_eq!(ed.ensure_texture(path), Some(id), "the stand-in is kept, not rebuilt each frame");
+        let size = ed.raster.as_ref().unwrap().texture_size(id);
+        assert_eq!(size, Some([16.0, 16.0]), "not the missing-texture pattern");
+        let rows: Vec<_> = ed.console.entries.iter().filter(|e| e.msg.contains(path)).collect();
+        let pushed: u32 = rows.iter().map(|e| e.count).sum();
+        assert_eq!((rows.len(), pushed), (1, 1), "said once: {:?}", rows.iter().map(|e| &e.msg).collect::<Vec<_>>());
+        assert!(rows[0].msg.contains("not a valid SVG"), "no parser reason: {}", rows[0].msg);
+
+        // Fixed on disk: the poll drops the stand-in and the real one loads.
+        // The poll is the editor's; a player does not watch its files.
+        #[cfg(feature = "editor-ui")]
+        {
+            ed.poll_texture_hot_reload();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(&file, good).unwrap();
+            ed.texture_mtime.insert(path.into(), std::time::SystemTime::UNIX_EPOCH);
+            ed.texture_poll_at = None;
+            ed.poll_texture_hot_reload();
+            let fixed = ed.ensure_texture(path).expect("the fixed picture loads");
+            assert_eq!(ed.raster.as_ref().unwrap().texture_size(fixed), Some([8.0, 8.0]), "the fix was not picked up");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]

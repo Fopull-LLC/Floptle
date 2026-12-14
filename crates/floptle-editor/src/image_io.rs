@@ -127,6 +127,7 @@ impl Editor {
         for (k, m) in stale {
             self.texture_registry.remove(&k);
             self.texture_registry_setting.remove(&k);
+            self.texture_load_warned.remove(&k);
             self.texture_mtime.insert(k.clone(), m);
             log::info!("texture {k} changed on disk — reloading");
         }
