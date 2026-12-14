@@ -69,6 +69,13 @@ impl Editor {
         if let Some(path) = cmd.open_script_pref.take() {
             self.open_script_preferred(&path);
         }
+        if let Some(kind) = cmd.edit_script_kind.take() {
+            let path = self.script_host.script_path(&self.scripts_dir(), &kind);
+            self.open_script_preferred(&path.to_string_lossy());
+        }
+        if let Some(kind) = cmd.show_script_in_assets.take() {
+            self.show_script_in_assets(&kind);
+        }
         if let Some((name, line)) = cmd.open_log_source.take() {
             self.open_source_at(&name, line);
         }

@@ -767,6 +767,12 @@ struct EditorCmd {
     open_script: Option<String>,
     /// Open a script in the user's preferred editor (in-engine or external).
     open_script_pref: Option<String>,
+    /// Open a node's script, by the name the node gives it, in the preferred
+    /// editor — found where the node finds it (nested folders, packages).
+    edit_script_kind: Option<String>,
+    /// Select a node's script file in the Assets tab (Inspector ⏵ … ⏵ Show
+    /// in Assets), by the name the node gives it.
+    show_script_in_assets: Option<String>,
     /// Open a `.flsl` in the ◈ Shaders graph tab.
     open_shader_graph: Option<String>,
     /// Focus (or open) the 🖼 Image dock tab.
@@ -1191,6 +1197,8 @@ struct EditorTabViewer<'a> {
     /// Asset browser view mode (false = tree, true = grid) + the grid's folder.
     assets_grid: &'a mut bool,
     assets_grid_dir: &'a mut PathBuf,
+    /// The Assets tab's search, type filter and pending reveal.
+    asset_browse: &'a mut crate::assets::AssetBrowse,
     /// Thumbnails of the project's images (see `asset_thumbs.rs`).
     asset_thumbs: &'a mut crate::asset_thumbs::AssetThumbs,
     /// The Inspector's material view, when one is open (`material_view.rs`).
@@ -3740,6 +3748,9 @@ struct Editor {
     assets_grid: bool,
     /// The folder the icon grid is currently showing (grid view only).
     assets_grid_dir: PathBuf,
+    /// The Assets tab's search, type filter and pending reveal.
+    #[cfg(feature = "editor-ui")]
+    asset_browse: crate::assets::AssetBrowse,
     /// Thumbnails of the project's images, for the Assets tab and swatches.
     #[cfg(feature = "editor-ui")]
     asset_thumbs: crate::asset_thumbs::AssetThumbs,

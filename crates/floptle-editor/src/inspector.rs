@@ -7927,11 +7927,15 @@ impl EditorTabViewer<'_> {
                                         ui.close();
                                     }
                                     if ui.button("🖊  Edit script").clicked() {
-                                        let p = self
-                                            .project_root
-                                            .join("scripts")
-                                            .join(format!("{}.lua", inst.kind));
-                                        cmd.open_script_pref = Some(p.to_string_lossy().to_string());
+                                        cmd.edit_script_kind = Some(inst.kind.clone());
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .button("🗀  Show in Assets")
+                                        .on_hover_text("select this script's file in the Assets tab")
+                                        .clicked()
+                                    {
+                                        cmd.show_script_in_assets = Some(inst.kind.clone());
                                         ui.close();
                                     }
                                     ui.separator();

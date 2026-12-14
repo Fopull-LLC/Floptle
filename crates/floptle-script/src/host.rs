@@ -5548,6 +5548,13 @@ impl ScriptHost {
         self.budget.limit()
     }
 
+    /// The file a node's script `name` runs from: `<scripts_dir>/<name>.lua`,
+    /// or the same under a linked package's script folder — the lookup the
+    /// scripts themselves use. The editor reads it to open or show the file.
+    pub fn script_path(&self, scripts_dir: &Path, name: &str) -> PathBuf {
+        resolve_script_path(scripts_dir, &self.extra_script_dirs, name)
+    }
+
     /// Where `http.*` may connect — see [`crate::http_policy`]. The driver
     /// sets it once, before Play: `allow_local` for the editor's own Play and
     /// nothing else. A host that is never told refuses local addresses.

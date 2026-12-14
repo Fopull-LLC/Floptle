@@ -50,7 +50,12 @@ impl<'a> EditorTabViewer<'a> {
             ui.separator();
             ui.small("Ctrl/Shift-click to multi-select · drag onto a folder to move, onto the scene to spawn, onto a picker to assign · drag a node HERE to make a prefab · right-click for New");
         });
+        self.asset_search_bar(ui);
         ui.separator();
+        if self.asset_browse.filtering() {
+            self.asset_results_ui(ui, &root);
+            return;
+        }
         if *self.assets_grid {
             self.assets_grid_ui(ui, &root);
             return;
@@ -74,6 +79,75 @@ impl<'a> EditorTabViewer<'a> {
         self.os_file_drop(ui, panel, &root, false);
         resp.context_menu(|ui| {
             self.new_asset_menu(ui, &root);
+        });
+    }
+
+    /// The search box and type filter above the Assets tab.
+    fn asset_search_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("🔍");
+            let browse = &mut *self.asset_browse;
+            ui.add(
+                egui::TextEdit::singleline(&mut browse.search)
+                    .desired_width(180.0)
+                    .hint_text("search all assets"),
+            )
+            .on_hover_text("find files anywhere in the project by name or folder: `ui button`");
+            if !browse.search.is_empty() && ui.small_button("✖").on_hover_text("clear search").clicked() {
+                browse.search.clear();
+            }
+            let type_label = match browse.kinds.len() {
+                0 => "Type: all".to_string(),
+                1 => format!("Type: {}", browse.kinds[0]),
+                n => format!("Type: {n} kinds"),
+            };
+            ui.menu_button(type_label, |ui| {
+                if ui.button("All types").clicked() {
+                    browse.kinds.clear();
+                }
+                ui.separator();
+                for &label in crate::assets::ASSET_KIND_LABELS {
+                    let mut on = browse.kinds.contains(&label);
+                    if ui.checkbox(&mut on, label).changed() {
+                        if on {
+                            browse.kinds.push(label);
+                        } else {
+                            browse.kinds.retain(|k| *k != label);
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Search results: every matching file in the project, as tiles in the
+    /// grid view or as rows (with their folder) in the tree view.
+    fn asset_results_ui(&mut self, ui: &mut egui::Ui, root: &Path) {
+        let found = crate::assets::find_assets(self.asset_tree, root, &self.asset_browse.search, &self.asset_browse.kinds);
+        ui.weak(match found.len() {
+            0 => "no assets match".to_string(),
+            1 => "1 asset".to_string(),
+            n => format!("{n} assets"),
+        });
+        let order: Vec<String> = found.iter().map(|(_, p)| p.clone()).collect();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if *self.assets_grid {
+                ui.horizontal_wrapped(|ui| {
+                    for (name, path) in &found {
+                        self.asset_file_tile(ui, name, path, &order);
+                    }
+                });
+            } else {
+                for (name, path) in &found {
+                    let dir = Path::new(path).parent().map(Path::to_path_buf);
+                    let folder = dir
+                        .as_deref()
+                        .and_then(|d| d.strip_prefix(root).ok())
+                        .map(|d| d.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    self.asset_file_row(ui, name, path, &order, dir.as_deref(), Some(&folder));
+                }
+            }
         });
     }
 
@@ -375,6 +449,7 @@ impl<'a> EditorTabViewer<'a> {
         let kind = crate::assets::asset_kind(path);
         let picture = self.tile_picture(ui, path);
         let mut resp = self.tile_frame(ui, kind, picture, name, selected);
+        self.reveal_if_asked(&resp, path);
         if let Some(from) = converted_from_label(path) {
             resp = resp.on_hover_text(from);
         }
@@ -694,9 +769,11 @@ impl<'a> EditorTabViewer<'a> {
             match entry {
                 AssetEntry::Dir(name, children) => {
                     let child_dir = dir.join(name);
-                    let header = egui::CollapsingHeader::new(format!("🗀 {name}"))
-                        .id_salt(name)
-                        .show(ui, |ui| {
+                    let mut header = egui::CollapsingHeader::new(format!("🗀 {name}")).id_salt(name);
+                    if self.reveal_is_under(&child_dir) {
+                        header = header.open(Some(true));
+                    }
+                    let header = header.show(ui, |ui| {
                             self.asset_node_ui(ui, children, &child_dir);
                         });
                     // Drop a dragged asset (or the selection) here to move it in,
@@ -724,49 +801,63 @@ impl<'a> EditorTabViewer<'a> {
                     if crate::model_convert::converted_model_of(path).is_some() {
                         continue;
                     }
-                    // Every asset drags (scene spawn for models/scripts/prefabs;
-                    // picker-fill for textures/audio/clips/…).
-                    let selected = self.asset_is_selected(path);
-                    let (icon, color) = asset_kind_icon(path);
-                    let grip = "¦";
-                    // A single widget that senses both click and drag. (The old
-                    // dnd_drag_source layered a drag-sense interaction over the label,
-                    // and the drag sense swallowed double-clicks — so a script could
-                    // only be dragged, never opened.) One click_and_drag widget lets
-                    // egui tell a tap from a drag cleanly: tap ⏵ select / double-tap
-                    // ⏵ open; press-and-move ⏵ drag a payload onto the scene or a node.
-                    // The kind's glyph in the kind's colour, as on the grid's tiles.
-                    let font = egui::TextStyle::Body.resolve(ui.style());
-                    let name_color = if selected {
-                        ui.visuals().selection.stroke.color
-                    } else {
-                        ui.visuals().text_color()
-                    };
-                    let mut text = egui::text::LayoutJob::default();
-                    let fmt = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
-                    text.append(&format!("{grip} "), 0.0, fmt(ui.visuals().weak_text_color()));
-                    text.append(&format!("{icon} "), 0.0, fmt(color));
-                    text.append(name, 0.0, fmt(name_color));
-                    if let Some(from) = converted_from_label(path) {
-                        text.append(&format!("  {from}"), 0.0, fmt(ui.visuals().weak_text_color()));
-                    }
-                    let resp = ui.add(
-                        egui::Label::new(text)
-                            .selectable(false)
-                            .sense(egui::Sense::click_and_drag()),
-                    );
-                    resp.dnd_set_drag_payload(AssetPayload { path: path.clone() });
-                    if resp.clicked() {
-                        self.asset_click(ui, path, &order);
-                    }
-                    if resp.double_clicked() {
-                        self.asset_open(&path.clone());
-                    }
-                    let path = path.clone();
-                    resp.context_menu(|ui| self.asset_file_menu(ui, &path, Some(dir)));
+                    self.asset_file_row(ui, name, path, &order, Some(dir), None);
                 }
             }
         }
+    }
+
+    /// One file row of the tree (and of tree-view search results, which add
+    /// the file's `folder`): select, open, drag and the file menu.
+    fn asset_file_row(&mut self, ui: &mut egui::Ui, name: &str, path: &str, order: &[String], dir: Option<&Path>, folder: Option<&str>) {
+        // Every asset drags (scene spawn for models/scripts/prefabs;
+        // picker-fill for textures/audio/clips/…).
+        let selected = self.asset_is_selected(path);
+        let (icon, color) = asset_kind_icon(path);
+        let grip = "¦";
+        // A single widget that senses both click and drag. (The old
+        // dnd_drag_source layered a drag-sense interaction over the label,
+        // and the drag sense swallowed double-clicks — so a script could
+        // only be dragged, never opened.) One click_and_drag widget lets
+        // egui tell a tap from a drag cleanly: tap ⏵ select / double-tap
+        // ⏵ open; press-and-move ⏵ drag a payload onto the scene or a node.
+        // The kind's glyph in the kind's colour, as on the grid's tiles.
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let name_color = if selected { ui.visuals().selection.stroke.color } else { ui.visuals().text_color() };
+        let mut text = egui::text::LayoutJob::default();
+        let fmt = |color| egui::TextFormat { font_id: font.clone(), color, ..Default::default() };
+        text.append(&format!("{grip} "), 0.0, fmt(ui.visuals().weak_text_color()));
+        text.append(&format!("{icon} "), 0.0, fmt(color));
+        text.append(name, 0.0, fmt(name_color));
+        if let Some(folder) = folder.filter(|f| !f.is_empty()) {
+            text.append(&format!("  {folder}"), 0.0, fmt(ui.visuals().weak_text_color()));
+        }
+        if let Some(from) = converted_from_label(path) {
+            text.append(&format!("  {from}"), 0.0, fmt(ui.visuals().weak_text_color()));
+        }
+        let resp = ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click_and_drag()));
+        self.reveal_if_asked(&resp, path);
+        resp.dnd_set_drag_payload(AssetPayload { path: path.to_string() });
+        if resp.clicked() {
+            self.asset_click(ui, path, order);
+        }
+        if resp.double_clicked() {
+            self.asset_open(path);
+        }
+        resp.context_menu(|ui| self.asset_file_menu(ui, path, dir));
+    }
+
+    /// Scroll to `path`'s row or tile when Show in Assets asked for it.
+    pub(crate) fn reveal_if_asked(&mut self, resp: &egui::Response, path: &str) {
+        if self.asset_browse.reveal.as_deref() == Some(path) {
+            resp.scroll_to_me(Some(egui::Align::Center));
+            self.asset_browse.reveal = None;
+        }
+    }
+
+    /// Is a pending reveal inside `dir`? Its folders open so the row is drawn.
+    fn reveal_is_under(&self, dir: &Path) -> bool {
+        self.asset_browse.reveal.as_deref().is_some_and(|r| Path::new(r).starts_with(dir))
     }
 
     /// Draw the selected asset's preview: a spinning model/material render (drag to

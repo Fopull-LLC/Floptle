@@ -1595,6 +1595,7 @@ impl Editor {
             terrain_fine_paint,
             assets_grid: &mut self.assets_grid,
             assets_grid_dir: &mut self.assets_grid_dir,
+            asset_browse: &mut self.asset_browse,
             asset_thumbs: &mut self.asset_thumbs,
             material_view: &mut self.material_view,
             project_root,

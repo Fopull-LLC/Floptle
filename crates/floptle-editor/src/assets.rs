@@ -843,3 +843,122 @@ mod name_tests {
         assert_eq!(sanitize_asset_name("!!!"), "untitled");
     }
 }
+
+/// The Assets tab's search and type filter, and a file it has been asked to
+/// show (Inspector ⏵ script … ⏵ Show in Assets).
+#[cfg(feature = "editor-ui")]
+#[derive(Default)]
+pub(crate) struct AssetBrowse {
+    pub(crate) search: String,
+    /// The kinds shown, by [`AssetKind::label`]; empty shows every kind.
+    pub(crate) kinds: Vec<&'static str>,
+    /// A file to scroll to and open the folders above, once.
+    pub(crate) reveal: Option<String>,
+}
+
+#[cfg(feature = "editor-ui")]
+impl AssetBrowse {
+    /// Is the tab showing search results rather than the folders?
+    pub(crate) fn filtering(&self) -> bool {
+        !self.search.trim().is_empty() || !self.kinds.is_empty()
+    }
+}
+
+/// The tree's own path string for the file at `path`, if the tree holds it
+/// (compared as paths, so `a/./b` and `a/b` agree).
+#[cfg(feature = "editor-ui")]
+pub(crate) fn asset_in_tree(tree: &[AssetEntry], path: &Path) -> Option<String> {
+    let want: PathBuf = path.components().collect();
+    tree.iter().find_map(|e| match e {
+        AssetEntry::Dir(_, kids) => asset_in_tree(kids, path),
+        AssetEntry::File { path: p, .. } => (Path::new(p).components().collect::<PathBuf>() == want).then(|| p.clone()),
+    })
+}
+
+/// Every kind the type filter offers, in the order it lists them: the labels
+/// [`asset_kind`] gives.
+#[cfg(feature = "editor-ui")]
+pub(crate) const ASSET_KIND_LABELS: &[&str] = &[
+    "scene", "prefab", "script", "model", "texture", "image", "aseprite", "material", "shader", "audio", "font",
+    "animation", "sprite anim", "controller", "effect", "level", "map", "data", "doc", "file",
+];
+
+/// The files under `tree` whose path below `root` holds every word of `query`
+/// (any case; a word may be a folder: `ui button`), and whose kind is in
+/// `kinds` (empty: any). Names that start with the first word come first,
+/// then by name. Sources shown as their converted model are left out, as the
+/// folders leave them out.
+#[cfg(feature = "editor-ui")]
+pub(crate) fn find_assets(tree: &[AssetEntry], root: &Path, query: &str, kinds: &[&str]) -> Vec<(String, String)> {
+    let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    let mut out = Vec::new();
+    fn walk(entries: &[AssetEntry], root: &Path, words: &[String], kinds: &[&str], out: &mut Vec<(String, String)>) {
+        for e in entries {
+            match e {
+                AssetEntry::Dir(_, kids) => walk(kids, root, words, kinds, out),
+                AssetEntry::File { name, path } => {
+                    if crate::model_convert::converted_model_of(path).is_some() {
+                        continue;
+                    }
+                    if !kinds.is_empty() && !kinds.contains(&asset_kind(path).label) {
+                        continue;
+                    }
+                    let rel = Path::new(path).strip_prefix(root).map_or_else(|_| path.clone(), |p| p.to_string_lossy().replace('\\', "/"));
+                    let rel = rel.to_lowercase();
+                    if words.iter().all(|w| rel.contains(w.as_str())) {
+                        out.push((name.clone(), path.clone()));
+                    }
+                }
+            }
+        }
+    }
+    walk(tree, root, &words, kinds, &mut out);
+    let first = words.first().cloned().unwrap_or_default();
+    out.sort_by_cached_key(|(name, _)| {
+        let n = name.to_lowercase();
+        (first.is_empty() || !n.starts_with(&first), n)
+    });
+    out
+}
+
+#[cfg(all(test, feature = "editor-ui"))]
+mod find_tests {
+    use super::*;
+
+    fn file(root: &Path, rel: &str) -> AssetEntry {
+        let name = rel.rsplit('/').next().unwrap().to_string();
+        AssetEntry::File { name, path: root.join(rel).to_string_lossy().to_string() }
+    }
+
+    /// **The search finds files anywhere in the project by name or folder,
+    /// and the type filter narrows it.**
+    #[test]
+    fn search_finds_by_name_or_folder_and_filters_by_kind() {
+        let root = Path::new("/p");
+        let tree = vec![
+            AssetEntry::Dir(
+                "scripts".into(),
+                vec![file(root, "scripts/player.lua"), AssetEntry::Dir("ui".into(), vec![file(root, "scripts/ui/button.lua")])],
+            ),
+            AssetEntry::Dir(
+                "textures".into(),
+                vec![file(root, "textures/player.png"), AssetEntry::Dir("ui".into(), vec![file(root, "textures/ui/button.png")])],
+            ),
+            file(root, "readme.md"),
+        ];
+        let names = |v: Vec<(String, String)>| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+        assert_eq!(names(find_assets(&tree, root, "PLAYER", &[])), ["player.lua", "player.png"]);
+        assert_eq!(names(find_assets(&tree, root, "ui button", &[])), ["button.lua", "button.png"]);
+        assert_eq!(names(find_assets(&tree, root, "player", &["texture"])), ["player.png"]);
+        assert_eq!(names(find_assets(&tree, root, "", &["script"])), ["button.lua", "player.lua"]);
+        // A name that starts with the word comes before one that only holds it.
+        assert_eq!(names(find_assets(&tree, root, "read", &[])), ["readme.md"]);
+        assert!(find_assets(&tree, root, "nothing-like-this", &[]).is_empty());
+        // Show in Assets finds the tree's own entry for a resolved path.
+        assert_eq!(asset_in_tree(&tree, &root.join("scripts/./ui/button.lua")), Some("/p/scripts/ui/button.lua".into()));
+        assert_eq!(asset_in_tree(&tree, &root.join("scripts/missing.lua")), None);
+        for label in ASSET_KIND_LABELS {
+            assert!(ASSET_KIND_LABELS.iter().filter(|l| *l == label).count() == 1, "{label} listed twice");
+        }
+    }
+}

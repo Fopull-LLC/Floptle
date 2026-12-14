@@ -70,6 +70,35 @@ impl Editor {
         }
     }
 
+    /// Select a node's script file in the Assets tab: the tab comes to the
+    /// front, the grid opens its folder, the tree opens the folders above it,
+    /// and either scrolls to it. A script that lives outside the project's
+    /// assets (a linked package's) says where it is instead.
+    #[cfg(feature = "editor-ui")]
+    pub(crate) fn show_script_in_assets(&mut self, kind: &str) {
+        let path = self.script_host.script_path(&self.scripts_dir(), kind);
+        let Some(found) = crate::assets::asset_in_tree(&self.asset_tree, &path) else {
+            let msg = if floptle_vfs::exists(&path) {
+                format!("{kind} is not in this project's assets: it runs from {}", path.display())
+            } else {
+                format!("no script file for {kind}: looked for {}", path.display())
+            };
+            self.console.push(floptle_script::LogLevel::Warn, msg, None);
+            return;
+        };
+        if let Some(dir) = Path::new(&found).parent() {
+            self.assets_grid_dir = dir.to_path_buf();
+        }
+        self.selected_asset = Some(found.clone());
+        self.asset_selection = vec![found.clone()];
+        self.asset_browse.search.clear();
+        self.asset_browse.kinds.clear();
+        self.asset_browse.reveal = Some(found);
+        if let Some(dock) = self.dock_state.as_mut() {
+            crate::dock::focus(dock, crate::dock::EditorTab::Assets);
+        }
+    }
+
     /// Open a script by its chunk `name` (as captured in a Console line) at `line`,
     /// in the preferred editor — the Console's double-click-to-source.
     #[cfg(feature = "editor-ui")]
