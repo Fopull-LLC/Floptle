@@ -9,6 +9,12 @@
 //!   hole traces back through the hole into more of itself and goes dark: the
 //!   streaks a low sun drew across painted ground. Set `others`, the ground stays
 //!   lit, and the background beyond it is still in its shadow.
+//! * **tuft** — a thin tuft of grass on a later layer, drawn over the top
+//!   edge of painted ground set to `others`, under a sun from the upper left.
+//!   The tuft's trace leaves it sideways into the ground it stands on, which
+//!   used to shade its lower half; it is now lit like the ground, while the
+//!   background beyond the ground stays in the ground's shadow — and so it is
+//!   with a pebble between the tuft and the ground.
 //! * **curtain** — the same square at 30% alpha. With the project's
 //!   translucent shadows on it lets 70% of the sun through; off, it stops it
 //!   all, as every caster did before the setting. A 3% helper shape never
@@ -130,6 +136,69 @@ fn main() {
     assert!(on_in < oth_in - 0.15, "`on` shades its own art past a hole: {on_in:.3} vs others {oth_in:.3}");
     assert!(oth_behind < oth_before - 0.15, "`others` still shadows the layer behind it: {oth_behind:.3} vs {oth_before:.3}");
     assert!((on_behind - oth_behind).abs() < 0.01, "and as darkly as `on`: {on_behind:.3} vs {oth_behind:.3}");
+
+    // ---- tuft ----
+    // Ground x -3..3, y -4..0, and a tuft x 0..0.5, y -1.5..0.5 in front of
+    // its top edge. The sun travels down and to the right.
+    const FRONT: u32 = 4;
+    const PEBBLE: u32 = 3;
+    let solid_ground = mesh::tilemap(1, 1, 1.0, 1, 1, [0.0, 0.0], &[0]);
+    let slab = raster.register(&gpu, &solid_ground, None);
+    let slab_raw = instance_of_mat(
+        Mat4::from_scale_rotation_translation(Vec3::new(6.0, 4.0, 1.0), Quat::IDENTITY, Vec3::new(0.0, -2.0, 0.1)),
+        &mat,
+    );
+    let tuft_raw = instance_of_mat(
+        Mat4::from_scale_rotation_translation(Vec3::new(0.5, 2.0, 1.0), Quat::IDENTITY, Vec3::new(0.25, -0.5, 0.2)),
+        &mat,
+    );
+    let mut slant = sun;
+    slant.aim[0] = [std::f32::consts::FRAC_1_SQRT_2, -std::f32::consts::FRAC_1_SQRT_2, -1.0, -1.0];
+    slant.mask[0] = [(1 << BACK) | (1 << LEVEL) | (1 << FRONT), 0, 0, 0];
+    // A pebble on a layer between, under the tuft's foot: the ground is then
+    // two surfaces down, and the tuft still stands on it.
+    let pebble_raw = instance_of_mat(
+        Mat4::from_scale_rotation_translation(Vec3::new(1.0, 0.6, 1.0), Quat::IDENTITY, Vec3::new(0.25, -1.2, 0.15)),
+        &mat,
+    );
+    slant.mask[0][0] |= 1 << PEBBLE;
+    let mut tuft = Vec::new();
+    for (name, casts, pebble) in [
+        ("ground-open", Casts2d::No, false),
+        ("ground-others", Casts2d::OntoOthers, false),
+        ("ground-others-pebble", Casts2d::OntoOthers, true),
+    ] {
+        let mut flat = vec![
+            (floor, Some::<TexId>(tex), Light2dInstance::from_raster(&raw, BACK, false)),
+            (slab, Some::<TexId>(tex), Light2dInstance::from_raster(&slab_raw, LEVEL, casts)),
+            (slab, Some::<TexId>(tex), Light2dInstance::from_raster(&tuft_raw, FRONT, false)),
+        ];
+        if pebble {
+            flat.push((slab, Some::<TexId>(tex), Light2dInstance::from_raster(&pebble_raw, PEBBLE, false)));
+        }
+        let px = shot(&gpu, &mut raster, S, view_proj, floor, tex, &raw, &flat, Some(&slant));
+        save_png(&px, S, &format!("{dir}/light2d_tuft_{name}.png"));
+        let at = |wx, wy| {
+            let (x, y) = px_of(wx, wy);
+            luma(&px, S, x, y)
+        };
+        let (low, high, behind, ground) = (at(0.25, -1.2), at(0.25, 0.3), at(4.5, -2.5), at(-1.5, -2.0));
+        println!("tuft, {name}: tuft over the ground {low:.3}, above it {high:.3}, background behind {behind:.3}, ground {ground:.3}");
+        tuft.push((low, high, behind, ground));
+    }
+    let ((open_low, open_high, open_behind, _), (low, high, behind, ground)) = (tuft[0], tuft[1]);
+    let stacked = tuft[2].0;
+    assert!(
+        (stacked - open_low).abs() < 0.01,
+        "a tuft over a pebble over `others` ground still stands on the ground: {stacked:.3} vs {open_low:.3}"
+    );
+    assert!(
+        (low - open_low).abs() < 0.01,
+        "a tuft drawn over `others` ground is lit like it, not shaded by it: {low:.3} vs {open_low:.3} with the ground not casting"
+    );
+    assert!((high - open_high).abs() < 0.01, "…and so is the part above the ground: {high:.3} vs {open_high:.3}");
+    assert!((ground - low).abs() < 0.02, "the ground itself is lit as brightly as the tuft: {ground:.3} vs {low:.3}");
+    assert!(behind < open_behind - 0.15, "the background beyond the ground is still in its shadow: {behind:.3} vs {open_behind:.3}");
 
     // ---- curtain ----
     let tinted = |a: u8| -> Vec<u8> { (0..n * n).flat_map(|_| [150u8, 150, 150, a]).collect() };

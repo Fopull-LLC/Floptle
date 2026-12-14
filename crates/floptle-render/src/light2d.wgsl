@@ -177,6 +177,17 @@ fn fs_fill_back(in: FillOut) -> GBuffer {
     return g;
 }
 
+/// Where the `others` casters are: each pixel the latest-layer `others` caster
+/// drawn there, whatever is in front of it, through a `Max` blend.
+@fragment
+fn fs_others(in: FillOut) -> @location(0) vec4<f32> {
+    let g = fill(in);
+    if (!is_others(in.info.y) || g.albedo.a < 0.0) {
+        discard;
+    }
+    return vec4<f32>((clamp(in.info.x, 0.0, 63.0) + 1.0) / 64.0, 0.0, 0.0, 0.0);
+}
+
 /// What a surface writes into the G-buffer at one pixel.
 fn fill(in: FillOut) -> GBuffer {
     var tex = textureSample(albedo_tex, albedo_samp, in.uv);
@@ -303,6 +314,9 @@ struct Lights {
 @group(1) @binding(3) var b_albedo: texture_2d<f32>;
 @group(1) @binding(4) var b_surface: texture_2d<f32>;
 @group(1) @binding(5) var b_depth: texture_2d<f32>;
+// The `others` caster under each pixel, at any depth: (rank + 1) / 64 of the
+// latest layer's, 0 for none (`fs_others`).
+@group(1) @binding(6) var g_others: texture_2d<f32>;
 // Which sorting ranks have a caster anywhere in each BLOCK × BLOCK square of
 // the frame, as a 64-bit set — written by `fs_casters` from `g_surface`, read
 // by the march to step over whole squares nothing in can stop the light.
@@ -658,6 +672,11 @@ fn art_alpha(a: f32) -> f32 {
     return select(abs(a), a - 2.0, a > 1.5);
 }
 
+/// `shadow_2d: others`, as the G-buffer's surface alpha stores it: a half.
+fn is_others(a: f32) -> bool {
+    return a > 0.375 && a < 0.625;
+}
+
 /// The ranks with any caster in this frame, stamped by `light2d_pass`.
 fn frame_casters() -> vec2<u32> {
     return L.casters.xy;
@@ -677,7 +696,20 @@ fn shade(in: FullOut) -> Delta {
     }
     let surf = textureLoad(g_surface, px, 0);
     let depth = textureLoad(g_depth, px, 0).x;
-    let acc = light_on(in.clip.xy, in.uv, surf, depth, false);
+    let back_surf = textureLoad(b_surface, px, 0);
+    // Standing on an `others` caster: a tuft of grass drawn over painted
+    // ground, a sign on a wall. The surface's trace starts inside that
+    // caster's body, hidden behind it however many layers down, and leaves
+    // through it — so it passes through that caster's layer exactly as the
+    // caster itself does, and is lit like the ground it stands on. Whatever
+    // lies behind the ground is still in its shadow: the ground covers it, so
+    // it is never the surface in front here.
+    var under = vec2<u32>(0u);
+    let others = u32(round(textureLoad(g_others, px, 0).r * 64.0));
+    if (others > 0u) {
+        under = rank_bit(others - 1u);
+    }
+    let acc = light_on(in.clip.xy, in.uv, surf, depth, under, false);
     // Premultiplied by the surface's own alpha, because that is exactly the
     // share of this pixel the raster pass gave it.
     var rgb = alb.rgb * cov * (acc - vec3<f32>(1.0));
@@ -693,7 +725,7 @@ fn shade(in: FullOut) -> Delta {
             // Its shadow trace starts under the front surface, which hangs in
             // front of it rather than between it and the light: when that
             // casts, the trace leaves it first, as a caster leaves its own body.
-            let bacc = light_on(in.clip.xy, in.uv, textureLoad(b_surface, px, 0), textureLoad(b_depth, px, 0).x, surf.a > 0.25);
+            let bacc = light_on(in.clip.xy, in.uv, back_surf, textureLoad(b_depth, px, 0).x, vec2<u32>(0u), surf.a > 0.25);
             rgb = rgb + back.rgb * back_cov * (1.0 - cov) * (bacc - vec3<f32>(1.0));
         }
     }
@@ -704,9 +736,10 @@ fn shade(in: FullOut) -> Delta {
 
 /// The light a G-buffer surface ends up under — the base light plus every 2D
 /// light that reaches its layer and is not stopped on the way — at screen
-/// pixel `px` (`uv` the same point in 0..1). `inside` says its trace starts
-/// inside a caster it is not, to be left first.
-fn light_on(px: vec2<f32>, uv: vec2<f32>, surf: vec4<f32>, depth: f32, inside: bool) -> vec3<f32> {
+/// pixel `px` (`uv` the same point in 0..1). `under` is a set of ranks whose
+/// casters it passes through besides its own layer's when it casts `others`;
+/// `inside` that its trace starts inside a caster it is not, to be left first.
+fn light_on(px: vec2<f32>, uv: vec2<f32>, surf: vec4<f32>, depth: f32, under: vec2<u32>, inside: bool) -> vec3<f32> {
     let rank = u32(round(surf.r * 63.0));
 
     // Put the pixel back in the world so distance to a light means something.
@@ -730,9 +763,9 @@ fn light_on(px: vec2<f32>, uv: vec2<f32>, surf: vec4<f32>, depth: f32, inside: b
     let n = min(u32(L.count.x), 16u);
     let self_casts = surf.a > 0.25 || inside;
     // `shadow_2d: others`, stored as a half: nothing on this layer shades it.
-    var ignore = vec2<u32>(0u);
-    if (surf.a > 0.375 && surf.a < 0.625) {
-        ignore = rank_bit(rank);
+    var ignore = under;
+    if (is_others(surf.a)) {
+        ignore = ignore | rank_bit(rank);
     }
     for (var i = 0u; i < n; i = i + 1u) {
         // A light that does not reach this pixel's sorting layer contributes

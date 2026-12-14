@@ -6500,6 +6500,39 @@ impl Raster {
             }
             counts.add(&b.n);
         }
+        // Where the `others` casters lie, at any depth: a surface drawn over
+        // one passes through it. Cleared every frame, drawn only when there is
+        // one.
+        {
+            let Some(others) = self.light2d.others() else { return };
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("light2d-others"),
+                color_attachments: &[attach(others)],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if raws.iter().any(|i| !i.is_occluder() && i.casts_others()) {
+                rp.set_viewport(0.0, 0.0, size.0.max(1) as f32, size.1.max(1) as f32, 0.0, 1.0);
+                let mut b = Bound::new(self.elide_state);
+                b.group(&mut rp, 0, &self.light2d.fill_bind);
+                b.vertex(&mut rp, 1, self.light2d.instance_buffer());
+                b.pipeline(&mut rp, &self.light2d.others_pipeline);
+                for &(mesh_idx, tex_key, start, count) in &buckets {
+                    if !raws[start as usize..(start + count) as usize].iter().any(|i| i.casts_others()) {
+                        continue;
+                    }
+                    let mesh = &self.meshes[mesh_idx];
+                    let bind = tex_key
+                        .and_then(|t| self.textures.get(t as usize))
+                        .map(|t| &t.bind)
+                        .unwrap_or(&mesh.tex_bind);
+                    b.mesh(&mut rp, &mesh.gpu_mesh, bind, start, count);
+                }
+                counts.add(&b.n);
+            }
+        }
         // The caster map, once for the frame: which layers cast in each square,
         // so the shadow march can step over open air a square at a time. Only
         // when something casts — otherwise no march reads it.
