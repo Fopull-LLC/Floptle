@@ -1,5 +1,9 @@
 ## Just shipped
 
+**v0.121.0-rc2 — "Cloud Cover"** (beta). The Linux build starts again on
+Ubuntu 24.04, 22.04 and Debian 12, and an input context a script pushed ends
+with the scene that pushed it.
+
 **v0.121.0-rc1 — "Cloud Cover"** (beta). Planets and flat worlds can wear
 real clouds you can fly through. 2D games gain a ready-made platformer
 character, camera sections with transitions between rooms, sharp SVG
