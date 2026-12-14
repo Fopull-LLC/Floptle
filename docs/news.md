@@ -1,5 +1,10 @@
 ## Just shipped
 
+**v0.121.0-rc4 — "Cloud Cover"** (beta). A 2D sun's shadows cost about
+what a lamp's do, soft edges lose their rims, sunlight falls through
+windows in 2D, script shapes can wear a material, and a picture that will
+not load says why.
+
 **v0.121.0-rc3 — "Cloud Cover"** (beta). Vector drawings in the Image tab
 stay sharp at any zoom and save as SVG, render targets can start
 transparent, script quads and triangles can glow and tile, and headless
