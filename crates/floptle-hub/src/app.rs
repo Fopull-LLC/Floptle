@@ -273,6 +273,9 @@ pub struct HubApp {
     examples_optional: bool,
     add_path: String,
     proc: Option<ProcJob>,
+    /// Editors launched from here whose project is still opening, by project
+    /// folder: their Open button reads "Opening…" and does nothing until then.
+    opening: Vec<(std::path::PathBuf, launch::Launched)>,
     toast: Option<(String, bool)>,
     /// Toast auto-expiry: the message shown last frame + the time it first appeared, so a
     /// new toast resets the timer without threading a clock through every set-site.
@@ -388,6 +391,7 @@ impl HubApp {
             examples_optional: false,
             add_path: String::new(),
             proc: None,
+            opening: Vec::new(),
             toast: None,
             toast_seen: None,
             support_note: None,
@@ -1269,13 +1273,30 @@ impl HubApp {
         self.proc = Some(ProcJob { rx, label });
     }
 
+    /// The editors still opening: one that has opened stops greying its
+    /// button, and one that closed first says why.
+    fn poll_opening(&mut self) {
+        let mut failed = None;
+        self.opening.retain_mut(|(_, l)| match l.poll() {
+            launch::OpenState::Opening => true,
+            launch::OpenState::Opened => false,
+            launch::OpenState::Failed(why) => {
+                failed = Some(why);
+                false
+            }
+        });
+        if let Some(why) = failed {
+            self.toast = Some((why, true));
+        }
+    }
+
     fn launch_project(&mut self, idx: usize) {
         let Some(project) = self.config.projects.get(idx).cloned() else { return };
         let install = self.install_for(project.engine_version.as_deref()).cloned();
         match install {
             Some(install) => match launch::launch(&install, &project, &self.paths.logs_dir()) {
-                Ok(()) => {
-                    self.toast = Some((format!("launched {}", project.name), false));
+                Ok(launched) => {
+                    self.opening.push((project.path.clone(), launched));
                     self.config.mark_opened(&project.path, now_iso8601());
                     self.save();
                 }
@@ -1382,6 +1403,7 @@ impl eframe::App for HubApp {
             self.toast_seen = None;
             self.support_note = None;
         }
+        self.poll_opening();
         // Work in the background is polled on a tick, never at full rate: an
         // unthrottled repaint spins a core, and a Hub that had launched an
         // editor, or was still waiting on the version list, sat at 80-100% of
@@ -1390,6 +1412,7 @@ impl eframe::App for HubApp {
         if self.job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else if self.proc.is_some()
+            || !self.opening.is_empty()
             || matches!(self.manifest, ManifestState::Loading(_))
             || self.auth_job.is_some()
             || self.toast.is_some()
@@ -1917,10 +1940,14 @@ impl HubApp {
                             {
                                 reveal_idx = Some(idx);
                             }
-                            if ui
-                                .add_enabled(p.exists(), egui::Button::new(format!("{} Open", ico::OPEN)).min_size(egui::vec2(84.0, 0.0)))
-                                .clicked()
-                            {
+                            // Greyed, and saying so, from the click until the editor
+                            // has the project open: a launch takes seconds, and a
+                            // button that looks unpressed gets pressed again.
+                            let opening = self.opening.iter().any(|(path, _)| *path == p.path);
+                            let label = if opening { format!("{} Opening…", ico::OPEN) } else { format!("{} Open", ico::OPEN) };
+                            let open = ui.add_enabled(p.exists() && !opening, egui::Button::new(label).min_size(egui::vec2(84.0, 0.0)));
+                            let open = if opening { open.on_disabled_hover_text("the editor is opening this project") } else { open };
+                            if open.clicked() {
                                 launch_idx = Some(idx);
                             }
                             if let Some(target) = &upgrades[idx]

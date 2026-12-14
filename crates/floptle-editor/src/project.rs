@@ -1993,115 +1993,168 @@ impl Editor {
         self.adopt_package_dirs(&report.loaded);
     }
 
-    /// Switch the editor to the project rooted at `root`, reloading everything.
+    /// Switch the editor to the project rooted at `root`, reloading everything,
+    /// before returning. The steps are [`Editor::open_project_steps`]; the
+    /// window's File ⏵ Open runs the same ones a frame at a time instead —
+    /// see `opening`.
     pub(crate) fn open_project(&mut self, root: PathBuf) {
-        self.reset_anim_bindings();
-        self.project_root = root;
-        reset_refused_refs();
-        self.seed_project_dirs();
-        // The project's settings, and an older project brought up to this
-        // engine, before anything in it is loaded: an upgrade rewrites scenes
-        // and the project's own settings, and a scene already in memory would
-        // save its old values back over the upgraded file.
-        self.project = self.read_project_config();
-        self.upgrade_older_project();
-        let (path, doc) = self.load_active_scene();
-        self.set_scene_file(&path);
-        self.world = World::new();
-        floptle_scene::spawn_into(&doc, &mut self.world);
-        self.report_scene_wiring(&doc);
-        self.adopt_terrain();
-        self.adopt_tilesets();
-        // Maps first: a blockout node's paint is keyed to its triangulation,
-        // and the triangulation comes out of the map store — loading paint
-        // before the geometry it belongs to would find nothing to attach to
-        // and quietly drop it.
-        self.adopt_maps();
-        self.adopt_paint();
-        self.adopt_tex_paint();
-        // **The bakes, exactly as opening a scene loads them.** Opening a
-        // project restores its active scene, which makes this a scene load in
-        // every way that matters — and it was the one scene load that skipped
-        // these two. So the navmesh and the baked GI came back empty every time
-        // the editor started or a project was switched to, and the only symptom
-        // was a level with no bake in it: no navmesh overlay, no bounce light,
-        // nothing said. Both files were sitting right there beside the scene.
-        // The reasonable conclusion is that baking does not stick, and the
-        // reasonable response is to bake again, every single session.
-        self.adopt_scene_bakes();
-        self.apply_script_vec3_mode();
-        // The action map belongs to the project, so it reloads with it —
-        // otherwise the new project's scripts would resolve against the old
-        // project's actions.
-        self.load_input_map();
-        // The UI style sheets and tokens, for the same reason. The windowed
-        // frame polls for them, but `shot` and `run` never run that frame, so
-        // a headless picture showed every menu unstyled and a broken sheet
-        // said nothing. Cleared first: a sheet that fails to parse keeps the
-        // last one that loaded, and that must not be the last project's.
-        self.ui_styles = Default::default();
-        self.ui_tokens = Default::default();
-        self.reload_ui_styles();
-        self.migrate_legacy_post(&doc);
-        self.check_autosave(); // offer crash recovery if an autosave is newer
-        self.warn_about_shadowed_scenes();
-        self.materials = self.load_materials();
-        // Materials that follow a project material wear its current look.
-        self.sync_linked_materials();
-        // Packages last: an extension's first line may read the project's
-        // settings, its scenes or its assets, and all of those have to be
-        // loaded before it does.
-        self.load_packages();
-        // Re-scan the animation + particle registries against the new project
-        // root. Without this they kept pointing at whatever was scanned at editor
-        // startup (e.g. the workspace's `assets/`), so opening another project
-        // found none of its controllers or effects: characters T-posed (the
-        // controller key never resolved) and every spawnEffect / plume silently
-        // no-op'd (the effect key never resolved). Project-scoped assets must
-        // follow the project. (Meshes below + flsl materials each frame already
-        // resolve against project_root; these two registries were the gap.)
-        self.anim.rescan(&self.project_root);
-        self.vfx.rescan(&self.project_root);
-        self.asset_tree = build_assets(&self.project_root);
-        self.load_texture_settings();
-        self.texture_registry.clear();
-        self.texture_registry_setting.clear();
-        // Shader pipelines/bindings live in the (kept) raster pass but their
-        // TexIds and paths belong to the old project — recompile fresh.
-        self.clear_flsl_state();
-        self.selection.clear();
-        self.selected_asset = None;
-        #[cfg(feature = "editor-ui")]
-        {
-            self.ide = IdeState::default();
-        }
-        self.history = History::default();
-        self.playing = false;
-        self.paused = false;
-        // A different project's models live behind the same path strings, so drop the
-        // old GPU-mesh cache before re-importing (else import_model early-returns).
-        self.mesh_registry.clear();
-        self.model_files.clear();
-        self.paint_meshes.clear(); // stale CPU geometry would paint the wrong vertices
-        self.mesh_wire_cache.clear(); // keep the collider-wire cache in lockstep
-        // Re-register any meshes the new scene references.
-        let mesh_paths: Vec<String> = self
-            .world
+        self.begin_open_project(root);
+        self.finish_opening();
+    }
+
+    /// Start opening the project at `root`. Each call to `step_opening` runs
+    /// one more step; the window draws a progress window between them.
+    pub(crate) fn begin_open_project(&mut self, root: PathBuf) {
+        let steps = Self::open_project_steps(root.clone());
+        self.opening = Some(crate::opening::Opening::new(&root, steps));
+    }
+
+    /// Opening another project, in order. One list for the staged open and
+    /// the immediate one, so they cannot load different things.
+    fn open_project_steps(root: PathBuf) -> Vec<crate::opening::Step> {
+        use crate::opening::Step;
+        vec![
+            Step::new("Reading project settings", 1.0, move |ed, _| {
+                ed.reset_anim_bindings();
+                ed.project_root = root;
+                reset_refused_refs();
+                ed.seed_project_dirs();
+                // The project's settings, and an older project brought up to this
+                // engine, before anything in it is loaded: an upgrade rewrites scenes
+                // and the project's own settings, and a scene already in memory would
+                // save its old values back over the upgraded file.
+                ed.project = ed.read_project_config();
+                ed.upgrade_older_project();
+            }),
+            Step::new("Reading the scene", 2.0, |ed, op| {
+                let (path, doc) = ed.load_active_scene();
+                ed.set_scene_file(&path);
+                ed.world = World::new();
+                floptle_scene::spawn_into(&doc, &mut ed.world);
+                ed.report_scene_wiring(&doc);
+                op.doc = Some(doc);
+            }),
+            Step::new("Building terrain", 3.0, |ed, _| {
+                ed.adopt_terrain();
+                ed.adopt_tilesets();
+            }),
+            Step::new("Restoring paint and bakes", 2.0, |ed, _| {
+                // Maps first: a blockout node's paint is keyed to its triangulation,
+                // and the triangulation comes out of the map store — loading paint
+                // before the geometry it belongs to would find nothing to attach to
+                // and quietly drop it.
+                ed.adopt_maps();
+                ed.adopt_paint();
+                ed.adopt_tex_paint();
+                // **The bakes, exactly as opening a scene loads them.** Opening a
+                // project restores its active scene, which makes this a scene load in
+                // every way that matters — and it was the one scene load that skipped
+                // these two. So the navmesh and the baked GI came back empty every time
+                // the editor started or a project was switched to, and the only symptom
+                // was a level with no bake in it: no navmesh overlay, no bounce light,
+                // nothing said. Both files were sitting right there beside the scene.
+                // The reasonable conclusion is that baking does not stick, and the
+                // reasonable response is to bake again, every single session.
+                ed.adopt_scene_bakes();
+            }),
+            Step::new("Reading project settings", 1.0, |ed, op| {
+                ed.apply_script_vec3_mode();
+                // The action map belongs to the project, so it reloads with it —
+                // otherwise the new project's scripts would resolve against the old
+                // project's actions.
+                ed.load_input_map();
+                // The UI style sheets and tokens, for the same reason. The windowed
+                // frame polls for them, but `shot` and `run` never run that frame, so
+                // a headless picture showed every menu unstyled and a broken sheet
+                // said nothing. Cleared first: a sheet that fails to parse keeps the
+                // last one that loaded, and that must not be the last project's.
+                ed.ui_styles = Default::default();
+                ed.ui_tokens = Default::default();
+                ed.reload_ui_styles();
+                if let Some(doc) = op.doc.as_ref() {
+                    ed.migrate_legacy_post(doc);
+                }
+                ed.check_autosave(); // offer crash recovery if an autosave is newer
+                ed.warn_about_shadowed_scenes();
+            }),
+            Step::new("Loading materials", 1.0, |ed, _| {
+                ed.materials = ed.load_materials();
+                // Materials that follow a project material wear its current look.
+                ed.sync_linked_materials();
+            }),
+            Step::new("Loading packages", 2.0, |ed, _| {
+                // Packages last: an extension's first line may read the project's
+                // settings, its scenes or its assets, and all of those have to be
+                // loaded before it does.
+                ed.load_packages();
+            }),
+            Step::new("Scanning assets", 2.0, |ed, _| {
+                // Re-scan the animation + particle registries against the new project
+                // root. Without this they kept pointing at whatever was scanned at editor
+                // startup (e.g. the workspace's `assets/`), so opening another project
+                // found none of its controllers or effects: characters T-posed (the
+                // controller key never resolved) and every spawnEffect / plume silently
+                // no-op'd (the effect key never resolved). Project-scoped assets must
+                // follow the project. (Meshes below + flsl materials each frame already
+                // resolve against project_root; these two registries were the gap.)
+                ed.anim.rescan(&ed.project_root);
+                ed.vfx.rescan(&ed.project_root);
+                ed.asset_tree = build_assets(&ed.project_root);
+                ed.load_texture_settings();
+                ed.texture_registry.clear();
+                ed.texture_registry_setting.clear();
+                // Shader pipelines/bindings live in the (kept) raster pass but their
+                // TexIds and paths belong to the old project — recompile fresh.
+                ed.clear_flsl_state();
+                ed.selection.clear();
+                ed.selected_asset = None;
+                #[cfg(feature = "editor-ui")]
+                {
+                    ed.ide = IdeState::default();
+                }
+                ed.history = History::default();
+                ed.playing = false;
+                ed.paused = false;
+                // A different project's models live behind the same path strings, so drop the
+                // old GPU-mesh cache before re-importing (else import_model early-returns).
+                ed.mesh_registry.clear();
+                ed.model_files.clear();
+                ed.paint_meshes.clear(); // stale CPU geometry would paint the wrong vertices
+                ed.mesh_wire_cache.clear(); // keep the collider-wire cache in lockstep
+            }),
+            Step::new("Loading models", 6.0, |ed, op| {
+                // Re-register any meshes the new scene references, one step each.
+                let models = ed
+                    .scene_mesh_paths()
+                    .into_iter()
+                    .map(|p| {
+                        let name = model_display_name(&p);
+                        (name, Step::new("Loading models", 0.0, move |ed: &mut Editor, _| ed.scene_model(&p)))
+                    })
+                    .collect();
+                op.run_next_as(6.0, models);
+            }),
+            Step::new("Opening the scene", 0.25, |ed, op| {
+                op.doc = None;
+                // stderr, not stdout. This is progress chatter, and stdout belongs to
+                // whatever the caller asked for — a command-line verb's `--json`
+                // document is on it, and one stray line of prose makes that document
+                // unparseable. Nothing reads this line; the Hub parses `--list-templates`
+                // and nothing else.
+                floptle_say::say_err!("  opened project {}", ed.project_root.display());
+            }),
+        ]
+    }
+
+    /// Every imported model the loaded scene draws, by asset path.
+    pub(crate) fn scene_mesh_paths(&self) -> Vec<String> {
+        self.world
             .query::<Matter>()
             .filter_map(|(_, m)| match m {
                 Matter::Mesh { asset_path } => Some(asset_path.clone()),
                 _ => None,
             })
-            .collect();
-        for p in mesh_paths {
-            self.scene_model(&p);
-        }
-        // stderr, not stdout. This is progress chatter, and stdout belongs to
-        // whatever the caller asked for — a command-line verb's `--json`
-        // document is on it, and one stray line of prose makes that document
-        // unparseable. Nothing reads this line; the Hub parses `--list-templates`
-        // and nothing else.
-        floptle_say::say_err!("  opened project {}", self.project_root.display());
+            .collect()
     }
 
     /// Create a fresh project at `root` (folders + a starter scene + example
@@ -4265,4 +4318,9 @@ fn load_spring_default(
         }
         Err(why) => console.push(floptle_script::LogLevel::Warn, format!("{path}: {why}"), None),
     }
+}
+
+/// A model's file name, for the progress window.
+pub(crate) fn model_display_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
 }

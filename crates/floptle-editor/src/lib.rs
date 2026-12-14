@@ -54,6 +54,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 // subsystems live in their own modules — main.rs only wires them in.
 #[cfg(feature = "editor-ui")]
 mod agents_guide;
+mod opening;
 mod anim;
 mod app_settings;
 mod touch;
@@ -2277,6 +2278,11 @@ struct Editor {
     /// on the command line — which is how the Hub starts the editor. See
     /// `ext_tick`, which does the one-shot load.
     ext_booted: bool,
+    /// A project being opened a step at a time, with the progress window up —
+    /// see `opening`. While this is set the window draws nothing else.
+    opening: Option<opening::Opening>,
+    /// Whether the Hub has been told the first project is open.
+    open_signal_sent: bool,
     /// This frame's `handles.*`, projected for the Scene view.
     #[cfg(feature = "editor-ui")]
     ext_painted: Vec<ext::handles::Painted>,
@@ -4583,6 +4589,134 @@ impl Editor {
     }
 }
 
+#[cfg(feature = "editor-ui")]
+impl Editor {
+    /// Opening the project the editor was started with, in order. Not
+    /// `open_project_steps`: startup has a fresh editor to fill rather than
+    /// another project's state to clear, and it makes the render targets the
+    /// project's settings size.
+    fn boot_steps() -> Vec<opening::Step> {
+        use opening::Step;
+        vec![
+            Step::new("Reading the scene", 2.0, |ed, op| {
+                // Seed the project folder structure + default assets, then load the scene,
+                // project settings, materials and asset tree from `project_root`.
+                ed.seed_project_dirs();
+                let (scene_file, doc) = ed.load_active_scene();
+                ed.set_scene_file(&scene_file);
+                floptle_scene::spawn_into(&doc, &mut ed.world);
+                ed.report_scene_wiring(&doc);
+                op.doc = Some(doc);
+            }),
+            Step::new("Building terrain", 3.0, |ed, _| {
+                ed.adopt_terrain();
+                ed.adopt_tilesets();
+            }),
+            Step::new("Reading project settings", 1.0, |ed, op| {
+                if !ed.player_mode {
+                    ed.check_autosave(); // offer crash recovery if an autosave is newer
+                }
+                ed.project = ed.read_project_config();
+                ed.apply_script_vec3_mode();
+                // The action map, on the same boot path an exported game takes — the
+                // File ⏵ Open route loads it too, but a launched build never goes
+                // through that, so without this every shipped game would start with no
+                // actions bound and nothing would respond.
+                ed.load_input_map();
+                if let Some(doc) = op.doc.as_ref() {
+                    ed.migrate_legacy_post(doc);
+                }
+            }),
+            Step::new("Scanning assets", 2.0, |ed, _| {
+                ed.asset_tree = build_assets(&ed.project_root);
+                ed.materials = ed.load_materials();
+                // Materials that follow a project material wear its current look.
+                ed.sync_linked_materials();
+                ed.anim.rescan(&ed.project_root);
+                ed.vfx.rescan(&ed.project_root);
+                ed.load_texture_settings();
+            }),
+            Step::new("Preparing the renderer", 1.0, |ed, _| {
+                let Some(gpu) = ed.gpu.as_ref() else { return };
+                let mut retro = Retro::new(gpu, ed.project.retro_height.max(80));
+                // …then size it the way every other retro target is sized (the project
+                // may pin the width, in which case the window's aspect has no say).
+                let (w, h) = ed
+                    .project
+                    .retro_size(gpu.config.width as f32 / gpu.config.height.max(1) as f32);
+                retro.resize_to(gpu, w, h);
+                // Recorded, so the frame loop's own check starts in agreement rather
+                // than resizing the target again on the first frame.
+                ed.retro_applied = (w, h);
+                ed.retro = Some(retro);
+                ed.post = Some(floptle_render::PostStack::new(gpu, gpu.config.width, gpu.config.height));
+                ed.outline = Some(Outline::new(gpu));
+                ed.grid_render = Some(Grid::new(gpu));
+            }),
+            Step::new("Loading models", 6.0, |ed, op| {
+                // Register any imported meshes the loaded scene references, one step each.
+                let models = ed
+                    .scene_mesh_paths()
+                    .into_iter()
+                    .map(|p| {
+                        let name = project::model_display_name(&p);
+                        (name, Step::new("Loading models", 0.0, move |ed: &mut Editor, _| {
+                            ed.import_model(&p);
+                        }))
+                    })
+                    .collect();
+                op.run_next_as(6.0, models);
+            }),
+            Step::new("Restoring paint and bakes", 2.0, |ed, _| {
+                // Saved paint comes back only now that gpu/raster live in `self` (vertex blocks +
+                // texture-paint atlases are GPU allocations).
+                // Maps first: a blockout node's paint is keyed to its triangulation,
+                // and the triangulation comes out of the map store — loading paint
+                // before the geometry it belongs to would find nothing to attach to
+                // and quietly drop it.
+                ed.adopt_maps();
+                ed.adopt_paint();
+                ed.adopt_tex_paint();
+                // **The sidecar bakes, exactly as opening a scene loads them.** Booting
+                // is a scene load in every way that matters, and it was one of the two
+                // that skipped this: startup assigns `project_root` directly rather than
+                // going through `open_project` (see `ext_booted`), so the editor the Hub
+                // launches — which is how a project actually gets opened — came up with
+                // no navmesh and no baked light every single time, with both files
+                // sitting beside the scene and nothing saying so. Baking looked like
+                // something that does not stick.
+                ed.adopt_scene_bakes();
+            }),
+            Step::new("Loading packages", 2.0, |ed, _| {
+                // The project's packages, here rather than on the first frame, so
+                // the time they take is on the progress bar too. A game loads its
+                // packages' game half on its first frame, as it always has.
+                if !ed.player_mode && !ed.ext_booted && !ed.project_root.as_os_str().is_empty() {
+                    ed.ext_booted = true;
+                    ed.ext_reload();
+                }
+            }),
+            Step::new("Opening the scene", 0.25, |ed, op| {
+                op.doc = None;
+                let now = Instant::now();
+                ed.last = Some(now);
+                ed.started = Some(now);
+                // Player mode boots straight into the game: Game view fullscreen (no
+                // dock chrome renders around it) and Play running from frame one.
+                if ed.player_mode {
+                    ed.fullscreen_tab = Some(EditorTab::Game);
+                    ed.toggle_play();
+                    ed.console.push(
+                        floptle_script::LogLevel::Debug,
+                        "🎮 player mode — F1 opens the multiplayer menu".into(),
+                        None,
+                    );
+                }
+            }),
+        ]
+    }
+}
+
 // The editor's window loop. A build has its own in `player.rs`, which owns
 // the window outright rather than sharing it with panels.
 #[cfg(feature = "editor-ui")]
@@ -4691,52 +4825,6 @@ impl ApplicationHandler for Editor {
         // cache raycasts the exact mesh drawn here — paint is indexed by vertex_index,
         // so a divergence would paint the wrong vertices.
         self.init_gpu_side(&gpu, &mut raster);
-        // Seed the project folder structure + default assets, then load the scene,
-        // project settings, materials and asset tree from `project_root`.
-        self.seed_project_dirs();
-        let (scene_file, doc) = self.load_active_scene();
-        self.set_scene_file(&scene_file);
-        floptle_scene::spawn_into(&doc, &mut self.world);
-        self.report_scene_wiring(&doc);
-        self.adopt_terrain();
-        self.adopt_tilesets();
-        // Note: adopt_paint/adopt_tex_paint happen after `self.gpu = Some(..)` below —
-        // both allocate GPU blocks/textures, and at this point gpu/raster are still
-        // locals. Calling them here silently no-ops and boot loses all saved paint.
-        if !self.player_mode {
-            self.check_autosave(); // offer crash recovery if an autosave is newer
-        }
-        self.project = self.read_project_config();
-        self.apply_script_vec3_mode();
-        // The action map, on the same boot path an exported game takes — the
-        // File ⏵ Open route loads it too, but a launched build never goes
-        // through that, so without this every shipped game would start with no
-        // actions bound and nothing would respond.
-        self.load_input_map();
-        self.migrate_legacy_post(&doc);
-        self.asset_tree = build_assets(&self.project_root);
-        self.materials = self.load_materials();
-        // Materials that follow a project material wear its current look.
-        self.sync_linked_materials();
-        self.anim.rescan(&self.project_root);
-        self.vfx.rescan(&self.project_root);
-        self.load_texture_settings();
-
-        self.retro = Some(Retro::new(&gpu, self.project.retro_height.max(80)));
-        // …then size it the way every other retro target is sized (the project
-        // may pin the width, in which case the window's aspect has no say).
-        if let Some(r) = self.retro.as_mut() {
-            let (w, h) = self.project.retro_size(
-                gpu.config.width as f32 / gpu.config.height.max(1) as f32,
-            );
-            r.resize_to(&gpu, w, h);
-            // Recorded, so the frame loop's own check starts in agreement rather
-            // than resizing the target again on the first frame.
-            self.retro_applied = (w, h);
-        }
-        self.post = Some(floptle_render::PostStack::new(&gpu, gpu.config.width, gpu.config.height));
-        self.outline = Some(Outline::new(&gpu));
-        self.grid_render = Some(Grid::new(&gpu));
 
         let ctx = egui::Context::default();
         // No package has loaded yet, so this is the theme's stack alone. Any
@@ -4767,50 +4855,14 @@ impl ApplicationHandler for Editor {
 
         self.gpu = Some(gpu);
         self.raster = Some(raster);
-        // Register any imported meshes the loaded scene references.
-        let mesh_paths: Vec<String> = self
-            .world
-            .query::<Matter>()
-            .filter_map(|(_, m)| match m {
-                Matter::Mesh { asset_path } => Some(asset_path.clone()),
-                _ => None,
-            })
-            .collect();
-        for p in mesh_paths {
-            self.import_model(&p);
-        }
-        // Saved paint comes back only now that gpu/raster live in `self` (vertex blocks +
-        // texture-paint atlases are GPU allocations — see the note at the scene load above).
-        // Maps first: a blockout node's paint is keyed to its triangulation,
-        // and the triangulation comes out of the map store — loading paint
-        // before the geometry it belongs to would find nothing to attach to
-        // and quietly drop it.
-        self.adopt_maps();
-        self.adopt_paint();
-        self.adopt_tex_paint();
-        // **The sidecar bakes, exactly as opening a scene loads them.** Booting
-        // is a scene load in every way that matters, and it was one of the two
-        // that skipped this: startup assigns `project_root` directly rather than
-        // going through `open_project` (see `ext_booted`), so the editor the Hub
-        // launches — which is how a project actually gets opened — came up with
-        // no navmesh and no baked light every single time, with both files
-        // sitting beside the scene and nothing saying so. Baking looked like
-        // something that does not stick.
-        self.adopt_scene_bakes();
-        let now = Instant::now();
-        self.last = Some(now);
-        self.started = Some(now);
         self.window = Some(window);
-        // Player mode boots straight into the game: Game view fullscreen (no
-        // dock chrome renders around it) and Play running from frame one.
+        // The project itself, a step at a time, with "Opening your project"
+        // on screen between steps — see `opening`. A game has no one to show
+        // a progress window to and opens straight through, as it always has.
+        let root = self.project_root.clone();
+        self.opening = Some(opening::Opening::new(&root, Self::boot_steps()));
         if self.player_mode {
-            self.fullscreen_tab = Some(EditorTab::Game);
-            self.toggle_play();
-            self.console.push(
-                floptle_script::LogLevel::Debug,
-                "🎮 player mode — F1 opens the multiplayer menu".into(),
-                None,
-            );
+            self.finish_opening();
         }
     }
 
@@ -4826,6 +4878,17 @@ impl ApplicationHandler for Editor {
             let _ = egui.state.on_window_event(window, &event);
         }
         self.note_window_moved(&event);
+        // While a project opens the window is its progress window: keys and
+        // clicks reach nothing, since a shortcut acting on a half-loaded
+        // scene could save it half-loaded.
+        if self.opening.is_some()
+            && !matches!(
+                event,
+                WindowEvent::CloseRequested | WindowEvent::Resized(_) | WindowEvent::RedrawRequested
+            )
+        {
+            return;
+        }
 
         match event {
             WindowEvent::CloseRequested => {

@@ -218,6 +218,11 @@ impl Editor {
 
     #[cfg(feature = "editor-ui")]
     pub(crate) fn render(&mut self) {
+        // A project still opening: its progress window, and nothing else.
+        if self.opening.is_some() {
+            self.render_opening();
+            return;
+        }
         // The frame's own work starts here; the time before it, back to the
         // last frame's end, was the window system and the OS.
         self.script_host.profile().borrow_mut().begin_frame();
@@ -1424,7 +1429,7 @@ impl Editor {
                     egui.renderer.free_texture(id);
                 }
                 wait("editorUiDraw", egui_t);
-                dump_presented_frame(gpu, &frame.surface.texture, self.frame_no);
+                dump_presented_frame(gpu, &frame.surface.texture, self.frame_no, "frame");
                 let present_t = floptle_core::profile::Span::new();
                 frame.present();
                 self.script_host.profile().borrow_mut().record(floptle_core::profile::Bucket::Present, present_t.ms());
@@ -1435,6 +1440,86 @@ impl Editor {
             }
         }
         self.after_draw(&ctx, elapsed, after);
+    }
+
+    /// One frame of a project opening: the progress window drawn and shown,
+    /// then as many of the open's steps as fit in [`crate::opening::SLICE`].
+    ///
+    /// Drawn first, so the window is never blank: the very first frame of a
+    /// launch puts the mark and the words up before any of the project loads.
+    /// The last frame shows it finished, at 100%, and the next is the editor.
+    #[cfg(feature = "editor-ui")]
+    fn render_opening(&mut self) {
+        if let (Some(gpu), Some(egui), Some(window), Some(op)) =
+            (self.gpu.as_mut(), self.egui.as_mut(), self.window.as_ref(), self.opening.as_mut())
+        {
+            let raw = egui.state.take_egui_input(window);
+            let ctx = egui.ctx.clone();
+            self.themes.apply(&ctx, None);
+            let out = ctx.run_ui(raw, |ui| crate::opening::opening_ui(ui, op));
+            egui.state.handle_platform_output(window, out.platform_output);
+            let ppp = out.pixels_per_point;
+            let tris = ctx.tessellate(out.shapes, ppp);
+            match gpu.acquire() {
+                Some(frame) => {
+                    for (id, delta) in &out.textures_delta.set {
+                        egui.renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                    }
+                    let screen = egui_wgpu::ScreenDescriptor {
+                        size_in_pixels: [gpu.config.width, gpu.config.height],
+                        pixels_per_point: ppp,
+                    };
+                    let mut encoder = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("opening") });
+                    egui.renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &tris, &screen);
+                    {
+                        let mut pass = encoder
+                            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("opening"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &frame.view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                                multiview_mask: None,
+                            })
+                            .forget_lifetime();
+                        egui.renderer.render(&mut pass, &tris, &screen);
+                    }
+                    gpu.queue.submit([encoder.finish()]);
+                    for id in &out.textures_delta.free {
+                        egui.renderer.free_texture(id);
+                    }
+                    dump_presented_frame(gpu, &frame.surface.texture, op.frames, "opening");
+                    op.frames += 1;
+                    frame.present();
+                }
+                None => {
+                    let size = window.inner_size();
+                    gpu.resize(size.width, size.height);
+                    // Uploads still land, so nothing is lost to a skipped frame.
+                    for (id, delta) in &out.textures_delta.set {
+                        egui.renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                    }
+                }
+            }
+        }
+        // The frame just shown said 100%: the editor takes over from here.
+        if self.opening.as_ref().is_some_and(|o| o.is_done()) {
+            self.complete_opening();
+            return;
+        }
+        // At least one step a frame, however slow the frame was.
+        let slice = std::time::Instant::now();
+        while self.step_opening() && slice.elapsed() < crate::opening::SLICE {}
     }
 
     /// Acts on what the frame's UI asked for, once the picture is on screen:
@@ -1643,13 +1728,13 @@ fn project_ui_canvases(
 /// render; a stream of the frames the player actually saw can be scanned for
 /// it afterwards. A diagnostic, not a feature — a readback per frame.
 #[cfg(feature = "editor-ui")]
-fn dump_presented_frame(gpu: &floptle_render::Gpu, tex: &wgpu::Texture, frame_no: u64) {
+fn dump_presented_frame(gpu: &floptle_render::Gpu, tex: &wgpu::Texture, frame_no: u64, name: &str) {
     if let Some(dir) = std::env::var_os("FLOPTLE_FRAME_DUMP")
         && let Some(px) = read_back_frame(gpu, tex)
     {
         let (w, h) = (tex.width(), tex.height());
         let path = std::path::PathBuf::from(dir)
-            .join(format!("frame-{:05}.png", frame_no));
+            .join(format!("{name}-{:05}.png", frame_no));
         // Encoded off the frame thread, at most a handful at a
         // time: a frame that arrives while the encoders are all
         // busy is dropped, named by its number, rather than

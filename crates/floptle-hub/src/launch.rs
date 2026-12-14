@@ -66,7 +66,7 @@ pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 /// line. Its own file removes that case entirely, and gives support something
 /// to ask for. `None` when the directory cannot be made; the caller then hands
 /// the editor `/dev/null`-shaped handles rather than the Hub's.
-pub fn editor_log_file(logs_dir: &Path) -> Option<std::fs::File> {
+pub fn editor_log_file(logs_dir: &Path) -> Option<(std::fs::File, std::path::PathBuf)> {
     std::fs::create_dir_all(logs_dir).ok()?;
     prune_logs(logs_dir);
     let stamp = std::time::SystemTime::now()
@@ -81,7 +81,7 @@ pub fn editor_log_file(logs_dir: &Path) -> Option<std::fs::File> {
         path = logs_dir.join(format!("editor-{stamp}-{n}.log"));
         n += 1;
     }
-    std::fs::File::create(&path).ok()
+    std::fs::File::create(&path).ok().map(|f| (f, path))
 }
 
 /// Keep the newest [`KEEP_LOGS`] editor logs and drop the rest, oldest first.
@@ -101,6 +101,17 @@ pub fn prune_logs(logs_dir: &Path) {
             Some((p, m.modified().ok()?, m.len()))
         })
         .collect();
+    // A signal file left by a Hub that closed while an editor was opening.
+    if let Ok(rd) = std::fs::read_dir(logs_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let stale = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+            if stale && p.extension().is_some_and(|x| x == "signal") {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
     logs.sort_by_key(|l| std::cmp::Reverse(l.1));
     // Oversized ones go first, then everything past the count — so a huge log
     // does not also cost a small one its place.
@@ -114,40 +125,141 @@ pub fn prune_logs(logs_dir: &Path) {
     }
 }
 
+/// The variable the Hub sets to a file path for the editor it launches; the
+/// editor writes that file once its project is open. Named in the editor's
+/// `opening.rs` too.
+pub const OPEN_SIGNAL_ENV: &str = "FLOPTLE_OPEN_SIGNAL";
+
+/// The first engine whose editor writes [`OPEN_SIGNAL_ENV`]'s file. An older
+/// one never will, so the Hub waits for it only briefly.
+pub const FIRST_SIGNALLING_ENGINE: &str = "0.120.2-dev.1703";
+
+/// How long the Hub shows "Opening…" for an editor that will say when it is
+/// open, and for one that will not.
+pub const PATIENCE: std::time::Duration = std::time::Duration::from_secs(180);
+pub const PATIENCE_OLDER: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// An editor the Hub launched, until its project is open.
+pub struct Launched {
+    signal: std::path::PathBuf,
+    log: Option<std::path::PathBuf>,
+    /// The launched process's exit code, when it exits (`None` inside: killed
+    /// by a signal).
+    exited: std::sync::mpsc::Receiver<Option<i32>>,
+    started: std::time::Instant,
+    patience: std::time::Duration,
+    /// Launched through an opener (`open -a` on macOS) that exits as soon as
+    /// it has handed over, so its exit says nothing about the editor.
+    via_opener: bool,
+}
+
+/// Where a launched editor has got to.
+#[derive(Debug, PartialEq)]
+pub enum OpenState {
+    Opening,
+    Opened,
+    /// It closed before its project opened, and why, as far as the Hub can tell.
+    Failed(String),
+}
+
+impl Launched {
+    /// Where the editor has got to now. Once this answers anything but
+    /// `Opening`, stop asking.
+    pub fn poll(&mut self) -> OpenState {
+        if self.signal.exists() {
+            let _ = std::fs::remove_file(&self.signal);
+            return OpenState::Opened;
+        }
+        match self.exited.try_recv() {
+            Ok(Some(0)) if self.via_opener => {}
+            Ok(Some(0)) => return OpenState::Opened,
+            Ok(code) => return OpenState::Failed(self.failure(code)),
+            Err(_) => {}
+        }
+        if self.started.elapsed() > self.patience {
+            return OpenState::Opened;
+        }
+        OpenState::Opening
+    }
+
+    /// The words for an editor that closed while opening: its exit code, the
+    /// last thing it printed, and where the rest is.
+    fn failure(&self, code: Option<i32>) -> String {
+        let how = code.map_or_else(|| "was stopped".to_string(), |c| format!("exited with code {c}"));
+        let mut out = format!("the editor closed before the project opened ({how})");
+        if let Some(log) = &self.log {
+            let last = std::fs::read_to_string(log)
+                .ok()
+                .and_then(|t| t.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()));
+            if let Some(last) = last {
+                let last: String = last.chars().take(160).collect();
+                out.push_str(&format!(": {last}"));
+            }
+            out.push_str(&format!(" — log: {}", log.display()));
+        }
+        out
+    }
+}
+
 /// Launch the editor for `project` using `install`, detached — the Hub keeps running.
 /// Errors (without spawning) if the install is missing its binary or the project is gone.
 ///
 /// The editor's stdout and stderr go to a file under `logs_dir` (see
 /// [`editor_log_file`]), or nowhere at all — never to the Hub's own, which
 /// may be a descriptor nothing is reading.
-pub fn launch(install: &Install, project: &Project, logs_dir: &Path) -> Result<(), String> {
+///
+/// The answer is watched until the project is open — see [`Launched::poll`].
+pub fn launch(install: &Install, project: &Project, logs_dir: &Path) -> Result<Launched, String> {
     if !install.is_valid() {
         return Err(format!("engine {} is missing its editor binary", install.version));
     }
     if !project.exists() {
         return Err(format!("project folder is gone: {}", project.path.display()));
     }
-    let (out, err) = match editor_log_file(logs_dir) {
-        Some(f) => {
+    let (out, err, log) = match editor_log_file(logs_dir) {
+        Some((f, path)) => {
             let e = f.try_clone().map(std::process::Stdio::from).unwrap_or_else(|_| std::process::Stdio::null());
-            (std::process::Stdio::from(f), e)
+            (std::process::Stdio::from(f), e, Some(path))
         }
-        None => (std::process::Stdio::null(), std::process::Stdio::null()),
+        None => (std::process::Stdio::null(), std::process::Stdio::null(), None),
     };
-    let child = launch_command(install, &project.path)
+    let signal = match &log {
+        Some(l) => l.with_extension("signal"),
+        None => std::env::temp_dir().join(format!(
+            "floptle-opened-{}-{}.signal",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())
+        )),
+    };
+    let _ = std::fs::remove_file(&signal);
+    let mut cmd = launch_command(install, &project.path);
+    let via_opener = cmd.get_program() == "open";
+    let child = cmd
         .current_dir(&project.path)
+        .env(OPEN_SIGNAL_ENV, &signal)
         .stdin(std::process::Stdio::null())
         .stdout(out)
         .stderr(err)
         .spawn()
         .map_err(|e| format!("could not launch the editor: {e}"))?;
     // Reap the child on a detached thread so a long Hub session doesn't accumulate zombies
-    // on unix (the editor otherwise outlives the Hub's attention but not its process table).
+    // on unix (the editor otherwise outlives the Hub's attention but not its process table),
+    // and say how it ended, so a launch that dies while opening is reported.
+    let (tx, exited) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut child = child;
-        let _ = child.wait();
+        let code = child.wait().ok().and_then(|s| s.code());
+        let _ = tx.send(code);
     });
-    Ok(())
+    let signals = crate::releases::version_key(&install.version) >= crate::releases::version_key(FIRST_SIGNALLING_ENGINE);
+    Ok(Launched {
+        signal,
+        log,
+        exited,
+        started: std::time::Instant::now(),
+        patience: if signals && !via_opener { PATIENCE } else { PATIENCE_OLDER },
+        via_opener,
+    })
 }
 
 #[cfg(test)]
@@ -252,5 +364,80 @@ mod tests {
         let newest = names.iter().find(|n| !n.starts_with("editor-100")).expect("the new log");
         let text = std::fs::read_to_string(logs.join(newest)).unwrap();
         assert!(text.contains("out-line") && text.contains("err-line"), "{text:?}");
+    }
+
+    /// A fake editor at `version` that runs `script`, and a project to open.
+    #[cfg(unix)]
+    fn fake_editor(tmp: &Path, version: &str, script: &str) -> (Install, Project) {
+        let install_dir = tmp.join("engine");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let bin = install_dir.join(crate::registry::editor_bin_name());
+        std::fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let project = Project { name: "P".into(), path: tmp.to_path_buf(), engine_version: None, last_opened: None };
+        (Install { version: version.into(), path: install_dir }, project)
+    }
+
+    /// Poll until the answer is not `Opening`, or `secs` pass.
+    #[cfg(unix)]
+    fn settle(l: &mut Launched, secs: u64) -> OpenState {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        loop {
+            let s = l.poll();
+            if s != OpenState::Opening || std::time::Instant::now() > until {
+                return s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// **"Opening…" lasts until the editor says its project is open, and no
+    /// longer.** The editor writes the file the Hub named in its environment;
+    /// before that, the launch is still opening however long it takes.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_is_opening_until_the_editor_signals() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (install, project) =
+            fake_editor(tmp.path(), "0.121.0", &format!("sleep 0.6\n: > \"${OPEN_SIGNAL_ENV}\"\nsleep 5"));
+        let mut l = launch(&install, &project, &tmp.path().join("logs")).expect("launches");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        assert_eq!(l.poll(), OpenState::Opening, "opened before the editor said so");
+        assert_eq!(settle(&mut l, 5), OpenState::Opened);
+        assert!(l.started.elapsed() < std::time::Duration::from_secs(4), "waited past the signal");
+        assert!(!l.signal.exists(), "the signal file was left behind");
+    }
+
+    /// **An editor that dies while opening says so, with what it last printed
+    /// and where its log is**, instead of the button quietly coming back.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_that_dies_while_opening_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (install, project) = fake_editor(tmp.path(), "0.121.0", "echo 'error: the scene would not load' >&2\nexit 3");
+        let mut l = launch(&install, &project, &tmp.path().join("logs")).expect("launches");
+        match settle(&mut l, 5) {
+            OpenState::Failed(why) => {
+                assert!(why.contains("code 3"), "{why}");
+                assert!(why.contains("the scene would not load"), "{why}");
+                assert!(why.contains("editor-"), "no log named: {why}");
+            }
+            other => panic!("a dead launch read as {other:?}"),
+        }
+    }
+
+    /// **An engine from before the signal is waited on only briefly**: it will
+    /// never write the file, and its Open button must not stay grey for minutes.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_engine_is_not_waited_on_for_long() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (old, project) = fake_editor(tmp.path(), "0.120.1", "sleep 5");
+        let l = launch(&old, &project, &tmp.path().join("logs")).expect("launches");
+        assert_eq!(l.patience, PATIENCE_OLDER);
+        let (new, project) = fake_editor(tmp.path(), "0.120.2", "sleep 5");
+        let l = launch(&new, &project, &tmp.path().join("logs")).expect("launches");
+        assert_eq!(l.patience, PATIENCE);
     }
 }

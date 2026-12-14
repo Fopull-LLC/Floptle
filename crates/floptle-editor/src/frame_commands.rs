@@ -51,7 +51,8 @@ impl Editor {
                 ProjectAction::Open(p) => {
                     let path = PathBuf::from(p);
                     if floptle_vfs::is_dir(&path) {
-                        self.open_project(path);
+                        // A frame at a time, with the progress window up.
+                        self.begin_open_project(path);
                     } else {
                         floptle_say::say_err!("  open project: not a folder: {}", path.display());
                     }
