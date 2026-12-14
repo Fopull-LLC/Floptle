@@ -1232,6 +1232,9 @@ impl Editor {
             self.mesh_registry.remove(&path);
             self.mesh_registry.remove(&crate::assets::asset_rel_path(&path, &self.project_root));
         }
+        if let Some((path, origin)) = cmd.set_model_origin.take() {
+            self.set_model_origin(&path, origin);
+        }
         if let Some(mesh) = cmd.mirror_model.take()
             && let Some(Matter::Mesh { asset_path }) = self.world.get::<Matter>(mesh).cloned()
         {

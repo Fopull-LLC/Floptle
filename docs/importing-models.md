@@ -118,6 +118,40 @@ New projects start on *as each file says* for both. A project made before
 they did; switch either to *as each file says* to draw models the way their
 files describe.
 
+## Where a model's origin sits
+
+By default a model is **centred** when it is imported: it is moved so the
+middle of its bounding box sits on the node's origin. A prop stands where you
+drop it, whatever origin its file happened to have.
+
+That is the wrong choice for pieces made in one shared space. A level exported
+from a modelling tool in several files, or a collision mesh a tool generated in
+the same room coordinates as its art, is centred on each file's *own* bounds,
+so the pieces no longer line up: a collision floor that holds only the floor
+has different bounds from the art around it, and lands off it. Players fall
+through.
+
+Each model has an **origin** setting for this. Select the model in the Assets
+panel, or a node that uses it, and pick it in the Inspector:
+
+- **centred (default)**: what a model imports as until you choose. Centred on
+  its bounds, as every model always has been.
+- **centred**: the same, chosen on purpose.
+- **as authored**: kept in the coordinates its file was made in. The node's
+  origin is the file's origin, so two files authored together line up at the
+  same transform.
+
+The Inspector says how far import moved the model from its file's
+coordinates. A mesh collider whose model was moved by the default, with no
+choice made, gets a warning in its **▦ Collider** section with a button for
+each choice; picking either one makes the warning go away.
+
+The setting belongs to the model, not the node: every node using the model
+moves together, and the drawn mesh, its collider, its navmesh and its shadow
+all follow it. It is saved in the `.rig.ron` file beside the model (as
+`origin: Some(Authored)`), which ships with every build. Projects with no
+setting keep drawing exactly as they did.
+
 ## The import report
 
 Each conversion writes one entry to the Console:

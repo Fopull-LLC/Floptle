@@ -313,6 +313,10 @@ The world you collide with is built from:
   model. Toggle **View ▸ Mesh collider wireframes** to see them; the selected node's
   wireframe always shows. Degenerate triangles in imported meshes are filtered
   automatically.
+  A model is centred on its bounds when imported. If the collision mesh was made
+  in the same coordinates as separate art (a generated collider, a level exported
+  in pieces), set both models' **origin** to *as authored* in the Inspector so they
+  line up; see [Importing models](importing-models.md#where-a-models-origin-sits).
 
 Both coexist — a character walks across terrain and onto a mesh seamlessly.
 

@@ -4777,6 +4777,9 @@ impl EditorTabViewer<'_> {
                 ui.label("glTF model — drag onto the scene to place it.");
                 self.asset_preview_ui(ui);
                 self.model_asset_materials_ui(ui, &path);
+                ui.separator();
+                ui.strong("⚙ Import");
+                model_origin_ui(ui, self.project_root, &path, self.cmd);
                 self.model_asset_anim_ui(ui, &path);
             } else if anim_ui::is_anim_clip(&path) {
                 self.clip_asset_ui(ui, &path);
@@ -5953,6 +5956,7 @@ impl EditorTabViewer<'_> {
                                 }
                         });
                         ui.small(asset_path.as_str());
+                        model_origin_ui(ui, self.project_root, asset_path, cmd);
                         if ui
                             .button("⏏ Extract textures")
                             .on_hover_text("Save this model's embedded textures to assets/textures/ so you can build materials from them")
@@ -7561,6 +7565,9 @@ impl EditorTabViewer<'_> {
                 ui.small(format!(
                     "static {kind} collider — built from this node's geometry on Play. Walk on it / bump into it; no rigidbody needed. Scale the node to resize it."
                 ));
+                if let Some(Matter::Mesh { asset_path }) = world.get::<Matter>(e) {
+                    recentred_collider_ui(ui, self.project_root, asset_path, cmd);
+                }
                 if world.get::<floptle_core::RigidBody>(e).is_some() {
                     ui.small("⚠ This node also has a Rigidbody, so its body owns the physics and this static Collider is ignored — the trigger checkbox lives on the Rigidbody above. To make it a solid obstacle, set the Rigidbody's mode to Static (a baked collider in the body's shape) — or remove the Rigidbody to use this geometry-shaped collider instead.");
                 } else {
@@ -9173,6 +9180,106 @@ fn polygon_corners_ui(
             .on_hover_text("half its thickness either side of the 2D plane")
             .changed();
     });
+}
+
+/// The origin setting a model's import uses, in plain words.
+fn origin_label(o: Option<floptle_assets::ModelOrigin>) -> &'static str {
+    match o {
+        None => "centred (default)",
+        Some(floptle_assets::ModelOrigin::Centered) => "centred",
+        Some(floptle_assets::ModelOrigin::Authored) => "as authored",
+    }
+}
+
+fn fmt_offset(v: [f32; 3]) -> String {
+    format!("({:.2}, {:.2}, {:.2})", v[0], v[1], v[2])
+}
+
+/// Whether import moved a model far enough to matter (a millimetre).
+fn noticeably_moved(v: [f32; 3]) -> bool {
+    v.iter().any(|c| c.abs() > 1e-3)
+}
+
+/// A model's import origin: the one in effect, how far it moved the model,
+/// and the choice, which every node using the model shares (it is stored in
+/// the model's `.rig.ron` sidecar). The shape comes from the shared geometry
+/// cache, which colliders and the navmesh read too.
+fn model_origin_ui(ui: &mut egui::Ui, project_root: &Path, asset_path: &str, cmd: &mut crate::EditorCmd) {
+    let file = crate::project::resolve_asset_path(project_root, asset_path);
+    let Ok(model) = floptle_assets::gltf_import::geometry(&file) else { return };
+    let cur = model.origin_setting;
+    ui.horizontal_wrapped(|ui| {
+        ui.label("origin").on_hover_text(
+            "Where this model's origin sits once imported — for every node using it.\n\n\
+             Centred: moved so the middle of its bounds sits on the node's origin, so a \
+             prop stands where you drop it whatever origin its file gave it. What a model \
+             imports as until you choose.\n\nAs authored: kept in the coordinates its \
+             file was made in. Choose it for pieces authored in one shared space — a \
+             room and the collision mesh a tool generated for it — so they line up at \
+             the same transform.",
+        );
+        egui::ComboBox::from_id_salt(("model_origin", asset_path))
+            .width(crate::responsive::fit_here(ui, 180.0))
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .selected_text(origin_label(cur))
+            .show_ui(ui, |ui| {
+                for opt in [None, Some(floptle_assets::ModelOrigin::Centered), Some(floptle_assets::ModelOrigin::Authored)] {
+                    if ui.selectable_label(cur == opt, origin_label(opt)).clicked() && cur != opt {
+                        cmd.set_model_origin = Some((asset_path.to_string(), opt));
+                    }
+                }
+            });
+    });
+    let moved = model.recentred_by();
+    if noticeably_moved(moved) {
+        ui.small(format!("moved by {} from its file's coordinates", fmt_offset(moved.map(|c| -c))));
+    } else if model.origin() == floptle_assets::ModelOrigin::Authored {
+        ui.small(format!("kept where its file put it — the middle of its bounds is at {}", fmt_offset(model.authored_center)));
+    }
+}
+
+/// The warning a mesh collider gets when import recentred it and nobody chose
+/// that: a collision mesh generated in room coordinates then lands off its art
+/// by exactly this much, and the symptom (falling through a floor) reads as a
+/// physics bug. Choosing either origin explicitly silences it.
+fn recentred_collider_ui(ui: &mut egui::Ui, project_root: &Path, asset_path: &str, cmd: &mut crate::EditorCmd) {
+    let file = crate::project::resolve_asset_path(project_root, asset_path);
+    let Ok(model) = floptle_assets::gltf_import::geometry(&file) else { return };
+    if !recentred_warning_due(&model) {
+        return;
+    }
+    ui.colored_label(
+        egui::Color32::from_rgb(255, 200, 80),
+        format!("⚠ import moved this collider by {}", fmt_offset(model.recentred_by().map(|c| -c))),
+    );
+    ui.small(
+        "Its model is centred on its bounds, as models are by default. If this collision \
+         mesh was made in the same coordinates as its art (a level exported in pieces, a \
+         collider a tool generated), it now sits that far from the art — and things fall \
+         through the floor. Keep the file's coordinates to line them up.",
+    );
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .button("Keep authored coordinates")
+            .on_hover_text("sets this model's import origin to \"as authored\" — every node using the model moves with it")
+            .clicked()
+        {
+            cmd.set_model_origin = Some((asset_path.to_string(), Some(floptle_assets::ModelOrigin::Authored)));
+        }
+        if ui
+            .button("Keep it centred")
+            .on_hover_text("sets the origin to \"centred\" explicitly — nothing moves, and this note goes away")
+            .clicked()
+        {
+            cmd.set_model_origin = Some((asset_path.to_string(), Some(floptle_assets::ModelOrigin::Centered)));
+        }
+    });
+}
+
+/// Whether a collider on `model` gets the recentred warning: it was moved by
+/// a centring nobody chose.
+pub(crate) fn recentred_warning_due(model: &floptle_assets::ImportedModel) -> bool {
+    model.origin_setting.is_none() && noticeably_moved(model.recentred_by())
 }
 
 #[cfg(test)]

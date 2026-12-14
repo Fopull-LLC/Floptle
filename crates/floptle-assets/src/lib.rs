@@ -24,7 +24,7 @@ pub use glb_write::{
     write_glb, write_glb_animated, AlphaMode, AnimTarget, WriteAnimation, WriteChannel, WriteMaterial, WriteMesh,
     WriteNode, WriteSkin,
 };
-pub use gltf_import::{import, ImportError, ImportedModel};
+pub use gltf_import::{import, ImportError, ImportedModel, ModelOrigin};
 pub use gltf_mirror::{mirror_apply, MirrorReport};
 pub use gltf_rig::{import_rigged, probe_animations, RiggedModel, RiggedPart};
 pub use texture::{

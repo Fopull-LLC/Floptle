@@ -903,6 +903,10 @@ struct EditorCmd {
     /// Set a model asset's embedded-texture filter (`None` = as the file says),
     /// persisted in its `.rig.ron` sidecar; the model re-imports live.
     set_model_filter: Option<(String, Option<crate::assets::FilterMode>)>,
+    /// Set a model asset's import origin (`None` = unset, which imports
+    /// centred), persisted in its `.rig.ron` sidecar; the model re-imports
+    /// live, and every cached read of its shape is dropped.
+    set_model_origin: Option<(String, Option<floptle_assets::ModelOrigin>)>,
     /// Attach any scene child below a rigged mesh to one of that mesh's bones.  The
     /// apply pass reparents it directly below the mesh and preserves its world pose
     /// while deriving the bone-local attachment offset.

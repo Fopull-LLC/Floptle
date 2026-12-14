@@ -3,8 +3,10 @@
 //! Loads a `.glb`/`.gltf`, walks the scene's node tree baking each node's world
 //! transform into the vertices, and groups triangle primitives **per material**
 //! into [`ImportedPart`]s — each carrying its geometry, base-color tint, and an
-//! optional base-color texture (decoded to RGBA8). The whole model is recentered
-//! to the origin so it frames/places predictably regardless of native scale.
+//! optional base-color texture (decoded to RGBA8). By default the whole model is
+//! recentered to the origin so it frames/places predictably regardless of native
+//! scale; a model whose import settings say [`ModelOrigin::Authored`] keeps the
+//! coordinates it was authored in.
 //!
 //! Each part also carries its material's other maps — metallic-roughness,
 //! normal, occlusion and emissive — with their factors ([`PartMaps`]), which the
@@ -23,8 +25,9 @@ use floptle_core::time::SystemTime;
 use floptle_core::math::{Mat3, Mat4, Vec3};
 use floptle_render::{MeshData, TexFilter, TextureData, Vertex};
 
-/// A model imported from glTF: per-material parts (recentered to the origin), the
-/// decoded base-color textures they reference, and overall bounds.
+/// A model imported from glTF: per-material parts (placed as its
+/// [`ModelOrigin`] says), the decoded base-color textures they reference, and
+/// overall bounds.
 #[derive(Clone, Debug)]
 pub struct ImportedModel {
     pub name: String,
@@ -34,11 +37,84 @@ pub struct ImportedModel {
     /// How the file says each of `textures` is filtered, in the same order:
     /// `None` where it does not say. See [`image_filters`].
     pub texture_filters: Vec<Option<TexFilter>>,
+    /// The longest edge of the smallest box **centred on the model's origin**
+    /// that holds every vertex: what a bounding sphere at the node's origin is
+    /// sized from (see `floptle_render::cull`). A centred model's box is its
+    /// own bounds, so this is its longest edge; an authored-origin model that
+    /// sits off its origin reports the larger box that still reaches it.
     pub size: f32,
-    /// Axis-aligned bounds after recentering (symmetric about the origin, so
-    /// `min == -max`). `min[1]` is the floor offset for ground placement.
+    /// Axis-aligned bounds of the placed vertices. Centred, symmetric about the
+    /// origin (`min == -max`); authored, wherever the file put them. `min[1]`
+    /// is the floor offset for ground placement either way.
     pub min: [f32; 3],
     pub max: [f32; 3],
+    /// The middle of the model's bounding box in the file's own coordinates.
+    /// [`ModelOrigin::Centered`] moved every vertex by minus this; authored,
+    /// nothing moved and the vertices sit around it.
+    pub authored_center: [f32; 3],
+    /// The origin setting the model's import settings name, `None` where they
+    /// name none — which imports [`ModelOrigin::Centered`], as every model did
+    /// before the setting existed. [`Self::origin`] is the one in effect.
+    pub origin_setting: Option<ModelOrigin>,
+}
+
+impl ImportedModel {
+    /// The origin this import was placed by.
+    pub fn origin(&self) -> ModelOrigin {
+        self.origin_setting.unwrap_or_default()
+    }
+
+    /// How far import moved the model from where its file put it: the
+    /// distance a separately authored mesh, a collider generated in the same
+    /// room coordinates, would land away from this one. Zero under
+    /// [`ModelOrigin::Authored`].
+    pub fn recentred_by(&self) -> [f32; 3] {
+        match self.origin() {
+            ModelOrigin::Centered => self.authored_center,
+            ModelOrigin::Authored => [0.0; 3],
+        }
+    }
+}
+
+/// Where an imported model's origin sits. A per-model import setting, kept as
+/// `origin` in the model's `.rig.ron` sidecar ([`sidecar_path`]) and chosen in
+/// the editor's Inspector.
+///
+/// Every reader of a model's vertices goes through the same import, so the
+/// drawn mesh, its collider, its navmesh, its shadow and its picking all agree
+/// on the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ModelOrigin {
+    /// Moved so the middle of its bounding box sits on the node's origin. A
+    /// prop placed in a scene stands where it was dropped, whatever origin the
+    /// file gave it. What a model with no setting imports as: every project
+    /// made before the setting existed draws as it always did.
+    #[default]
+    Centered,
+    /// Kept in the coordinates its file was authored in: the node's origin is
+    /// the file's origin. Two files authored in one space — a room's art and
+    /// the collision mesh a tool generated for it — line up at one transform.
+    Authored,
+}
+
+/// The import-settings sidecar beside a model file (`…/Room.glb` →
+/// `…/Room.rig.ron`). The editor writes the rest of it (re-parenting, pivots,
+/// texture filtering); the importer reads the one setting that moves vertices.
+pub fn sidecar_path(model: &Path) -> PathBuf {
+    model.with_extension("rig.ron")
+}
+
+/// The [`ModelOrigin`] `model`'s sidecar names, or `None` when there is no
+/// sidecar, it names none, or it cannot be read.
+pub fn origin_setting(model: &Path) -> Option<ModelOrigin> {
+    /// Only the field the importer needs; the sidecar's others are skipped.
+    #[derive(serde::Deserialize)]
+    struct Sidecar {
+        #[serde(default)]
+        origin: Option<ModelOrigin>,
+    }
+    let text = floptle_vfs::read_to_string(sidecar_path(model)).ok()?;
+    ron::from_str::<Sidecar>(&text).ok()?.origin
 }
 
 /// One material's worth of geometry within a model.
@@ -187,8 +263,10 @@ pub fn import_geometry(path: &Path) -> Result<ImportedModel, ImportError> {
     import_inner(path, false)
 }
 
-/// Path + when it was last written → the geometry read from it.
-type GeometryCache = HashMap<(PathBuf, Option<SystemTime>), Arc<ImportedModel>>;
+/// Path + when it and its import-settings sidecar were last written → the
+/// geometry read from it.
+type GeometryKey = (PathBuf, Option<SystemTime>, Option<SystemTime>);
+type GeometryCache = HashMap<GeometryKey, Arc<ImportedModel>>;
 
 /// [`import_geometry`], memoised on path + modification time.
 ///
@@ -196,11 +274,13 @@ type GeometryCache = HashMap<(PathBuf, Option<SystemTime>), Arc<ImportedModel>>;
 /// through it bakes again and again, and re-reading an unchanged `.glb` off disk
 /// each time is the largest single cost in it. Keyed on mtime rather than path
 /// alone so re-exporting a model from Blender is picked up without anybody
-/// having to know a cache exists.
+/// having to know a cache exists. The sidecar's time is in the key too: a
+/// changed [`ModelOrigin`] moves every vertex.
 pub fn geometry(path: &Path) -> Result<Arc<ImportedModel>, ImportError> {
     static CACHE: OnceLock<Mutex<GeometryCache>> = OnceLock::new();
     let stamp = floptle_vfs::modified(path);
-    let key = (path.to_path_buf(), stamp);
+    let settings = floptle_vfs::modified(sidecar_path(path));
+    let key = (path.to_path_buf(), stamp, settings);
     let cache = CACHE.get_or_init(Default::default);
     if let Ok(map) = cache.lock()
         && let Some(hit) = map.get(&key)
@@ -211,7 +291,7 @@ pub fn geometry(path: &Path) -> Result<Arc<ImportedModel>, ImportError> {
     if let Ok(mut map) = cache.lock() {
         // A model re-exported mid-session leaves its old entry behind. Drop the
         // stale stamps for this path rather than growing a set per save.
-        map.retain(|(p, s), _| p != path || *s == stamp);
+        map.retain(|(p, s, c), _| p != path || (*s == stamp && *c == settings));
         map.insert(key, model.clone());
     }
     Ok(model)
@@ -447,9 +527,20 @@ pub(crate) fn build_static(
         return Err(ImportError::NoGeometry);
     }
 
-    let (size, min, max) = recenter_and_measure(&mut parts);
+    let origin_setting = origin_setting(path);
+    let placed = place_and_measure(&mut parts, origin_setting.unwrap_or_default());
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
-    Ok(ImportedModel { name, parts, textures, texture_filters, size, min, max })
+    Ok(ImportedModel {
+        name,
+        parts,
+        textures,
+        texture_filters,
+        size: placed.size,
+        min: placed.min,
+        max: placed.max,
+        authored_center: placed.authored_center,
+        origin_setting,
+    })
 }
 
 /// Per-material accumulator: maps a material key (its index, or -1 for the default
@@ -567,8 +658,20 @@ fn add_primitives(m: &gltf::Mesh, world: Mat4, buffers: &[gltf::buffer::Data], p
     }
 }
 
-/// Recenter every part by the model's combined AABB center; return (size, min, max).
-fn recenter_and_measure(parts: &mut [ImportedPart]) -> (f32, [f32; 3], [f32; 3]) {
+/// A model's measurements once [`place_and_measure`] has placed it.
+struct Placed {
+    size: f32,
+    min: [f32; 3],
+    max: [f32; 3],
+    authored_center: [f32; 3],
+}
+
+/// Place every part as `origin` says and measure the result.
+///
+/// [`ModelOrigin::Centered`] moves every part by the combined AABB's centre:
+/// the import every model has always had, byte for byte. Authored leaves the
+/// vertices where they are and sizes the origin-centred box that holds them.
+fn place_and_measure(parts: &mut [ImportedPart], origin: ModelOrigin) -> Placed {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     for part in parts.iter() {
@@ -579,14 +682,32 @@ fn recenter_and_measure(parts: &mut [ImportedPart]) -> (f32, [f32; 3], [f32; 3])
         }
     }
     let center = (min + max) * 0.5;
-    for part in parts.iter_mut() {
-        for v in &mut part.mesh.vertices {
-            v.pos = [v.pos[0] - center.x, v.pos[1] - center.y, v.pos[2] - center.z];
+    match origin {
+        ModelOrigin::Centered => {
+            for part in parts.iter_mut() {
+                for v in &mut part.mesh.vertices {
+                    v.pos = [v.pos[0] - center.x, v.pos[1] - center.y, v.pos[2] - center.z];
+                }
+            }
+            let half = (max - min) * 0.5;
+            let size = (max - min).max_element().max(1e-6);
+            Placed { size, min: (-half).to_array(), max: half.to_array(), authored_center: center.to_array() }
         }
+        ModelOrigin::Authored => Placed {
+            size: origin_box_edge(min, max),
+            min: min.to_array(),
+            max: max.to_array(),
+            authored_center: center.to_array(),
+        },
     }
-    let half = (max - min) * 0.5;
-    let size = (max - min).max_element().max(1e-6);
-    (size, (-half).to_array(), half.to_array())
+}
+
+/// The longest edge of the smallest box centred on the origin that holds
+/// `min..max`: twice the farthest reach along any axis. What a bounding
+/// sphere at the node's origin must be sized from when the model is not
+/// centred on it.
+pub(crate) fn origin_box_edge(min: Vec3, max: Vec3) -> f32 {
+    (2.0 * min.abs().max(max.abs()).max_element()).max(1e-6)
 }
 
 /// Area-weighted vertex normals for a primitive that ships without them.
@@ -968,5 +1089,171 @@ mod material_tests {
         assert_eq!((t.offset, t.scale, t.rotation), ([0.5, 0.25], [2.0, 3.0], 0.5));
         assert_eq!(m[1].alpha_mode, AlphaMode::Blend);
         assert!(!m[2].double_sided && m[2].alpha_mode == AlphaMode::Opaque, "glTF's defaults");
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::glb_write::{write_glb, WriteMesh, WriteNode};
+
+    /// An axis-aligned box from `lo` to `hi`, as one mesh.
+    fn slab(lo: [f32; 3], hi: [f32; 3]) -> WriteMesh {
+        let [a, b] = [lo, hi];
+        let p = [
+            [a[0], a[1], a[2]], [b[0], a[1], a[2]], [b[0], b[1], a[2]], [a[0], b[1], a[2]],
+            [a[0], a[1], b[2]], [b[0], a[1], b[2]], [b[0], b[1], b[2]], [a[0], b[1], b[2]],
+        ];
+        let quads = [[0, 3, 2, 1], [4, 5, 6, 7], [0, 1, 5, 4], [2, 3, 7, 6], [1, 2, 6, 5], [0, 4, 7, 3]];
+        let mut indices = Vec::new();
+        for q in quads {
+            indices.extend_from_slice(&[q[0], q[1], q[2], q[0], q[2], q[3]]);
+        }
+        WriteMesh { positions: p.to_vec(), normals: vec![[0.0, 1.0, 0.0]; 8], indices, base_color: [1.0; 4], ..Default::default() }
+    }
+
+    fn dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("floptle-origin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A room authored away from the file's origin: a floor 10 × 6 at
+    /// x 10..20, z 4..10, its top at y = 0, and a wall standing on it up to
+    /// y = 3. The collision file a tool generated for it holds the floor
+    /// alone, in the same coordinates — so its bounds are not the art's.
+    fn write_room(d: &Path) -> (PathBuf, PathBuf) {
+        let floor = slab([10.0, -0.5, 4.0], [20.0, 0.0, 10.0]);
+        let wall = slab([10.0, 0.0, 4.0], [10.5, 3.0, 10.0]);
+        let art = d.join("room.glb");
+        let col = d.join("room_collision.glb");
+        std::fs::write(&art, write_glb(&[WriteNode::mesh_node("floor", floor.clone()), WriteNode::mesh_node("wall", wall)], &[], &[], &[])).unwrap();
+        std::fs::write(&col, write_glb(&[WriteNode::mesh_node("floor", floor)], &[], &[], &[])).unwrap();
+        (art, col)
+    }
+
+    /// The highest point of a model at (x, z) = (15, 7): the floor's top,
+    /// where a player would stand.
+    fn floor_top(m: &ImportedModel) -> f32 {
+        m.parts
+            .iter()
+            .flat_map(|p| p.mesh.vertices.iter())
+            .filter(|v| v.pos[1] < m.min[1] + 0.6)
+            .map(|v| v.pos[1])
+            .fold(f32::NEG_INFINITY, f32::max)
+    }
+
+    fn set_origin(model: &Path, sidecar: &str) {
+        std::fs::write(sidecar_path(model), sidecar).unwrap();
+    }
+
+    /// **A model with no setting imports exactly as every model always has**:
+    /// moved onto its bounding box's centre, its bounds symmetric. An old
+    /// project has no sidecar saying otherwise, and must not move.
+    #[test]
+    fn a_model_with_no_setting_is_centred_as_before() {
+        let d = dir("legacy");
+        let (art, _) = write_room(&d);
+        let m = import_geometry(&art).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(m.origin_setting, None);
+        assert_eq!(m.origin(), ModelOrigin::Centered);
+        assert_eq!(m.authored_center, [15.0, 1.25, 7.0]);
+        assert_eq!(m.recentred_by(), m.authored_center);
+        assert_eq!(m.min, [-5.0, -1.75, -3.0]);
+        assert_eq!(m.max, [5.0, 1.75, 3.0]);
+        assert_eq!(m.size, 10.0);
+    }
+
+    /// **The card's case.** Under Centered the art and its generated
+    /// collision are each moved by their OWN bounds, so the collision floor
+    /// lands off the drawn floor (here by 1.5 m vertically — the player falls
+    /// through). Under Authored both keep room coordinates and line up.
+    #[test]
+    fn an_authored_collider_lines_up_with_its_art() {
+        let d = dir("room");
+        let (art, col) = write_room(&d);
+        let (a, c) = (import_geometry(&art).unwrap(), import_geometry(&col).unwrap());
+        let centred_gap = (floor_top(&a) - floor_top(&c)).abs();
+        set_origin(&art, "(origin: Some(Authored))");
+        set_origin(&col, "(origin: Some(Authored))");
+        let (a, c) = (import_geometry(&art).unwrap(), import_geometry(&col).unwrap());
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(centred_gap > 1.0, "the fixture does not show the bug: centred floors {centred_gap} apart");
+        assert_eq!(a.origin(), ModelOrigin::Authored);
+        assert_eq!((floor_top(&a), floor_top(&c)), (0.0, 0.0), "authored floors are not where the file put them");
+        assert_eq!(a.min, [10.0, -0.5, 4.0]);
+        assert_eq!(a.max, [20.0, 3.0, 10.0]);
+        assert_eq!(a.recentred_by(), [0.0; 3]);
+        assert_eq!(a.authored_center, [15.0, 1.25, 7.0], "the bounds centre is still reported");
+    }
+
+    /// An authored model off its origin still fits the sphere the renderer
+    /// culls it by: every vertex within the origin-centred box `size` measures.
+    #[test]
+    fn an_authored_models_size_reaches_from_its_origin() {
+        let d = dir("size");
+        let (art, _) = write_room(&d);
+        set_origin(&art, "(origin: Some(Authored))");
+        let m = import_geometry(&art).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(m.size, 40.0, "twice the farthest reach (x = 20)");
+        for v in m.parts.iter().flat_map(|p| p.mesh.vertices.iter()) {
+            assert!(v.pos.iter().all(|c| c.abs() <= m.size * 0.5), "{:?} is outside the culling box", v.pos);
+        }
+    }
+
+    /// The sidecar is shared with the editor's other per-model settings; the
+    /// importer finds `origin` among them, and an explicit Centered is the
+    /// same import as none.
+    #[test]
+    fn the_origin_is_read_from_a_full_sidecar() {
+        let d = dir("sidecar");
+        let (art, _) = write_room(&d);
+        set_origin(
+            &art,
+            "(reparent: {\"wall\": \"floor\"}, pivot: {\"wall\": (1.0, 2.0, 3.0)}, texture_filter: Some(Smooth), origin: Some(Authored))",
+        );
+        let authored = origin_setting(&art);
+        set_origin(&art, "(origin: Some(Centered))");
+        let centred = import_geometry(&art).unwrap();
+        set_origin(&art, "(reparent: {})");
+        let unset = origin_setting(&art);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(authored, Some(ModelOrigin::Authored));
+        assert_eq!(centred.origin_setting, Some(ModelOrigin::Centered));
+        assert_eq!(centred.min, [-5.0, -1.75, -3.0]);
+        assert_eq!(unset, None);
+    }
+
+    /// The shared geometry cache (colliders, navmesh, shadows) hears a changed
+    /// setting: the vertices moved, so a cached read from before is wrong.
+    #[test]
+    fn the_geometry_cache_follows_the_setting() {
+        let d = dir("cache");
+        let (art, _) = write_room(&d);
+        let before = geometry(&art).unwrap();
+        set_origin(&art, "(origin: Some(Authored))");
+        let after = geometry(&art).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(before.origin(), ModelOrigin::Centered);
+        assert_eq!(after.origin(), ModelOrigin::Authored, "the cache served the old placement");
+    }
+
+    /// A model that keeps its node tree (two objects) is placed by the same
+    /// setting: its renderers subtract `center`, which is zero when authored.
+    #[test]
+    fn a_rigged_model_follows_the_setting_too() {
+        let d = dir("rig");
+        let (art, _) = write_room(&d);
+        let centred = crate::import_rigged(&art).unwrap().expect("two objects keep their tree");
+        set_origin(&art, "(origin: Some(Authored))");
+        let authored = crate::import_rigged(&art).unwrap().expect("two objects keep their tree");
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(centred.center, [15.0, 1.25, 7.0]);
+        assert_eq!(authored.center, [0.0; 3]);
+        assert_eq!(authored.min, [10.0, -0.5, 4.0]);
+        assert_eq!(authored.size, 40.0);
     }
 }

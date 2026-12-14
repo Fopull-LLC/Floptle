@@ -9,8 +9,9 @@
 //! from measured bounds and rounded up:
 //!
 //! * [`radius_from_longest_edge`] — for an imported model, whose
-//!   `ImportedModel::size` is the longest edge of its AABB after recentering
-//!   about that box's own centre; the sphere that certainly contains such a box
+//!   `ImportedModel::size` is the longest edge of the smallest box centred on
+//!   the model's origin that holds it (its own AABB when the import recentred
+//!   it, which is the default); the sphere that certainly contains such a box
 //!   has radius `size · √3/2`.
 //! * [`radius_from_half_extents`] — for anything whose extents are known
 //!   directly (a water box, a tilemap's grid).
@@ -91,10 +92,11 @@ impl Frustum {
 /// The radius of a sphere that certainly contains a model whose AABB's longest
 /// edge is `size`, drawn at `scale`.
 ///
-/// `size` here is exactly `ImportedModel::size` —
-/// `(max - min).max_element()` measured after every part was recentered on the
-/// combined box's centre, so the box is symmetric about the node's own origin and
-/// a sphere at that origin is the right shape to ask about. `scale` takes the
+/// `size` here is exactly `ImportedModel::size` — the longest edge of a box
+/// symmetric about the node's own origin that holds every vertex, so a sphere at
+/// that origin is the right shape to ask about. For a recentred model that box
+/// is its AABB, `(max - min).max_element()`; a model kept at its authored
+/// origin reports the larger box that still reaches from the origin. `scale` takes the
 /// largest component of a non-uniform scale, because a sphere has no axes.
 ///
 /// A model that reported no size at all (a degenerate import) gets a radius big

@@ -670,6 +670,38 @@ impl Editor {
         ok
     }
 
+    /// Choose where a model's origin sits on import (`None` = no setting,
+    /// which imports centred), persisted in its `.rig.ron` sidecar.
+    ///
+    /// The setting moves every vertex, so everything that kept a copy of the
+    /// model's shape lets go of it: the GPU registration (every spelling of
+    /// the path; the ensure sweep re-imports it next frame), the collider
+    /// wireframe, and the shadow-occluder bake. Colliders and the navmesh read
+    /// through `gltf_import::geometry`, whose cache is keyed on the sidecar.
+    pub(crate) fn set_model_origin(&mut self, path: &str, origin: Option<floptle_assets::ModelOrigin>) {
+        let abs = self.resolve_asset_path(path);
+        let mut ov = crate::rig_overrides::RigOverrides::load(&abs);
+        if ov.origin == origin {
+            return;
+        }
+        ov.origin = origin;
+        if let Err(e) = ov.save(&abs) {
+            self.console.push(floptle_script::LogLevel::Error, format!("saving {}: {e}", abs.display()), None);
+            return;
+        }
+        let root = self.project_root.clone();
+        let rel = crate::assets::asset_rel_path(path, &root);
+        let same = |k: &str| crate::assets::asset_rel_path(k, &root) == rel;
+        self.mesh_registry.retain(|k, _| !same(k));
+        self.model_files.retain(|_, first| !same(first));
+        self.mesh_wire_cache.retain(|k, _| !same(k));
+        self.occluder_cache.retain(|k, _| !same(&k.0));
+        self.mesh_occluders.retain(|_, (k, _)| !same(&k.0));
+        if let Some(wanted) = self.occluders_wanted.as_mut() {
+            wanted.retain(|_, (k, _)| !same(&k.0));
+        }
+    }
+
     /// The GPU half of an import: upload a decoded model's parts and textures,
     /// build its rig, and register it under `path`.
     fn install_model(

@@ -1653,6 +1653,8 @@ dependencies = [
  "floptle-vfs",
  "gltf",
  "image",
+ "ron",
+ "serde",
  "serde_json",
 ]
 

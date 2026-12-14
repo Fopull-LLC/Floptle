@@ -27,3 +27,7 @@ floptle-vfs = { path = "../floptle-vfs" }
 base64 = "0.22"
 image = { workspace = true } # loose texture decode (PNG/JPEG) for materials
 serde_json = "1"            # build the glTF JSON chunk for the .glb writer (mirror-apply)
+# A model's import settings live in a `.rig.ron` sidecar beside it; the
+# importer reads the ones that change geometry (`origin`) itself.
+serde = { workspace = true }
+ron = { workspace = true }

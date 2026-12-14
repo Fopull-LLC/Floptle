@@ -39,12 +39,16 @@ pub struct RiggedModel {
     /// Rough world size (rest pose), for framing/preview — same contract as
     /// the static import.
     pub size: f32,
-    /// Rest-pose bounds center in authored space. Skeleton + clips are kept
-    /// exactly as authored (so extracted clips are portable across re-exports);
-    /// renderers subtract this as a placement offset to center the model,
-    /// matching the static import's recentering.
+    /// The placement offset renderers subtract: the rest-pose bounds centre in
+    /// authored space, matching the static import's recentering. Zero for a
+    /// model whose import settings say [`ModelOrigin::Authored`]. Skeleton +
+    /// clips are kept exactly as authored either way (so extracted clips are
+    /// portable across re-exports).
+    ///
+    /// [`ModelOrigin::Authored`]: crate::gltf_import::ModelOrigin::Authored
     pub center: [f32; 3],
-    /// Axis-aligned rest bounds, center-relative (`min == -max`-ish).
+    /// Axis-aligned rest bounds, relative to `center` (`min == -max`-ish when
+    /// centred).
     pub min: [f32; 3],
     pub max: [f32; 3],
 }
@@ -412,9 +416,11 @@ pub(crate) fn build_rigged(
     if !min.is_finite() || !max.is_finite() {
         return Err(ImportError::NoGeometry);
     }
-    let center = (min + max) * 0.5;
-
-    let size = (max - min).max_element().max(1e-6);
+    // The model's import settings choose whether that offset is applied.
+    let (center, size) = match crate::gltf_import::origin_setting(path).unwrap_or_default() {
+        crate::gltf_import::ModelOrigin::Centered => ((min + max) * 0.5, (max - min).max_element().max(1e-6)),
+        crate::gltf_import::ModelOrigin::Authored => (Vec3::ZERO, crate::gltf_import::origin_box_edge(min, max)),
+    };
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("model").to_string();
     Ok(Some(RiggedModel {
         name,
