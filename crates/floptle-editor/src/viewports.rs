@@ -476,6 +476,11 @@ impl Editor {
             if let Some(gpu) = self.gpu.as_ref() {
                 self.camera_stacks.composite_after(gpu, size, n, &cv);
             }
+            // A clear leaves the target holding premultiplied colour (see
+            // `CameraDraws::clear`); the UI draws it back as straight.
+            if let Some(uir) = self.ui_render.as_mut() {
+                uir.set_premultiplied(tex, r.draws.clear.is_some());
+            }
             self.render_target_last.insert(r.name, elapsed);
         }
     }

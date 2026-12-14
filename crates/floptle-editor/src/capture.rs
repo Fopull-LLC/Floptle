@@ -93,7 +93,9 @@ pub(crate) fn render_frame_texture(
     let draws = stack_of
         .filter(|e| floptle_core::active_camera(&ed.world) != Some(*e))
         .and_then(|e| match ed.world.get::<Matter>(e) {
-            Some(Matter::Camera { draws, .. }) => Some(*draws),
+            // Not its clear: that is the background of its render target,
+            // which a photograph through the post chain is not.
+            Some(Matter::Camera { draws, .. }) => Some(floptle_core::CameraDraws { clear: None, ..*draws }),
             _ => None,
         })
         .unwrap_or_default();

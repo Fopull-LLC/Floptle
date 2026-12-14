@@ -78,7 +78,7 @@ fn main() {
         light_color: [1.0, 0.98, 0.92, 0.0],
         ambient: [0.25, 0.27, 0.33, 0.0],
         bg: [1.0, 0.0, 1.0, 1.0], // MAGENTA — any terrain gap shows as magenta
-        center: [0.0; 4],
+        clear: [0.0; 4],
         params: [0.0, 0.0, 0.0, 0.0],
         vol_center: { let mut a = [[0.0f32; 4]; floptle_render::MAX_VOLUMES]; a[0] = [cr.x, cr.y, cr.z, 1.0]; a },
         vol_half: { let mut a = [[1.0f32, 1.0, 1.0, 0.5]; floptle_render::MAX_VOLUMES]; a[0] = [16.0, 7.0, 16.0, 0.1]; a },

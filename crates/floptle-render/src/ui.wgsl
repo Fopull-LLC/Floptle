@@ -277,7 +277,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // non-uniform control flow, and a browser's WGSL compiler refuses an
     // implicit-derivative `textureSample` inside one — it took the whole UI
     // module with it. The shadow kinds pay one sample of the 1x1 white default.
-    let texel = textureSample(tex, samp, in.uv);
+    let sampled = textureSample(tex, samp, in.uv);
+    // A render target that clears holds PREMULTIPLIED colour (`params.w`):
+    // everything drawn into it blended onto its clear that way. Back to
+    // straight here, after the filter — filtering premultiplied texels and
+    // dividing is what keeps a soft edge from picking up the black of the
+    // transparent pixels beside it — so every kind and blend mode below
+    // takes it as it takes any other picture.
+    let texel = select(
+        sampled,
+        vec4<f32>(sampled.rgb / max(sampled.a, 1e-6), sampled.a),
+        in.params.w > 0.5 && sampled.a > 0.0,
+    );
     let tint = vec4<f32>(srgb_to_linear(in.color.rgb), in.color.a);
     let r = corner_radius(in.local, in.half_size, in.radius);
 

@@ -2975,6 +2975,7 @@ pub(crate) fn apply_rich_sets(
                 sky,
                 terrain,
                 fog,
+                clear,
             } => {
                 // A node that is not a camera becomes one, the way setPrimitive
                 // and setTerrain also set the node's Matter.
@@ -3069,6 +3070,9 @@ pub(crate) fn apply_rich_sets(
                     if let Some(v) = want {
                         *have = v;
                     }
+                }
+                if let Some(v) = clear {
+                    draws.clear = v;
                 }
             }
             // Both write the element's text spec, creating it if the element
@@ -3609,11 +3613,36 @@ pub const HANDLE_KEYS: &[(&str, &str)] = &[
 /// Every key `node:setParent(other, {...})` reads.
 pub(crate) const SET_PARENT_KEYS: &[&str] = &["keepWorld"];
 
+/// `clear =` in `node:setCamera{...}`: `"transparent"`, `"sky"` (the
+/// default, back to drawing the sky) or a colour, `{r, g, b, a}` or
+/// `color(...)`. `None` when the key is absent; `Some(None)` is the sky.
+fn camera_clear(t: &Table, call: &str) -> mlua::Result<Option<Option<[f32; 4]>>> {
+    match t.get::<Value>("clear")? {
+        Value::Nil => Ok(None),
+        Value::String(s) => match s.to_str()?.to_ascii_lowercase().as_str() {
+            "transparent" => Ok(Some(Some([0.0; 4]))),
+            "sky" => Ok(Some(None)),
+            other => Err(mlua::Error::runtime(format!(
+                "{call}: `clear = \"{other}\"` — expected \"transparent\", \"sky\" or a colour \
+                 such as {{r = 0, g = 0, b = 0, a = 0.5}}"
+            ))),
+        },
+        Value::Table(c) => {
+            let [r, g, b, a] = read_color(&c)?;
+            Ok(Some(Some([r.max(0.0), g.max(0.0), b.max(0.0), a.clamp(0.0, 1.0)])))
+        }
+        other => Err(mlua::Error::runtime(format!(
+            "{call}: `clear` is {}, not \"transparent\", \"sky\" or a colour",
+            other.type_name()
+        ))),
+    }
+}
+
 /// Every key `node:setCamera{...}` reads. Anything else is refused, naming the
 /// nearest real one.
 pub(crate) const CAMERA_KEYS: &[&str] = &[
     "fovY", "active", "target", "width", "height", "hz", "cullMask", "projection", "orthoHeight",
-    "stack", "post", "shadows", "sky", "terrain", "fog", "near", "far",
+    "stack", "post", "shadows", "sky", "terrain", "fog", "near", "far", "clear",
 ];
 
 /// Every key `node:setMaterial{...}` reads.
@@ -8024,6 +8053,7 @@ fn node_construction_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlu
                         sky: opt_bool(&t, CALL, "sky")?,
                         terrain: opt_bool(&t, CALL, "terrain")?,
                         fog: opt_bool(&t, CALL, "fog")?,
+                        clear: camera_clear(&t, CALL)?,
                     },
                 ));
                 Ok(())

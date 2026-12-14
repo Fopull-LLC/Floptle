@@ -1147,7 +1147,20 @@ impl Editor {
         }
         // An orthographic camera's sky, through its field of view.
         sky_params[2] = cam.projection.sky_spread();
-        let clear = [sky_solid[0], sky_solid[1], sky_solid[2], 1.0];
+        let sky_bg = [sky_solid[0], sky_solid[1], sky_solid[2], 1.0];
+        // A render target's clear replaces the background: premultiplied, as
+        // everything drawn over it blends onto it that way, and with its
+        // alpha kept so a UI image wearing the target shows what is behind
+        // it. Not on a stacked layer, which is always transparent.
+        let clear_bg = opts.draws.clear_premultiplied().filter(|_| !opts.overlay);
+        // Whether the sky is drawn behind the picture at all. With a clear
+        // it is not, whatever `sky` says; `sky` then only keeps it in the
+        // reflections.
+        let sky_behind = clear_bg.is_none();
+        if !sky_behind {
+            sky_params[3] = 1.0;
+        }
+        let clear = clear_bg.unwrap_or(sky_bg);
         // SDF AO from the scene's PostProcess node shades SDF matter in offscreen
         // views too (previews + the split Game viewport).
         let (_, rm_ao_params) = post_process_uniforms(&self.world);
@@ -1303,10 +1316,12 @@ impl Editor {
         let rm_draw = !opts.overlay
             && (show_blobs
                 || (opts.draws.terrain && !self.terrains.is_empty())
-                || sky_params[0] >= 0.5
-                || sky_active // a procedural sky shader must run the raymarch (sky pass)
+                // A sky to draw behind the picture runs it; a clear, drawn
+                // instead, does not.
+                || (sky_behind && sky_params[0] >= 0.5)
+                || (sky_behind && sky_active) // a procedural sky shader must run the raymarch (sky pass)
                 // …and so must an atmosphere, the same as the window gather.
-                || (opts.draws.sky && atmo_meta[0] >= 1.0)
+                || (sky_behind && opts.draws.sky && atmo_meta[0] >= 1.0)
                 || !self.flsl_shape_slots.is_empty());
         // Reflections in an offscreen view, on exactly the terms the window gets
         // them: this view's own stored picture, allocated the first frame it is
@@ -1366,8 +1381,8 @@ impl Editor {
                 light_dir: sun,
                 light_color: [light_node.color[0] * li, light_node.color[1] * li, light_node.color[2] * li, 0.0],
                 ambient: [light_node.ambient[0], light_node.ambient[1], light_node.ambient[2], 0.0],
-                bg: [clear[0], clear[1], clear[2], 1.0],
-                center: [0.0; 4],
+                bg: sky_bg,
+                clear: clear_bg.unwrap_or([0.0; 4]),
                 params: [elapsed, if show_blobs { n as f32 } else { 0.0 }, 0.0, 0.0],
                 vol_center: [[0.0; 4]; floptle_render::MAX_VOLUMES],
                 vol_half: [[1.0, 1.0, 1.0, 0.5]; floptle_render::MAX_VOLUMES],
@@ -1508,7 +1523,7 @@ impl Editor {
         // The cloud layers, resolved before the renderer is borrowed. A
         // stacked layer leaves them to the camera beneath, and a camera that
         // draws no sky draws no clouds in it.
-        let cloud_frame = if opts.overlay || !opts.draws.sky { None } else { self.prepare_clouds(cam.world_position) };
+        let cloud_frame = if opts.overlay || !opts.draws.sky || !sky_behind { None } else { self.prepare_clouds(cam.world_position) };
         if let (
             Some(gpu),
             Some(raster),

@@ -1634,6 +1634,11 @@ pub enum MatterDoc {
         /// What it draws besides its nodes; all on when absent.
         #[serde(default, skip_serializing_if = "CameraDrawsDoc::is_all")]
         draws: CameraDrawsDoc,
+        /// A render target's background instead of the sky: RGBA, with the
+        /// alpha kept in the texture. `Some((0.0, 0.0, 0.0, 0.0))` is
+        /// transparent. Absent, and not written, it is the sky as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear: Option<[f32; 4]>,
         /// A perspective camera's near and far planes, metres; 0.05 and
         /// 300 km, and not written, when absent.
         #[serde(default = "default_camera_near", skip_serializing_if = "is_default_camera_near")]
@@ -2181,7 +2186,7 @@ impl From<floptle_core::CameraDraws> for CameraDrawsDoc {
 
 impl From<CameraDrawsDoc> for floptle_core::CameraDraws {
     fn from(d: CameraDrawsDoc) -> Self {
-        Self { shadows: d.shadows, sky: d.sky, terrain: d.terrain, fog: d.fog }
+        Self { shadows: d.shadows, sky: d.sky, terrain: d.terrain, fog: d.fog, clear: None }
     }
 }
 
@@ -2648,6 +2653,7 @@ impl From<&Matter> for MatterDoc {
                 near,
                 far,
             } => MatterDoc::Camera {
+                clear: draws.clear,
                 fov_y: *fov_y,
                 active: *active,
                 target: target.clone(),
@@ -2926,6 +2932,7 @@ impl MatterDoc {
                 stack,
                 post_after,
                 draws,
+                clear,
                 near,
                 far,
             } => {
@@ -2946,7 +2953,7 @@ impl MatterDoc {
                     ortho_height: Matter::clamp_ortho_height(*ortho_height),
                     stack: stack.clone(),
                     post_after: *post_after,
-                    draws: (*draws).into(),
+                    draws: floptle_core::CameraDraws { clear: *clear, ..(*draws).into() },
                     near,
                     far,
                 }
@@ -6956,7 +6963,7 @@ mod tests {
                     terrain_fine_paint: None,
                     name: "eye".into(),
                     transform: TransformDoc::default(),
-                    matter: MatterDoc::Camera { fov_y: 1.0, active: true, target: String::new(), cull_mask: u32::MAX, target_w: Matter::TARGET_W, target_h: Matter::TARGET_H, target_hz: 0.0, ortho: false, ortho_height: Matter::ORTHO_HEIGHT, stack: Vec::new(), post_after: false, draws: Default::default(), near: 0.05, far: 300_000.0 },
+                    matter: MatterDoc::Camera { fov_y: 1.0, active: true, target: String::new(), cull_mask: u32::MAX, target_w: Matter::TARGET_W, target_h: Matter::TARGET_H, target_hz: 0.0, ortho: false, ortho_height: Matter::ORTHO_HEIGHT, stack: Vec::new(), post_after: false, draws: Default::default(), clear: None, near: 0.05, far: 300_000.0 },
                     object_materials: Default::default(),
                     tint: None,
                     tint_rim: None,
@@ -7162,7 +7169,7 @@ mod tests {
         let eye = snap.nodes.iter().find(|n| n.name == "eye").unwrap();
         assert_eq!(
             eye.matter,
-            MatterDoc::Camera { fov_y: 1.0, active: true, target: String::new(), cull_mask: u32::MAX, target_w: Matter::TARGET_W, target_h: Matter::TARGET_H, target_hz: 0.0, ortho: false, ortho_height: Matter::ORTHO_HEIGHT, stack: Vec::new(), post_after: false, draws: Default::default(), near: 0.05, far: 300_000.0 }
+            MatterDoc::Camera { fov_y: 1.0, active: true, target: String::new(), cull_mask: u32::MAX, target_w: Matter::TARGET_W, target_h: Matter::TARGET_H, target_hz: 0.0, ortho: false, ortho_height: Matter::ORTHO_HEIGHT, stack: Vec::new(), post_after: false, draws: Default::default(), clear: None, near: 0.05, far: 300_000.0 }
         );
     }
 

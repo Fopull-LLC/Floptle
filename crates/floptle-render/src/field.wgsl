@@ -20,7 +20,7 @@ struct Globals {
     light_color: vec4<f32>,
     ambient: vec4<f32>,
     bg: vec4<f32>,
-    center: vec4<f32>,      // (unused legacy field; blobs now live in `blobs`)
+    clear: vec4<f32>,       // a render target's premultiplied clear; the background when sky_params.w = 1
     params: vec4<f32>,      // x = time, y = blob count, z = blob↔volume blend k, w = volume count
     // Up to 16 baked volumes, EACH at its native voxel resolution inside one shared
     // 3D atlas (no combined-grid resolution spread — multi-volume terrain).

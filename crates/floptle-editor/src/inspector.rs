@@ -2236,6 +2236,38 @@ fn camera_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
             }
         }
     });
+    // What a render target's picture starts from: the sky, or a colour whose
+    // alpha survives into rt:<name>, so a portrait over a UI panel shows the
+    // panel around what it filmed.
+    if !target.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("background").on_hover_text(
+                "what the target's picture starts from. sky: the scene's sky, as \
+                 before. transparent: nothing, so a UI image wearing rt:<name> shows \
+                 the panel behind it. colour: a colour, alpha included.",
+            );
+            let mut changed = false;
+            if ui.selectable_label(draws.clear.is_none(), "sky").clicked() && draws.clear.is_some() {
+                draws.clear = None;
+                changed = true;
+            }
+            if ui.selectable_label(draws.clear == Some([0.0; 4]), "transparent").clicked() {
+                draws.clear = Some([0.0; 4]);
+                changed = true;
+            }
+            let coloured = draws.clear.is_some_and(|c| c != [0.0; 4]);
+            if ui.selectable_label(coloured, "colour").clicked() && !coloured {
+                draws.clear = Some([0.0, 0.0, 0.0, 1.0]);
+                changed = true;
+            }
+            if let Some(c) = draws.clear.as_mut().filter(|c| **c != [0.0; 4]) {
+                changed |= ui.color_edit_button_rgba_unmultiplied(c).changed();
+            }
+            if changed {
+                ctx.cmd.inspector_changed = true;
+            }
+        });
+    }
 }
 
 /// Point light: colour, range and shadow knobs, and where the scene stands against the light cap.

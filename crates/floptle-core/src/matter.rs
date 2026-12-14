@@ -2757,7 +2757,7 @@ impl Matter {
 /// What a camera draws besides the nodes on its layers (see
 /// [`Matter::Camera`]). Each is a fixed cost whatever the camera's size, which
 /// is most of what a small render-target camera pays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CameraDraws {
     /// The sun's shadow map: off, what it films is lit as in open sun.
     pub shadows: bool,
@@ -2768,11 +2768,23 @@ pub struct CameraDraws {
     pub terrain: bool,
     /// Distance and volumetric fog.
     pub fog: bool,
+    /// What a render-target camera's picture starts from instead of the
+    /// sky: an RGBA colour, in the Skybox colour's terms, with alpha that
+    /// survives into `rt:<name>`. `[0, 0, 0, 0]` is a transparent
+    /// background, so a portrait laid over a UI panel shows the panel
+    /// behind what it filmed.
+    ///
+    /// `None` (the default) is the sky, or the skybox's solid colour with
+    /// the sky off, exactly as before there was a choice. A clear replaces
+    /// the background whatever `sky` says: with `sky` on the sky still
+    /// lights reflections, it is only not drawn behind. Only a render
+    /// target reads it; the game's own view and a stacked camera do not.
+    pub clear: Option<[f32; 4]>,
 }
 
 impl Default for CameraDraws {
     fn default() -> Self {
-        Self { shadows: true, sky: true, terrain: true, fog: true }
+        Self { shadows: true, sky: true, terrain: true, fog: true, clear: None }
     }
 }
 
@@ -2780,6 +2792,18 @@ impl CameraDraws {
     /// Everything on: what every camera drew before there was a choice.
     pub fn all(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The clear as a render target stores it: premultiplied by its alpha.
+    /// A target's pixels are premultiplied colour — everything drawn over a
+    /// clear blends onto it that way — so the background has to be too, or
+    /// a half-transparent clear would glow by its own colour where it should
+    /// let half of what is behind it through.
+    pub fn clear_premultiplied(&self) -> Option<[f32; 4]> {
+        self.clear.map(|[r, g, b, a]| {
+            let a = a.clamp(0.0, 1.0);
+            [r.max(0.0) * a, g.max(0.0) * a, b.max(0.0) * a, a]
+        })
     }
 }
 

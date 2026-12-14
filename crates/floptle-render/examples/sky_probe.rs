@@ -100,7 +100,7 @@ fn main() {
         light_color: [1.0, 0.98, 0.92, 0.0],
         ambient: [0.12, 0.12, 0.16, 0.0],
         bg: [1.0, 0.0, 1.0, 1.0], // magenta: if this shows, the sky path failed
-        center: [0.0; 4],
+        clear: [0.0; 4],
         params: [0.0, 0.0, 0.0, 0.0],
         sky_params: [1.0, 0.0, 0.0, 0.0],
         ..Default::default()

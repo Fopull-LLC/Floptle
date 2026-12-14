@@ -2743,6 +2743,9 @@ pub enum RichSet {
         sky: Option<bool>,
         terrain: Option<bool>,
         fog: Option<bool>,
+        /// `clear = "transparent" | "sky" | {r, g, b, a}`: a render target's
+        /// background. `Some(None)` is back to the sky.
+        clear: Option<Option<[f32; 4]>>,
     },
     /// `node:setCameraRoom{ width =, height =, section = }` — make this node
     /// a room for 2D cameras, or retune one. `off = true` removes it.

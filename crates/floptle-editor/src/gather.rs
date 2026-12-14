@@ -577,7 +577,7 @@ impl Editor {
                 light_color: [light_node.color[0] * li, light_node.color[1] * li, light_node.color[2] * li, 0.0],
                 ambient: [light_node.ambient[0], light_node.ambient[1], light_node.ambient[2], 0.0],
                 bg: [clear[0], clear[1], clear[2], 1.0],
-                center: [0.0; 4],
+                clear: [0.0; 4],
                 params: [elapsed, n as f32, 0.0, 0.0],
                 vol_center: [[0.0; 4]; floptle_render::MAX_VOLUMES],
                 vol_half: [[1.0, 1.0, 1.0, 0.5]; floptle_render::MAX_VOLUMES],

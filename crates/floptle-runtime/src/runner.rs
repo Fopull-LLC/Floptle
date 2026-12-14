@@ -466,7 +466,7 @@ impl Runner {
             light_color: [1.0, 0.98, 0.92, 0.0],
             ambient: [0.12, 0.12, 0.16, 0.0],
             bg: [clear[0] as f32, clear[1] as f32, clear[2] as f32, 1.0],
-            center: [0.0; 4],
+            clear: [0.0; 4],
             // z = blob↔volume blend k (the cube fuses into the blob across 0.7).
             params: [self.app.time.elapsed as f32, 1.0, 0.7, 0.0],
             vol_center,

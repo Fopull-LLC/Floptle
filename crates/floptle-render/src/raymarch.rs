@@ -22,8 +22,11 @@ pub struct RaymarchGlobals {
     pub light_color: [f32; 4],
     pub ambient: [f32; 4],
     pub bg: [f32; 4],
-    /// Unused legacy field (blobs now live in `blobs`).
-    pub center: [f32; 4],
+    /// A render target's clear, premultiplied RGBA: what the background is
+    /// when `sky_params.w` is 1, written as it is — no sky, no fog, and its
+    /// alpha kept. `bg` stays the sky's own colour either way, because the
+    /// environment capture still draws the sky from it.
+    pub clear: [f32; 4],
     /// x = time, y = blob count, z = blob↔volume blend radius k,
     /// w = uploaded volume count (patched by the renderer at draw time).
     pub params: [f32; 4],
@@ -72,7 +75,8 @@ pub struct RaymarchGlobals {
     pub blob_rim: [[f32; 4]; 16],
     /// Skybox: x = mode (0 = solid `bg`, 1 = equirect texture), y = size (unused by the
     /// shader; the sky is at infinity), z = an orthographic camera's sky spread
-    /// (`Projection::sky_spread`; 0 = perspective, the view's own rays), w unused.
+    /// (`Projection::sky_spread`; 0 = perspective, the view's own rays), w = 1
+    /// when the background is `clear` rather than the sky.
     pub sky_params: [f32; 4],
     /// Sky texture tint (rgb × the sampled texel), a = unused.
     pub sky_tint: [f32; 4],
@@ -320,7 +324,7 @@ impl Default for RaymarchGlobals {
             light_color: [0.0; 4],
             ambient: [0.0; 4],
             bg: [0.0; 4],
-            center: [0.0; 4],
+            clear: [0.0; 4],
             params: [0.0; 4],
             vol_center: [[0.0; 4]; MAX_VOLUMES],
             vol_half: [[1.0, 1.0, 1.0, 0.5]; MAX_VOLUMES],
@@ -2349,7 +2353,9 @@ impl Raymarch {
         // appears windowed (the camera moves every frame; a fixed-pose headless
         // probe never hits it). Clearing to the sky colour makes that fallback the
         // sky instead of black, so the flicker is impossible by construction.
-        let bg = globals.bg;
+        // A camera with a clear starts from it instead: the background
+        // below is that colour, so the fallback is too.
+        let bg = if globals.sky_params[3] > 0.5 { globals.clear } else { globals.bg };
         let clear = wgpu::LoadOp::Clear(wgpu::Color {
             r: bg[0] as f64,
             g: bg[1] as f64,

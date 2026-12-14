@@ -33,7 +33,7 @@ pub struct UiInstance {
     pub color: [f32; 4],
     pub border_color: [f32; 4],
     /// feather px, kind (0 shape/image, 1 glyph, 2 shadow, 3 inset), clip
-    /// radius px, unused.
+    /// radius px, 1 when the picture holds premultiplied colour.
     pub params: [f32; 4],
     /// u0, v0, u1, v1.
     pub uv: [f32; 4],
@@ -490,6 +490,10 @@ pub struct Ui {
     /// keyed by texture id, and remade when the picture changes size or is
     /// painted. See [`Ui::ensure_mipped`].
     mipped: HashMap<u32, Mipped>,
+    /// Pictures holding premultiplied colour — a render target whose camera
+    /// clears — which the shader turns back to straight after it samples.
+    /// See [`Ui::set_premultiplied`].
+    premultiplied: HashSet<u32>,
 }
 
 /// A UI copy of a project picture with a full mip chain, sampled trilinearly
@@ -907,6 +911,7 @@ impl Ui {
         Ui {
             mip_pipeline,
             mipped: HashMap::new(),
+            premultiplied: HashSet::new(),
             pipeline,
             pipeline_world,
             globals_buf,
@@ -1055,6 +1060,19 @@ impl Ui {
             {
                 self.ensure_mipped(gpu, raster, id);
             }
+        }
+    }
+
+    /// Say whether picture `id` holds premultiplied colour. A render target
+    /// whose camera clears does: its pixels are what was drawn blended onto
+    /// the clear, so a soft edge is already multiplied by its own alpha, and
+    /// drawn as an ordinary picture it would be multiplied again and fringe
+    /// dark. Every other picture is straight, and stays as it draws.
+    pub fn set_premultiplied(&mut self, id: TexId, on: bool) {
+        if on {
+            self.premultiplied.insert(id.0);
+        } else {
+            self.premultiplied.remove(&id.0);
         }
     }
 
@@ -1817,7 +1835,16 @@ impl Ui {
                 rect,
                 color: q.color,
                 border_color: q.border_color,
-                params: [q.feather * scale, kind, clip_r, 0.0],
+                // w: the picture is premultiplied (see `set_premultiplied`).
+                params: [
+                    q.feather * scale,
+                    kind,
+                    clip_r,
+                    match tex {
+                        UiTex::Tex(id) if self.premultiplied.contains(&id.0) => 1.0,
+                        _ => 0.0,
+                    },
+                ],
                 uv,
                 clip,
                 fade,

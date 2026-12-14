@@ -875,7 +875,16 @@ fn fs(in: VOut) -> FsOut {
         // test to it whatever its colour, so its atmosphere and its fog are not
         // worth working out. Writing the depth turns off the early test that
         // would have skipped this fragment on its own.
-        out.color = vec4<f32>(G.bg.rgb, 1.0);
+        out.color = background_or(vec4<f32>(G.bg.rgb, 1.0));
+        out.depth = 1.0;
+        drawn = true;
+    }
+    if (!drawn && G.sky_params.w > 0.5) {
+        // A render target that clears: the background is its colour, alpha
+        // and all, with no sky behind it and no fog laid over it — fogging a
+        // transparent pixel would give it a colour and the composite would
+        // lay that over whatever the picture is shown on.
+        out.color = G.clear;
         out.depth = 1.0;
         drawn = true;
     }
@@ -894,6 +903,12 @@ fn fs(in: VOut) -> FsOut {
         out.depth = 1.0;
     }
     return out;
+}
+
+// What the background is where nothing was hit: `sky` as the scene draws
+// it, or a render target's clear (`sky_params.w`), which replaces it.
+fn background_or(sky: vec4<f32>) -> vec4<f32> {
+    return select(sky, G.clear, G.sky_params.w > 0.5);
 }
 
 // Silhouette mask: 1.0 where the matter field is hit and in front of the camera,

@@ -3061,6 +3061,7 @@ fn default_camera_node() -> floptle_scene::NodeDoc {
             ortho_height: floptle_core::Matter::ORTHO_HEIGHT,
             stack: Vec::new(),
             draws: Default::default(),
+            clear: None,
             post_after: false,
             near: floptle_core::Matter::CAMERA_NEAR,
             far: floptle_core::Matter::CAMERA_FAR,
