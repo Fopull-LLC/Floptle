@@ -224,6 +224,8 @@ struct Lights {
     // xy = the viewport in pixels. Not the G-buffer's size — that only ever
     // grows, and one renderer serves several viewports in a frame.
     viewport: vec4<f32>,
+    // xy = the sorting ranks with a caster anywhere in the frame, a bit each.
+    casters: vec4<u32>,
     // xyz = camera-relative position, w = range.
     pos: array<vec4<f32>, 16>,
     // rgb = colour × intensity.
@@ -252,6 +254,18 @@ struct Lights {
 @group(1) @binding(0) var g_albedo: texture_2d<f32>;
 @group(1) @binding(1) var g_surface: texture_2d<f32>;
 @group(1) @binding(2) var g_depth: texture_2d<f32>; // the depth, bound as a float: GLSL cannot fetch from a depth sampler
+// Which sorting ranks have a caster anywhere in each BLOCK × BLOCK square of
+// the frame, as a 64-bit set — written by `fs_casters` from `g_surface`, read
+// by the march to step over whole squares nothing in can stop the light.
+@group(2) @binding(0) var g_casters: texture_2d<u32>;
+// The same, a level up: each texel the union of FAR × FAR of the squares above,
+// so open air is crossed a big square at a time (`fs_casters_far`).
+@group(2) @binding(1) var g_casters_far: texture_2d<u32>;
+
+/// The side of one square of the caster map, in pixels.
+const BLOCK: i32 = 8;
+/// The side of one square of the far map, in squares of the near one.
+const FAR: i32 = 8;
 
 struct FullOut {
     @builtin(position) clip: vec4<f32>,
@@ -293,6 +307,56 @@ struct Delta {
 /// shifting by 40 would be an out-of-range shift rather than a big number.
 fn reaches(i: u32, r: u32) -> bool {
     return (L.mask[i][r >> 5u] & (1u << (r & 31u))) != 0u;
+}
+
+/// Rank `r` as a bit of a 64-bit set held in two words, the shape the caster
+/// map and a light's mask share.
+fn rank_bit(r: u32) -> vec2<u32> {
+    let b = 1u << (r & 31u);
+    return select(vec2<u32>(b, 0u), vec2<u32>(0u, b), r >= 32u);
+}
+
+/// The caster map: one texel per BLOCK × BLOCK square, the set of sorting
+/// ranks with a surface that casts anywhere in it. Built once per frame from
+/// the G-buffer, for every light and every pixel to share.
+///
+/// Conservative by construction: a rank is in a square's set if any texel of
+/// it casts at all, whatever its alpha, so the march can only ever skip a
+/// square in which every sample would have read "nothing here".
+@fragment
+fn fs_casters(in: FullOut) -> @location(0) vec4<u32> {
+    let base = vec2<i32>(in.clip.xy) * BLOCK;
+    let dims = vec2<i32>(textureDimensions(g_surface));
+    var bits = vec2<u32>(0u);
+    for (var y = 0; y < BLOCK; y = y + 1) {
+        for (var x = 0; x < BLOCK; x = x + 1) {
+            let p = base + vec2<i32>(x, y);
+            if (p.x < dims.x && p.y < dims.y) {
+                let g = textureLoad(g_surface, p, 0);
+                if (g.a > 0.25) {
+                    bits = bits | rank_bit(u32(round(g.r * 63.0)));
+                }
+            }
+        }
+    }
+    return vec4<u32>(bits, 0u, 0u);
+}
+
+/// The far map: the near map's sets OR-ed over FAR × FAR of its squares.
+@fragment
+fn fs_casters_far(in: FullOut) -> @location(0) vec4<u32> {
+    let base = vec2<i32>(in.clip.xy) * FAR;
+    let dims = vec2<i32>(textureDimensions(g_casters));
+    var bits = vec2<u32>(0u);
+    for (var y = 0; y < FAR; y = y + 1) {
+        for (var x = 0; x < FAR; x = x + 1) {
+            let p = base + vec2<i32>(x, y);
+            if (p.x < dims.x && p.y < dims.y) {
+                bits = bits | textureLoad(g_casters, p, 0).xy;
+            }
+        }
+    }
+    return vec4<u32>(bits, 0u, 0u);
 }
 
 /// How bright light `i` is at distance `d` — the authorable ramp.
@@ -396,12 +460,33 @@ fn to_screen(at: vec3<f32>) -> vec3<f32> {
 /// * **It never marches past the light.** The segment ends there, so a caster
 ///   on the far side of a lamp does not shade the near side.
 ///
-/// `own_rank` is the receiver's sorting layer when it casts `others`, -1 when
-/// not: every caster on that layer is then passed through, the surface's own
-/// body among them, so a big painted surface does not shade itself in streaks
-/// wherever its art has a soft-edged detail line to "leave" through.
-fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool, own_rank: i32) -> f32 {
+/// `ignore` is a set of sorting ranks (one bit per rank, the caster map's
+/// shape) whose casters this receiver is never shaded by. It holds the
+/// receiver's own layer when it casts `others`: every caster on that layer is
+/// then passed through, the surface's own body among them, so a big painted
+/// surface does not shade itself in streaks wherever its art has a soft-edged
+/// detail line to "leave" through.
+///
+/// ## What it costs
+///
+/// One sample per pixel of the segment is the rule the picture depends on, but
+/// most of a long segment crosses open air — a sun's shadow is traced a
+/// quarter of the screen, from every lit pixel. So the walk reads the caster
+/// maps first: a square with nothing in it this light could be stopped by is
+/// stepped over whole, to the first sample past it — a 64-pixel one where the
+/// far map allows, else an 8-pixel one. Every sample skipped is
+/// one that would have read "nothing here", and the march does for a run of
+/// those exactly what it does for one, so the answer is the same to the bit
+/// and only the work changes. A light with no caster it can meet at all, and a
+/// segment that leaves the frame, stop there.
+fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool, ignore: vec2<u32>) -> f32 {
     if (steps < 1.0 || L.falloff[i].z <= 0.0) {
+        return 0.0;
+    }
+    // The ranks that can stop this light for this receiver: on a layer it
+    // reaches, not ignored, and with a caster somewhere in the frame.
+    let want = L.mask[i].xy & frame_casters() & ~ignore;
+    if (all(want == vec2<u32>(0u))) {
         return 0.0;
     }
     let seg = light_px - origin_px;
@@ -410,6 +495,8 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     // pixels, so neighbouring pixels disagreed about a thin wall and the floor
     // streaked in lines fanning out from the lamp.
     let n = i32(min(ceil(length(seg)), steps));
+    let per = 1.0 / f32(n + 1);
+    let frame = vec2<i32>(L.viewport.xy);
     let translucent = L.count.w > 0.5;
     var left_self = !self_casts;
     // What gets through, and the most opaque texel of the caster being
@@ -418,14 +505,71 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     // two curtains one after the other stop more than one.
     var through = 1.0;
     var run = 0.0;
-    for (var s = 1; s <= n; s = s + 1) {
-        let p = vec2<i32>(floor(origin_px + seg * (f32(s) / f32(n + 1))));
+    var s = 1;
+    loop {
+        if (s > n) {
+            break;
+        }
+        let p = vec2<i32>(floor(origin_px + seg * (f32(s) * per)));
+        // Off the frame: the G-buffer holds nothing there, and a straight
+        // segment that has left a rectangle does not come back into it.
+        if (any(p < vec2<i32>(0)) || any(p >= frame)) {
+            break;
+        }
+        // The biggest square around this sample with nothing in it that can
+        // stop the light: a far one, else a near one, else none.
+        var size = 0;
+        var corner = vec2<i32>(0);
+        let far_blk = p / (BLOCK * FAR);
+        if (all((textureLoad(g_casters_far, far_blk, 0).xy & want) == vec2<u32>(0u))) {
+            size = BLOCK * FAR;
+            corner = far_blk * size;
+        } else {
+            let blk = p / BLOCK;
+            if (all((textureLoad(g_casters, blk, 0).xy & want) == vec2<u32>(0u))) {
+                size = BLOCK;
+                corner = blk * BLOCK;
+            }
+        }
+        if (size > 0) {
+            // Nothing in this square can stop the light. Every sample in it
+            // reads empty, so jump to the first one past it and do once what
+            // an empty sample does.
+            let lo = vec2<f32>(corner);
+            let hi = lo + f32(size);
+            var t = 2.0;
+            if (seg.x > 0.0) {
+                t = min(t, (hi.x - origin_px.x) / seg.x);
+            } else if (seg.x < 0.0) {
+                t = min(t, (lo.x - origin_px.x) / seg.x);
+            }
+            if (seg.y > 0.0) {
+                t = min(t, (hi.y - origin_px.y) / seg.y);
+            } else if (seg.y < 0.0) {
+                t = min(t, (lo.y - origin_px.y) / seg.y);
+            }
+            var next = i32(ceil(t * f32(n + 1)));
+            // A rounding error can put the boundary one sample late; the
+            // sample before it is the one to land on if it is already out.
+            if (next - 1 > s) {
+                let q = vec2<i32>(floor(origin_px + seg * (f32(next - 1) * per)));
+                if (any(q < corner) || any(q >= corner + size)) {
+                    next = next - 1;
+                }
+            }
+            s = max(next, s + 1);
+            left_self = true;
+            through = through * (1.0 - run);
+            run = 0.0;
+            continue;
+        }
+        s = s + 1;
         let g = textureLoad(g_surface, p, 0);
         // `a` is set only where a surface that casts was written. Empty space —
         // the holes a tilemap is mostly made of — never blocks anything,
         // because `fs_fill` discards there rather than writing a clear pixel.
         let r = u32(round(g.r * 63.0));
-        var solid = g.a > 0.25 && reaches(i, r) && i32(r) != own_rank;
+        var solid = g.a > 0.25 && any((rank_bit(r) & want) != vec2<u32>(0u));
         // A tilemap's solid square (a full 1) stops light whatever is drawn
         // under it; anything else, under the setting, by its own alpha.
         var alpha = 1.0;
@@ -450,6 +594,11 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     }
     through = through * (1.0 - run);
     return 1.0 - through;
+}
+
+/// The ranks with any caster in this frame, stamped by `light2d_pass`.
+fn frame_casters() -> vec2<u32> {
+    return L.casters.xy;
 }
 
 fn shade(in: FullOut) -> Delta {
@@ -488,9 +637,9 @@ fn shade(in: FullOut) -> Delta {
     let n = min(u32(L.count.x), 16u);
     let self_casts = surf.a > 0.25;
     // `shadow_2d: others`, stored as a half: nothing on this layer shades it.
-    var own_rank = -1;
+    var ignore = vec2<u32>(0u);
     if (surf.a > 0.375 && surf.a < 0.625) {
-        own_rank = i32(rank);
+        ignore = rank_bit(rank);
     }
     for (var i = 0u; i < n; i = i + 1u) {
         // A light that does not reach this pixel's sorting layer contributes
@@ -571,7 +720,7 @@ fn shade(in: FullOut) -> Delta {
         }
         // In shadow: what the light's shadow strength lets through, which is
         // nothing at the default of 1.
-        let blocked = occluded(i, in.clip.xy, light_px, steps, self_casts, own_rank);
+        let blocked = occluded(i, in.clip.xy, light_px, steps, self_casts, ignore);
         if (blocked > 0.0) {
             x = x * (1.0 - L.falloff[i].z * blocked);
             if (x <= 0.0) {
@@ -615,6 +764,20 @@ fn fs_brighten(in: FullOut) -> LitOut {
     let d = shade(in);
     var out: LitOut;
     out.color = vec4<f32>(max(d.rgb, vec3<f32>(0.0)), 0.0);
+    out.depth = d.depth;
+    return out;
+}
+
+/// Both halves at once, through an additive pipeline, for a frame held in
+/// floating point (the windowed path's `Rgba16Float`): such a target neither
+/// clamps a negative source nor the sum, so the signed delta goes out as it
+/// is. Half the work of the pair above, which each run the whole of `shade` —
+/// every light, every shadow march — for one sign of the same answer.
+@fragment
+fn fs_signed(in: FullOut) -> LitOut {
+    let d = shade(in);
+    var out: LitOut;
+    out.color = vec4<f32>(d.rgb, 0.0);
     out.depth = d.depth;
     return out;
 }

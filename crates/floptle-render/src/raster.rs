@@ -6353,6 +6353,11 @@ impl Raster {
         } else {
             0.0
         };
+        // Which layers have anything on them that casts: a light none of whose
+        // layers does is never marched for at all.
+        let casters = flat.iter().filter(|(_, _, i)| i.casts()).fold(0u64, |acc, (_, _, i)| acc | (1u64 << i.rank()));
+        lights.casters = [casters as u32, (casters >> 32) as u32, 0, 0];
+        let marches = lights.count[2] > 0.0;
         let lights = &lights;
         // Bucket by (mesh, texture) exactly as the colour pass does, and pack the
         // instances contiguously so each bucket is one draw over a slice. The
@@ -6439,8 +6444,56 @@ impl Raster {
             }
             counts.add(&b.n);
         }
+        // The caster map, once for the frame: which layers cast in each square,
+        // so the shadow march can step over open air a square at a time. Only
+        // when something casts — otherwise no march reads it.
+        if marches {
+            let (Some(read), Some((near, far, near_read, _))) = (self.light2d.read_bind(), self.light2d.casters()) else {
+                return;
+            };
+            // Near from the G-buffer, then far from near: two tiny passes.
+            for (map, side, far_pass) in [(near, crate::light2d::CASTER_BLOCK, false), (far, crate::light2d::CASTER_BLOCK * crate::light2d::CASTER_FAR, true)] {
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("light2d-casters"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: map,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                rp.set_viewport(
+                    0.0,
+                    0.0,
+                    size.0.max(1).div_ceil(side) as f32,
+                    size.1.max(1).div_ceil(side) as f32,
+                    0.0,
+                    1.0,
+                );
+                let mut b = Bound::new(self.elide_state);
+                b.group(&mut rp, 0, &self.light2d.lights_bind);
+                b.group(&mut rp, 1, read);
+                if far_pass {
+                    b.group(&mut rp, 2, near_read);
+                    b.pipeline(&mut rp, &self.light2d.casters_far_pipeline);
+                } else {
+                    b.pipeline(&mut rp, &self.light2d.casters_pipeline);
+                }
+                b.draw(&mut rp, 0..3, 0..1);
+                counts.add(&b.n);
+            }
+        }
         {
-            let Some(read) = self.light2d.read_bind() else { return };
+            let (Some(read), Some((_, _, _, casters_read))) = (self.light2d.read_bind(), self.light2d.casters()) else {
+                return;
+            };
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("light2d-accumulate"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -6469,14 +6522,22 @@ impl Raster {
             let mut b = Bound::new(self.elide_state);
             b.group(&mut rp, 0, &self.light2d.lights_bind);
             b.group(&mut rp, 1, read);
-            // The signed correction, in its two non-negative halves.
-            // Same attachments, same bind groups, same
-            // fullscreen triangle — only the blend operation differs, so this is
-            // two draws rather than two passes.
-            b.pipeline(&mut rp, &self.light2d.darken_pipeline);
-            b.draw(&mut rp, 0..3, 0..1);
-            b.pipeline(&mut rp, &self.light2d.brighten_pipeline);
-            b.draw(&mut rp, 0..3, 0..1);
+            b.group(&mut rp, 2, casters_read);
+            if let Some(signed) = self.light2d.signed_pipeline.as_ref() {
+                // A floating-point frame takes the signed correction whole, in
+                // one draw: every light and every shadow march, once.
+                b.pipeline(&mut rp, signed);
+                b.draw(&mut rp, 0..3, 0..1);
+            } else {
+                // An 8-bit frame clamps a negative source, so the correction
+                // goes in its two non-negative halves. Same attachments, same
+                // bind groups, same fullscreen triangle — only the blend
+                // operation differs, so this is two draws rather than two passes.
+                b.pipeline(&mut rp, &self.light2d.darken_pipeline);
+                b.draw(&mut rp, 0..3, 0..1);
+                b.pipeline(&mut rp, &self.light2d.brighten_pipeline);
+                b.draw(&mut rp, 0..3, 0..1);
+            }
             counts.add(&b.n);
         }
         self.note_pass(counts, rec);

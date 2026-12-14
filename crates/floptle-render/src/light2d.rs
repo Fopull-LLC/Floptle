@@ -108,6 +108,11 @@ impl Light2dInstance {
     pub fn is_occluder(&self) -> bool {
         self.meta[3] > 0.5
     }
+
+    /// The sorting rank, as the G-buffer stores it: 0 to 63.
+    pub fn rank(&self) -> u32 {
+        (self.meta[0].max(0.0) as u32).min(63)
+    }
 }
 
 /// Whether a flat surface blocks 2D light, as the G-buffer stores it.
@@ -175,6 +180,11 @@ pub struct Light2dUniform {
     /// wrong answer for "how big is this frame" — and the march converts between
     /// UV and texel with it.
     pub viewport: [f32; 4],
+    /// xy = the sorting ranks with a caster anywhere in the frame, a bit each
+    /// (bit `r` of word `r / 32`). Stamped by `light2d_pass` from the surfaces
+    /// it fills, like `viewport`: the shadow march never walks for a light
+    /// none of whose layers has anything on it that casts.
+    pub casters: [u32; 4],
     /// xyz = camera-relative position, w = range. A negative range marks a
     /// sun, which has no position.
     pub pos: [[f32; 4]; 16],
@@ -250,6 +260,7 @@ impl Default for Light2dUniform {
             inv_view_proj: [[0.0; 4]; 4],
             view_proj: [[0.0; 4]; 4],
             viewport: [1.0, 1.0, 0.0, 0.0],
+            casters: [0; 4],
             pos: [[0.0; 4]; 16],
             color: [[0.0; 4]; 16],
             // `[0, 2]` is the ramp every light had before it was authorable, so
@@ -293,6 +304,20 @@ pub const SHADOW_STEPS: f32 = 512.0;
 const ALBEDO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// r = sorting rank / 63, gb = the surface normal (flat until step 3).
 const SURFACE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// The caster map: per square of [`CASTER_BLOCK`] pixels, the sorting ranks
+/// with anything that casts in it, as a 64-bit set over two words.
+const CASTERS_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
+/// The side of one square of the caster map, in pixels — `BLOCK` in the shader.
+///
+/// The march steps over a square with nothing in it that could stop the light
+/// in one go, so open air costs one read per square rather than one per pixel.
+/// Smaller squares hug a caster more closely and cost more reads across open
+/// air; eight measured best on a sun over a level's worth of casters.
+pub const CASTER_BLOCK: u32 = 8;
+/// The side of one square of the far caster map, in near squares — `FAR` in
+/// the shader. Open air is crossed 64 pixels at a time where the far map says
+/// nothing in a square can stop the light.
+pub const CASTER_FAR: u32 = 8;
 
 struct Targets {
     width: u32,
@@ -300,8 +325,14 @@ struct Targets {
     albedo: wgpu::TextureView,
     surface: wgpu::TextureView,
     depth: wgpu::TextureView,
+    casters: wgpu::TextureView,
+    casters_far: wgpu::TextureView,
     /// group(1) for the accumulation: the three above.
     read: wgpu::BindGroup,
+    /// group(2) for the accumulation: the caster maps.
+    casters_read: wgpu::BindGroup,
+    /// group(2) for building the far map: the near one.
+    near_read: wgpu::BindGroup,
 }
 
 /// Pipelines and per-frame targets for the 2D lighting pass.
@@ -316,11 +347,21 @@ pub struct Light2d {
     /// run back to back in one render pass.
     pub(crate) darken_pipeline: wgpu::RenderPipeline,
     pub(crate) brighten_pipeline: wgpu::RenderPipeline,
+    /// Both halves in one draw, when the frame is held in floating point and
+    /// so neither clamps a negative source nor needs the pair above. `None`
+    /// for an 8-bit frame.
+    pub(crate) signed_pipeline: Option<wgpu::RenderPipeline>,
+    /// Builds the caster map from the G-buffer, once a frame, for every light.
+    pub(crate) casters_pipeline: wgpu::RenderPipeline,
+    /// …and the far map from that.
+    pub(crate) casters_far_pipeline: wgpu::RenderPipeline,
     fill_buf: wgpu::Buffer,
     pub(crate) fill_bind: wgpu::BindGroup,
     lights_buf: wgpu::Buffer,
     pub(crate) lights_bind: wgpu::BindGroup,
     read_layout: wgpu::BindGroupLayout,
+    casters_layout: wgpu::BindGroupLayout,
+    near_layout: wgpu::BindGroupLayout,
     instances: wgpu::Buffer,
     instance_cap: u32,
     targets: Option<Targets>,
@@ -404,6 +445,27 @@ impl Light2d {
                     count: None,
                 },
             ],
+        });
+
+        let caster_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Uint,
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        // 0 the near caster map, 1 the far one; the far map is built from the
+        // near one alone.
+        let casters_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light2d-casters"),
+            entries: &[caster_entry(0), caster_entry(1)],
+        });
+        let near_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("light2d-casters-near"),
+            entries: &[caster_entry(0)],
         });
 
         let fill_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -505,9 +567,48 @@ impl Light2d {
 
         let light_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("light2d-accumulate"),
+            bind_group_layouts: &[Some(&lights_layout), Some(&read_layout), Some(&casters_layout)],
+            immediate_size: 0,
+        });
+        // The caster map reads the G-buffer only; it is the target, so it
+        // cannot also be bound.
+        let casters_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light2d-casters"),
             bind_group_layouts: &[Some(&lights_layout), Some(&read_layout)],
             immediate_size: 0,
         });
+        let far_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("light2d-casters-far"),
+            bind_group_layouts: &[Some(&lights_layout), Some(&read_layout), Some(&near_layout)],
+            immediate_size: 0,
+        });
+        let caster_map = |label: &str, layout: &wgpu::PipelineLayout, entry: &str| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_full"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(entry),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: CASTERS_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let casters_pipeline = caster_map("light2d-casters", &casters_pl, "fs_casters");
+        let casters_far_pipeline = caster_map("light2d-casters-far", &far_pl, "fs_casters_far");
         // The two halves of the signed delta. Identical but for the
         // entry point and the blend operation — both take the source as-is
         // (`One`/`One`), one subtracting it from the frame and one adding it.
@@ -572,6 +673,11 @@ impl Light2d {
         );
         let brighten_pipeline =
             accumulate("light2d-brighten", "fs_brighten", wgpu::BlendOperation::Add);
+        let signed_pipeline = matches!(
+            color_format,
+            wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgba32Float
+        )
+        .then(|| accumulate("light2d-signed", "fs_signed", wgpu::BlendOperation::Add));
 
         let fill_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("light2d-fill"),
@@ -607,11 +713,16 @@ impl Light2d {
             occlude_pipeline,
             darken_pipeline,
             brighten_pipeline,
+            signed_pipeline,
+            casters_pipeline,
+            casters_far_pipeline,
             fill_buf,
             fill_bind,
             lights_buf,
             lights_bind,
             read_layout,
+            casters_layout,
+            near_layout,
             instances,
             instance_cap: 256,
             targets: None,
@@ -656,6 +767,39 @@ impl Light2d {
         let albedo = make("light2d-albedo", ALBEDO_FORMAT);
         let surface = make("light2d-surface", SURFACE_FORMAT);
         let depth = make("light2d-depth", Gpu::DEPTH_FORMAT);
+        let map = |label: &str, side: u32| {
+            gpu.device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: w.div_ceil(side),
+                        height: h.div_ceil(side),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: CASTERS_FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let casters = map("light2d-casters", CASTER_BLOCK);
+        let casters_far = map("light2d-casters-far", CASTER_BLOCK * CASTER_FAR);
+        let casters_read = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light2d-casters"),
+            layout: &self.casters_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&casters) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&casters_far) },
+            ],
+        });
+        let near_read = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light2d-casters-near"),
+            layout: &self.near_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&casters) }],
+        });
         let read = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("light2d-gbuffer"),
             layout: &self.read_layout,
@@ -665,7 +809,18 @@ impl Light2d {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) },
             ],
         });
-        self.targets = Some(Targets { width: w, height: h, albedo, surface, depth, read });
+        self.targets = Some(Targets {
+            width: w,
+            height: h,
+            albedo,
+            surface,
+            depth,
+            casters,
+            casters_far,
+            read,
+            casters_read,
+            near_read,
+        });
         true
     }
 
@@ -712,6 +867,15 @@ impl Light2d {
     pub(crate) fn read_bind(&self) -> Option<&wgpu::BindGroup> {
         self.targets.as_ref().map(|t| &t.read)
     }
+
+    /// The caster maps as render targets (near, far), the near one bound to
+    /// build the far one from, and both as group(2) for the accumulation.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn casters(
+        &self,
+    ) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::BindGroup, &wgpu::BindGroup)> {
+        self.targets.as_ref().map(|t| (&t.casters, &t.casters_far, &t.near_read, &t.casters_read))
+    }
 }
 
 #[cfg(test)]
@@ -726,9 +890,9 @@ mod tests {
     fn the_light_uniform_is_std140_shaped() {
         assert_eq!(std::mem::align_of::<Light2dUniform>() % 4, 0);
         assert_eq!(std::mem::size_of::<Light2dUniform>() % 16, 0);
-        // count + ambient + viewport, two 4x4 matrices, seven 16-element vec4
-        // arrays (pos, colour, falloff, mask, aim, shape, axis).
-        assert_eq!(std::mem::size_of::<Light2dUniform>(), 16 * 3 + 64 * 2 + 16 * 16 * 7);
+        // count + ambient + viewport + casters, two 4x4 matrices, seven
+        // 16-element vec4 arrays (pos, colour, falloff, mask, aim, shape, axis).
+        assert_eq!(std::mem::size_of::<Light2dUniform>(), 16 * 4 + 64 * 2 + 16 * 16 * 7);
     }
 
     /// The defaults are what a light did before any of this was authorable: a
@@ -740,6 +904,16 @@ mod tests {
         assert_eq!(u.falloff[0][1], 2.0, "…and falls as x², which is what it always did");
         assert_eq!(u.falloff[0][2], 0.0, "and nothing casts until a gather says so");
         assert_eq!(u.count[2], 0.0, "so the march is off");
+    }
+
+    /// The caster map's square is one number in two languages: the pass sizes
+    /// the map by [`CASTER_BLOCK`] and the shader reads it by `BLOCK`. Out of
+    /// step, the march would look up the wrong square and step over casters.
+    #[test]
+    fn the_caster_map_square_is_the_shaders_square() {
+        for want in [format!("const BLOCK: i32 = {CASTER_BLOCK};"), format!("const FAR: i32 = {CASTER_FAR};")] {
+            assert!(source().contains(&want), "light2d.wgsl must declare `{want}`");
+        }
     }
 
     /// A scene that turns 2D lighting on without placing a light must look
