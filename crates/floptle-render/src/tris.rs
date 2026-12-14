@@ -65,7 +65,27 @@ pub struct TexTriVertex {
 pub struct TexTriBatch {
     pub texture: TexId,
     pub range: Range<u32>,
+    /// Added to what is behind it (a glow, a beam) instead of laid over it.
+    pub add: bool,
+    /// UVs outside 0..1 repeat the image, whatever the texture's own wrap
+    /// setting, so a strip can scroll a tiling picture along itself.
+    pub wrap: bool,
 }
+
+/// Additive: the colour, weighted by its alpha, is added to what is behind;
+/// the target's alpha is kept. Light builds up instead of washing out.
+const ADD_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::SrcAlpha,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+    alpha: wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::Zero,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Add,
+    },
+};
 
 const TEX_VERTEX_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
     array_stride: 36,
@@ -104,6 +124,15 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     if c.a <= 0.002 { discard; }
     return c;
 }
+
+// Repeats the image across UVs outside 0..1. The gradients come from the
+// unwrapped UVs, so the mip level does not jump at each seam.
+@fragment
+fn fs_wrap(in: VsOut) -> @location(0) vec4<f32> {
+    let c = in.color * textureSampleGrad(tex, samp, fract(in.uv), dpdx(in.uv), dpdy(in.uv));
+    if c.a <= 0.002 { discard; }
+    return c;
+}
 "#;
 
 const WGSL: &str = r#"
@@ -131,13 +160,16 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 
 pub struct Tris {
     pipeline: wgpu::RenderPipeline,
+    /// The same, added to what is behind ([`ADD_BLEND`]).
+    add_pipeline: wgpu::RenderPipeline,
     globals_buf: wgpu::Buffer,
     bind: wgpu::BindGroup,
     vbuf: wgpu::Buffer,
     vcap: u32,
-    /// The textured, depth-tested form: its own pipeline and vertex buffer (a
-    /// wider vertex), sharing the globals.
-    tex_pipeline: wgpu::RenderPipeline,
+    /// The textured, depth-tested form: its own pipelines and vertex buffer (a
+    /// wider vertex), sharing the globals. Indexed by [`tex_pipeline_index`]:
+    /// alpha or additive, clamped or wrapped UVs.
+    tex_pipelines: [wgpu::RenderPipeline; 4],
     tex_vbuf: wgpu::Buffer,
     tex_vcap: u32,
 }
@@ -167,7 +199,7 @@ impl Tris {
             bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |blend: wgpu::BlendState| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tris"),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -200,13 +232,15 @@ impl Tris {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: gpu.scene_format(),
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
         });
+        let pipeline = make(wgpu::BlendState::ALPHA_BLENDING);
+        let add_pipeline = make(ADD_BLEND);
 
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tris-globals"),
@@ -242,7 +276,7 @@ impl Tris {
             bind_group_layouts: &[Some(&bind_layout), Some(&tex_layout)],
             immediate_size: 0,
         });
-        let tex_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_tex = |add: bool, wrap: bool| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("tris-textured"),
             layout: Some(&tex_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -270,17 +304,19 @@ impl Tris {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &tex_module,
-                entry_point: Some("fs"),
+                entry_point: Some(if wrap { "fs_wrap" } else { "fs" }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: gpu.scene_format(),
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(if add { ADD_BLEND } else { wgpu::BlendState::ALPHA_BLENDING }),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
         });
+        let tex_pipelines =
+            [make_tex(false, false), make_tex(false, true), make_tex(true, false), make_tex(true, true)];
         let tex_vcap = 1024;
         let tex_vbuf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tris-textured-verts"),
@@ -288,13 +324,13 @@ impl Tris {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { pipeline, globals_buf, bind, vbuf, vcap, tex_pipeline, tex_vbuf, tex_vcap }
+        Self { pipeline, add_pipeline, globals_buf, bind, vbuf, vcap, tex_pipelines, tex_vbuf, tex_vcap }
     }
 
     /// Draw textured triangles into the scene: `verts` in triples, each batch's
     /// `range` with its texture (resolved through `raster`'s registry; a batch
     /// whose texture is not registered is skipped). Depth-tested against
-    /// `depth`, alpha-blended, both sides drawn. No-op on fewer than one
+    /// `depth`, alpha-blended or added as each batch says, both sides drawn. No-op on fewer than one
     /// triangle.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_textured(
@@ -346,11 +382,16 @@ impl Tris {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.tex_pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.tex_vbuf.slice(..));
             let n = verts.len() as u32;
+            let mut bound = usize::MAX;
             for b in batches {
+                let pi = tex_pipeline_index(b.add, b.wrap);
+                if pi != bound {
+                    pass.set_pipeline(&self.tex_pipelines[pi]);
+                    bound = pi;
+                }
                 let Some(bind) = raster.material_bind(b.texture) else { continue };
                 let end = b.range.end.min(n);
                 let start = b.range.start.min(end);
@@ -366,7 +407,8 @@ impl Tris {
     }
 
     /// Draw `verts` (triples of camera-relative corners) over the already-filled
-    /// color + depth targets. No-op on fewer than one triangle.
+    /// color + depth targets: the first `add_from` vertices alpha-blended, the
+    /// rest added to what is behind. No-op on fewer than one triangle.
     pub fn draw(
         &mut self,
         gpu: &Gpu,
@@ -374,6 +416,7 @@ impl Tris {
         depth: &wgpu::TextureView,
         view_proj: Mat4,
         verts: &[TriVertex],
+        add_from: usize,
     ) {
         if verts.len() < 3 {
             return;
@@ -420,12 +463,24 @@ impl Tris {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind, &[]);
             pass.set_vertex_buffer(0, self.vbuf.slice(..));
             let n = (verts.len() as u32 / 3) * 3;
-            pass.draw(0..n, 0..1);
+            let split = ((add_from.min(verts.len()) as u32) / 3 * 3).min(n);
+            if split > 0 {
+                pass.set_pipeline(&self.pipeline);
+                pass.draw(0..split, 0..1);
+            }
+            if n > split {
+                pass.set_pipeline(&self.add_pipeline);
+                pass.draw(split..n, 0..1);
+            }
         }
         gpu.queue.submit(Some(enc.finish()));
     }
+}
+
+/// Which of [`Tris`]'s textured pipelines draws a batch.
+fn tex_pipeline_index(add: bool, wrap: bool) -> usize {
+    (add as usize) * 2 + wrap as usize
 }

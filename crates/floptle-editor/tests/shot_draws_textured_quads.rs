@@ -268,3 +268,114 @@ fn a_trail_that_follows_the_emitter_is_photographed_along_the_nodes_path() {
 
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A camera at the origin looking down −Z and an empty node carrying the
+/// script; nothing else, so every quad is drawn over the sky.
+const OPTIONS_SCENE: &str = r#"(
+    name: "opts",
+    nodes: [
+        (
+            name: "Camera",
+            transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            matter: Camera(fov_y: 1.0, active: true),
+            scripts: [],
+        ),
+        (
+            name: "Quads",
+            transform: (translation: (0.0, 0.0, 0.0), rotation: (0.0, 0.0, 0.0, 1.0), scale: (1.0, 1.0, 1.0)),
+            matter: Empty,
+            scripts: [(kind: "quads", enabled: true, params: [])],
+        ),
+    ],
+)
+"#;
+
+/// Five units out a unit is ~16.5 px on a 160×90, fov 1.0 picture, so x = −3,
+/// −1, 1, 3 land at about 30, 63, 96 and 130 px, and y = ±1.25 at 24 and 66.
+///
+/// Over an opaque black backdrop (the sky is bright enough to saturate):
+/// top, two dim red quads that overlap over x −2..0, added to what is behind
+/// them; bottom, the same two, alpha-blended.
+const BLEND_SCRIPT: &str = "function lateUpdate(node, dt)\n\
+  local add = { blend = 'add' }\n\
+  draw.quad('textures/white.png', -9,-6,-6,  9,-6,-6,  9,6,-6,  -9,6,-6,  0,0,0)\n\
+  draw.quad('textures/white.png', -4,0.5,-5,  0,0.5,-5,  0,2,-5,  -4,2,-5,  0.3,0,0, 1, add)\n\
+  draw.quad('textures/white.png', -2,0.5,-5,  2,0.5,-5,  2,2,-5,  -2,2,-5,  0.3,0,0, 1, add)\n\
+  draw.quad('textures/white.png', -4,-2,-5,  0,-2,-5,  0,-0.5,-5,  -4,-0.5,-5,  0.3,0,0)\n\
+  draw.quad('textures/white.png', -2,-2,-5,  2,-2,-5,  2,-0.5,-5,  -2,-0.5,-5,  0.3,0,0)\n\
+end\n";
+
+/// The half-red image across x −4..4 with u running 0..2, so the picture is
+/// asked for twice along the quad. Top: `wrap = true`. Bottom: no option, on
+/// a texture set to Clamp, so u past 1 is the image's clear right edge.
+const WRAP_SCRIPT: &str = "function lateUpdate(node, dt)\n\
+  draw.quad('textures/halfred.png', -4,0.5,-5,  4,0.5,-5,  4,2,-5,  -4,2,-5,  1,1,1, 1, 0,0,2,1, { wrap = true })\n\
+  draw.quad('textures/halfred.png', -4,-2,-5,  4,-2,-5,  4,-0.5,-5,  -4,-0.5,-5,  1,1,1, 1, 0,0,2,1)\n\
+end\n";
+
+fn shoot_opts(d: &Path) -> Result<image::RgbaImage, String> {
+    let out = d.join("opts.png");
+    let r = Command::new(bin())
+        .args(["shot", &d.to_string_lossy(), "--scene", "opts", "--size", "160x90", "--after", "5f"])
+        .args(["--out", &out.to_string_lossy()])
+        .output()
+        .expect("run shot");
+    if !r.status.success() {
+        return Err(String::from_utf8_lossy(&r.stderr).into_owned());
+    }
+    Ok(image::open(&out).expect("a PNG was written").to_rgba8())
+}
+
+/// **`{ blend = "add" }` builds light up, and `{ wrap = true }` tiles.**
+/// Where two additive quads overlap the picture is redder than where one
+/// lies; two alpha-blended opaque quads look the same overlapped or not. And
+/// a quad whose u runs to 2 repeats its image with `wrap`, while without it
+/// a Clamp texture stops at its edge.
+#[test]
+fn a_quad_can_be_added_to_the_scene_and_can_tile_its_image() {
+    let d = temp("opts");
+    scaffold(&d);
+    std::fs::write(d.join("scenes/opts.ron"), OPTIONS_SCENE).expect("write the scene");
+    std::fs::create_dir_all(d.join("textures")).expect("textures dir");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 255, 255, 255]))
+        .save(d.join("textures/white.png"))
+        .expect("write the texture");
+    half_red_texture().save(d.join("textures/halfred.png")).expect("write the texture");
+    std::fs::create_dir_all(d.join(".floptle")).expect(".floptle dir");
+    std::fs::write(d.join(".floptle/textures.ron"), "{\"textures/halfred.png\": (wrap: Clamp)}")
+        .expect("write the texture settings");
+
+    std::fs::write(d.join("scripts/quads.lua"), BLEND_SCRIPT).expect("write the script");
+    let blend = match shoot_opts(&d) {
+        Ok(i) => i,
+        Err(why) => {
+            assert!(cannot_render(&why), "shot failed for a reason that is not the adapter:\n{why}");
+            let _ = std::fs::remove_dir_all(&d);
+            return;
+        }
+    };
+    let red = |x: u32, y: u32| blend.get_pixel(x, y)[0] as i32;
+    let (one, both, other) = (red(30, 24), red(63, 24), red(96, 24));
+    assert!(
+        both > one + 25 && both > other + 25,
+        "added quads did not build up where they overlap: one {one}, both {both}, the other {other}"
+    );
+    let (one, both) = (red(30, 66), red(63, 66));
+    assert!(
+        (both - one).abs() <= 4,
+        "opaque alpha-blended quads changed where they overlap: one {one}, both {both}"
+    );
+
+    std::fs::write(d.join("scripts/quads.lua"), WRAP_SCRIPT).expect("write the script");
+    let wrap = shoot_opts(&d).expect("the wrap shot");
+    for (x, want) in [(30, true), (63, false), (96, true), (130, false)] {
+        let p = wrap.get_pixel(x, 24);
+        assert_eq!(is_red(p), want, "({x},24) is {p:?} — the wrapped quad does not repeat its image");
+    }
+    for (x, want) in [(30, true), (63, false), (96, false), (130, false)] {
+        let p = wrap.get_pixel(x, 66);
+        assert_eq!(is_red(p), want, "({x},66) is {p:?} — the unwrapped quad on a Clamp texture tiled");
+    }
+
+    let _ = std::fs::remove_dir_all(&d);
+}

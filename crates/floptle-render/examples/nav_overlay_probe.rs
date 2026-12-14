@@ -302,7 +302,7 @@ fn main() {
             }
         }
         if !fill.is_empty() {
-            tris.draw(&gpu, &color_view, gpu.depth_view(), view_proj, &fill);
+            tris.draw(&gpu, &color_view, gpu.depth_view(), view_proj, &fill, fill.len());
         }
         lines.draw(&gpu, &color_view, gpu.depth_view(), view_proj, &edges, false);
 

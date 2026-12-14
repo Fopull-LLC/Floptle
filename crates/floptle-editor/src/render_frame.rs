@@ -1026,25 +1026,12 @@ impl Editor {
                 // than under a translucent floor. Already camera-relative —
                 // `nav_surface` was built that way in the gather pass.
                 if !self.nav_surface.is_empty() {
-                    tri_layer.draw(gpu, color, depth, view_proj, &self.nav_surface);
+                    tri_layer.draw(gpu, color, depth, view_proj, &self.nav_surface, self.nav_surface.len());
                 }
                 // Script-drawn filled triangles (draw.tri/cone/disc — solid gizmos).
                 if !self.script_tris.is_empty() {
-                    let verts: Vec<floptle_render::TriVertex> = self
-                        .script_tris
-                        .iter()
-                        .flat_map(|t| {
-                            let a = (DVec3::from(t.a) - cam.world_position).as_vec3();
-                            let b = (DVec3::from(t.b) - cam.world_position).as_vec3();
-                            let c = (DVec3::from(t.c) - cam.world_position).as_vec3();
-                            [
-                                floptle_render::TriVertex { pos: [a.x, a.y, a.z], color: t.color },
-                                floptle_render::TriVertex { pos: [b.x, b.y, b.z], color: t.color },
-                                floptle_render::TriVertex { pos: [c.x, c.y, c.z], color: t.color },
-                            ]
-                        })
-                        .collect();
-                    tri_layer.draw(gpu, color, depth, view_proj, &verts);
+                    let (verts, add_from) = pack_script_tris(&self.script_tris, cam.world_position);
+                    tri_layer.draw(gpu, color, depth, view_proj, &verts, add_from);
                 }
                 // Script-drawn textured quads (draw.quad — sword trails, decals,
                 // ground rings): in the world, depth-tested, one run per texture.
@@ -1769,9 +1756,29 @@ fn dump_presented_frame(gpu: &floptle_render::Gpu, tex: &wgpu::Texture, frame_no
     }
 }
 
+/// Pack this tick's `draw.tri`s (and cones and discs) into camera-relative
+/// vertices: the alpha-blended ones first, in the order drawn, then the
+/// additive ones. Returns the vertices and where the additive run starts.
+pub(crate) fn pack_script_tris(
+    tris: &[floptle_script::DrawTri],
+    cam_pos: DVec3,
+) -> (Vec<floptle_render::TriVertex>, usize) {
+    let mut verts: Vec<floptle_render::TriVertex> = Vec::with_capacity(tris.len() * 3);
+    let mut push = |t: &floptle_script::DrawTri| {
+        for p in [t.a, t.b, t.c] {
+            let p = (DVec3::from(p) - cam_pos).as_vec3();
+            verts.push(floptle_render::TriVertex { pos: [p.x, p.y, p.z], color: t.color });
+        }
+    };
+    tris.iter().filter(|t| !t.add).for_each(&mut push);
+    let add_from = tris.iter().filter(|t| !t.add).count() * 3;
+    tris.iter().filter(|t| t.add).for_each(&mut push);
+    (verts, add_from)
+}
+
 /// Pack this tick's `draw.quad`s (already texture-resolved and sorted by
-/// texture) into camera-relative textured triangles, two per quad, with one
-/// batch per run of the same texture. Corner 0 maps to `(u0, v0)`, 1 to
+/// texture, blend and wrap) into camera-relative textured triangles, two per
+/// quad, with one batch per run of the same texture, blend and wrap. Corner 0 maps to `(u0, v0)`, 1 to
 /// `(u1, v0)`, 2 to `(u1, v1)`, 3 to `(u0, v1)`.
 pub(crate) fn pack_script_quads(
     quads: &[(floptle_render::TexId, floptle_script::DrawQuad)],
@@ -1789,8 +1796,15 @@ pub(crate) fn pack_script_quads(
         let (c0, c1, c2, c3) = (corner(0, u0, v0), corner(1, u1, v0), corner(2, u1, v1), corner(3, u0, v1));
         verts.extend_from_slice(&[c0, c1, c2, c0, c2, c3]);
         match batches.last_mut() {
-            Some(b) if b.texture == *id => b.range.end = verts.len() as u32,
-            _ => batches.push(floptle_render::TexTriBatch { texture: *id, range: start..verts.len() as u32 }),
+            Some(b) if b.texture == *id && b.add == q.add && b.wrap == q.wrap => {
+                b.range.end = verts.len() as u32
+            }
+            _ => batches.push(floptle_render::TexTriBatch {
+                texture: *id,
+                range: start..verts.len() as u32,
+                add: q.add,
+                wrap: q.wrap,
+            }),
         }
     }
     (verts, batches)

@@ -148,7 +148,10 @@ pub struct DrawTri {
     pub a: [f64; 3],
     pub b: [f64; 3],
     pub c: [f64; 3],
-    pub color: [f32; 4],    /// The node whose frame the points are in (`draw.setFrame`), by entity
+    pub color: [f32; 4],
+    /// Added to what is behind it (`{ blend = "add" }`) instead of laid over it.
+    pub add: bool,
+    /// The node whose frame the points are in (`draw.setFrame`), by entity
     /// index; `None` for world space. The host moves them to where that node
     /// is drawn when it takes the frame's shapes.
     pub frame: Option<u32>,
@@ -166,7 +169,12 @@ pub struct DrawQuad {
     pub p: [[f64; 3]; 4],
     pub uv: [f32; 4],
     pub color: [f32; 4],
-    pub texture: String,    /// The node whose frame the points are in (`draw.setFrame`), by entity
+    pub texture: String,
+    /// Added to what is behind it (`{ blend = "add" }`): a glow, a beam.
+    pub add: bool,
+    /// UVs outside 0..1 repeat the image (`{ wrap = true }`).
+    pub wrap: bool,
+    /// The node whose frame the points are in (`draw.setFrame`), by entity
     /// index; `None` for world space. The host moves them to where that node
     /// is drawn when it takes the frame's shapes.
     pub frame: Option<u32>,

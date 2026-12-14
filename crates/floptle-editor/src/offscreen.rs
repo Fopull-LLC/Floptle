@@ -1731,21 +1731,9 @@ impl Editor {
             }
             // Script-drawn FILLED triangles (draw.tri/cone/disc — solid gizmos).
             if shapes && !self.script_tris.is_empty() && !self.hide_script_shapes {
-                let verts: Vec<floptle_render::TriVertex> = self
-                    .script_tris
-                    .iter()
-                    .flat_map(|t| {
-                        let a = (DVec3::from(t.a) - cam.world_position).as_vec3();
-                        let b = (DVec3::from(t.b) - cam.world_position).as_vec3();
-                        let c = (DVec3::from(t.c) - cam.world_position).as_vec3();
-                        [
-                            floptle_render::TriVertex { pos: [a.x, a.y, a.z], color: t.color },
-                            floptle_render::TriVertex { pos: [b.x, b.y, b.z], color: t.color },
-                            floptle_render::TriVertex { pos: [c.x, c.y, c.z], color: t.color },
-                        ]
-                    })
-                    .collect();
-                tri_layer.draw(gpu, color, depth, view_proj, &verts);
+                let (verts, add_from) =
+                    crate::render_frame::pack_script_tris(&self.script_tris, cam.world_position);
+                tri_layer.draw(gpu, color, depth, view_proj, &verts, add_from);
             }
             // Script-drawn textured quads (draw.quad): in the world, depth-tested.
             if shapes && !self.script_quads.is_empty() {

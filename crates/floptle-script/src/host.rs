@@ -2469,20 +2469,25 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                 }
             }
             // ── filled triangle layer: solid gizmos & world markers ──
-            // `draw.tri(x1..z3, r,g,b[,a])` — one raw triangle.
+            // `draw.tri(x1..z3, r,g,b[,a][, { blend = "add" }])` — one raw
+            // triangle.
             {
                 let q = draw_tris.clone();
                 let fr = frames.clone();
-                type TriArgs =
-                    (f64, f64, f64, f64, f64, f64, f64, f64, f64, f32, f32, f32, Option<f32>);
                 if let Ok(f) = lua.create_function(
-                    move |_,
-                          (x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a): TriArgs| {
+                    move |_, args: mlua::MultiValue| {
+                        let mut it = args.into_iter();
+                        let mut n = [0.0f64; 12];
+                        for (i, slot) in n.iter_mut().enumerate() {
+                            *slot = draw_num(it.next(), "draw.tri", i)?;
+                        }
+                        let (a, opts) = draw_tail(it, "draw.tri", false)?;
                         q.borrow_mut().push(crate::DrawTri {
-                            a: [x1, y1, z1],
-                            b: [x2, y2, z2],
-                            c: [x3, y3, z3],
-                            color: [r, g, b, a.unwrap_or(1.0)],
+                            a: [n[0], n[1], n[2]],
+                            b: [n[3], n[4], n[5]],
+                            c: [n[6], n[7], n[8]],
+                            color: [n[9] as f32, n[10] as f32, n[11] as f32, a.first().copied().flatten().unwrap_or(1.0)],
+                            add: opts.add,
                             frame: fr.now(),
                         });
                         Ok(())
@@ -2492,29 +2497,18 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                 }
             }
             // `draw.quad(texture, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b[,a
-            // [,u0,v0,u1,v1]])` — one textured quad in the world, depth-tested
-            // against the scene and blended with the image's alpha. The corners
+            // [,u0,v0,u1,v1]][, { blend = "add", wrap = true }])` — one textured
+            // quad in the world, depth-tested against the scene and blended with
+            // the image's alpha (or added to what is behind it). The corners
             // run around the quad; the UV rectangle defaults to the whole image,
             // corner 0 at (u0, v0) and corner 2 at (u1, v1). A ribbon is one quad
             // per segment with `u` walking along it.
             {
                 let q = draw_quads.clone();
                 let fr = frames.clone();
-                type QuadArgs = (
-                    String,
-                    [f64; 12],
-                    f32,
-                    f32,
-                    f32,
-                    Option<f32>,
-                    Option<f32>,
-                    Option<f32>,
-                    Option<f32>,
-                    Option<f32>,
-                );
                 if let Ok(f) = lua.create_function(
                     move |_, args: mlua::MultiValue| {
-                        let (texture, c, r, g, b, a, u0, v0, u1, v1): QuadArgs = quad_args(args)?;
+                        let QuadArgs { texture, c, r, g, b, a, u0, v0, u1, v1, opts } = quad_args(args)?;
                         q.borrow_mut().push(crate::DrawQuad {
                             p: [
                                 [c[0], c[1], c[2]],
@@ -2525,6 +2519,8 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                             uv: [u0.unwrap_or(0.0), v0.unwrap_or(0.0), u1.unwrap_or(1.0), v1.unwrap_or(1.0)],
                             color: [r, g, b, a.unwrap_or(1.0)],
                             texture,
+                            add: opts.add,
+                            wrap: opts.wrap,
                             frame: fr.now(),
                         });
                         Ok(())
@@ -2571,6 +2567,7 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 b: p1.into(),
                                 c: apex.into(),
                                 color: col,
+                                add: false,
                                 frame,
                             });
                             // base cap
@@ -2579,6 +2576,7 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 b: p0.into(),
                                 c: base.into(),
                                 color: col,
+                                add: false,
                                 frame,
                             });
                         }
@@ -2619,6 +2617,7 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 b: o0.into(),
                                 c: o1.into(),
                                 color: col,
+                                add: false,
                                 frame,
                             });
                             q.push(crate::DrawTri {
@@ -2626,6 +2625,7 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
                                 b: o1.into(),
                                 c: i1.into(),
                                 color: col,
+                                add: false,
                                 frame,
                             });
                         }
@@ -2775,9 +2775,22 @@ fn install_draw(lua: &Lua, current: Rc<RefCell<Option<(u32, String)>>>) -> DrawC
 /// with optional alpha, and an optional UV rectangle. Read by position so a
 /// missing corner number is named, not silently zero.
 #[allow(clippy::type_complexity)]
-fn quad_args(
-    args: mlua::MultiValue,
-) -> mlua::Result<(String, [f64; 12], f32, f32, f32, Option<f32>, Option<f32>, Option<f32>, Option<f32>, Option<f32>)> {
+/// `draw.quad`'s arguments, read off the call.
+struct QuadArgs {
+    texture: String,
+    c: [f64; 12],
+    r: f32,
+    g: f32,
+    b: f32,
+    a: Option<f32>,
+    u0: Option<f32>,
+    v0: Option<f32>,
+    u1: Option<f32>,
+    v1: Option<f32>,
+    opts: DrawOpts,
+}
+
+fn quad_args(args: mlua::MultiValue) -> mlua::Result<QuadArgs> {
     let mut it = args.into_iter();
     let texture = match it.next() {
         Some(mlua::Value::String(s)) => s.to_str()?.to_string(),
@@ -2788,32 +2801,117 @@ fn quad_args(
             )));
         }
     };
-    let mut num = |what: &str, required: bool| -> mlua::Result<Option<f64>> {
-        match it.next() {
-            Some(mlua::Value::Number(n)) => Ok(Some(n)),
-            Some(mlua::Value::Integer(n)) => Ok(Some(n as f64)),
-            None | Some(mlua::Value::Nil) if !required => Ok(None),
-            other => Err(mlua::Error::runtime(format!(
-                "draw.quad: {what} must be a number, got {}",
-                other.map(|v| v.type_name()).unwrap_or("nothing")
-            ))),
-        }
-    };
     let mut c = [0.0; 12];
-    const AXES: [&str; 3] = ["x", "y", "z"];
     for (i, slot) in c.iter_mut().enumerate() {
-        let what = format!("corner {} {}", i / 3, AXES[i % 3]);
-        *slot = num(&what, true)?.expect("required");
+        *slot = draw_num(it.next(), "draw.quad", i)?;
     }
-    let r = num("r", true)?.expect("required") as f32;
-    let g = num("g", true)?.expect("required") as f32;
-    let b = num("b", true)?.expect("required") as f32;
-    let a = num("a", false)?.map(|v| v as f32);
-    let u0 = num("u0", false)?.map(|v| v as f32);
-    let v0 = num("v0", false)?.map(|v| v as f32);
-    let u1 = num("u1", false)?.map(|v| v as f32);
-    let v1 = num("v1", false)?.map(|v| v as f32);
-    Ok((texture, c, r, g, b, a, u0, v0, u1, v1))
+    let r = draw_num(it.next(), "draw.quad", 12)? as f32;
+    let g = draw_num(it.next(), "draw.quad", 13)? as f32;
+    let b = draw_num(it.next(), "draw.quad", 14)? as f32;
+    let (rest, opts) = draw_tail(it, "draw.quad", true)?;
+    let at = |i: usize| rest.get(i).copied().flatten();
+    Ok(QuadArgs { texture, c, r, g, b, a: at(0), u0: at(1), v0: at(2), u1: at(3), v1: at(4), opts })
+}
+
+/// What a draw call's options table asked for.
+#[derive(Clone, Copy, Debug, Default)]
+struct DrawOpts {
+    add: bool,
+    wrap: bool,
+}
+
+/// The `i`th required number of a draw call: corners first, then `r, g, b`.
+fn draw_num(v: Option<mlua::Value>, call: &str, i: usize) -> mlua::Result<f64> {
+    let what = match i {
+        0..=11 => format!("corner {} {}", i / 3, ["x", "y", "z"][i % 3]),
+        12 => "r".into(),
+        13 => "g".into(),
+        _ => "b".into(),
+    };
+    match v {
+        Some(mlua::Value::Number(n)) => Ok(n),
+        Some(mlua::Value::Integer(n)) => Ok(n as f64),
+        other => Err(mlua::Error::runtime(format!(
+            "{call}: {what} must be a number, got {}",
+            other.map(|v| v.type_name()).unwrap_or("nothing")
+        ))),
+    }
+}
+
+/// The optional end of a draw call: numbers (`a`, then for a quad
+/// `u0, v0, u1, v1`), then an options table. Options are read by name, and a
+/// name the call does not know is an error rather than a silent no-op.
+fn draw_tail(
+    it: impl Iterator<Item = mlua::Value>,
+    call: &str,
+    quad: bool,
+) -> mlua::Result<(Vec<Option<f32>>, DrawOpts)> {
+    const NAMES: [&str; 5] = ["a", "u0", "v0", "u1", "v1"];
+    let most = if quad { 5 } else { 1 };
+    let mut nums = Vec::new();
+    let mut opts = DrawOpts::default();
+    let mut table_seen = false;
+    for v in it {
+        if table_seen {
+            return Err(mlua::Error::runtime(format!(
+                "{call}: the options table is the last argument"
+            )));
+        }
+        match v {
+            mlua::Value::Number(n) if nums.len() < most => nums.push(Some(n as f32)),
+            mlua::Value::Integer(n) if nums.len() < most => nums.push(Some(n as f32)),
+            mlua::Value::Table(t) => {
+                table_seen = true;
+                for pair in t.pairs::<mlua::Value, mlua::Value>() {
+                    let (k, v) = pair?;
+                    let key = match &k {
+                        mlua::Value::String(s) => s.to_str()?.to_string(),
+                        _ => {
+                            return Err(mlua::Error::runtime(format!(
+                                "{call}: options are named, as in {{ blend = \"add\" }}"
+                            )));
+                        }
+                    };
+                    match (key.as_str(), v) {
+                        ("blend", mlua::Value::String(s)) => match &*s.to_str()? {
+                            "add" => opts.add = true,
+                            "alpha" => opts.add = false,
+                            other => {
+                                return Err(mlua::Error::runtime(format!(
+                                    "{call}: blend is \"alpha\" or \"add\", got \"{other}\""
+                                )));
+                            }
+                        },
+                        ("wrap", mlua::Value::Boolean(b)) if quad => opts.wrap = b,
+                        ("blend", v) | ("wrap", v) => {
+                            return Err(mlua::Error::runtime(format!(
+                                "{call}: {key} cannot be a {}",
+                                v.type_name()
+                            )));
+                        }
+                        _ => {
+                            let known = if quad { "blend, wrap" } else { "blend" };
+                            return Err(mlua::Error::runtime(format!(
+                                "{call}: no option called {key} (it takes {known})"
+                            )));
+                        }
+                    }
+                }
+            }
+            mlua::Value::Nil if nums.len() < most => nums.push(None),
+            // Past the last number, anything but the options table is
+            // ignored, as it always was.
+            _ if nums.len() >= most => {}
+            other => {
+                return Err(mlua::Error::runtime(format!(
+                    "{call}: {} must be a number, got {}",
+                    NAMES[nums.len()],
+                    other.type_name()
+                )));
+            }
+        }
+    }
+    Ok((nums, opts))
 }
 
 /// What [`install_node_queues`] hands back to the host.
@@ -12310,6 +12408,8 @@ function update() synced.hx = synced.hx + 1 end
                 uv: [0.1, 0.0, 0.6, 1.0],
                 color: [0.5, 0.25, 1.0, 0.75],
                 texture: "textures/VFX/SlashTrail.png".into(),
+                add: false,
+                wrap: false,
                 frame: None,
             }
         );
@@ -12329,6 +12429,63 @@ function update() synced.hx = synced.hx + 1 end
         let msg = format!("{:?}", errs[0]);
         assert!(msg.contains("draw.quad") && msg.contains("must be a number"), "{msg}");
         assert!(host.take_draw_quads().is_empty(), "a refused call queues nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **A draw call's options table comes last and is read by name.**
+    /// `blend = "add"` reaches the quad and the triangle, `wrap = true` the
+    /// quad; a nil alpha keeps the UVs after it in their places; and a name
+    /// the call does not know, or a blend it has never heard of, is an error
+    /// that says so, not a quad drawn as if it were not there.
+    #[test]
+    fn draw_options_are_read_by_name_and_an_unknown_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("floptle-drawopts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        floptle_vfs::create_dir_all(dir.join("scripts")).unwrap();
+        floptle_vfs::write(
+            dir.join("scripts/opts.lua"),
+            "local n = 0\n\
+             function update(node, dt)\n\
+             \x20 n = n + 1\n\
+             \x20 if n == 1 then\n\
+             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { blend = 'add', wrap = true })\n\
+             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, nil, 0,0,3,1, { blend = 'alpha' })\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, { blend = 'add' })\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, 0.5)\n\
+             \x20 elseif n == 2 then\n\
+             \x20   draw.quad('a.png', 0,0,0, 1,0,0, 1,1,0, 0,1,0, 1,1,1, { material = 'lava.mat' })\n\
+             \x20 elseif n == 3 then\n\
+             \x20   draw.tri(0,0,0, 1,0,0, 0,1,0, 1,0,0, { blend = 'glow' })\n\
+             \x20 end\n\
+             end\n",
+        )
+        .unwrap();
+        let mut world = world_with_script("opts");
+        let mut host = ScriptHost::new();
+        host.set_playing(true);
+        host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 0.0);
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+        let quads = host.take_draw_quads();
+        assert_eq!(quads.len(), 2, "{quads:?}");
+        assert!(quads[0].add && quads[0].wrap, "the options reached the quad: {:?}", quads[0]);
+        assert_eq!(quads[0].color[3], 1.0, "alpha defaults to 1 before a table");
+        assert!(!quads[1].add && !quads[1].wrap, "{:?}", quads[1]);
+        assert_eq!(quads[1].uv, [0.0, 0.0, 3.0, 1.0], "a nil alpha moved the UVs: {:?}", quads[1]);
+        let tris = host.take_draw_tris();
+        assert_eq!(tris.len(), 2, "{tris:?}");
+        assert!(tris[0].add, "blend = 'add' reached the triangle");
+        assert!(!tris[1].add);
+        assert_eq!(tris[1].color, [1.0, 0.0, 0.0, 0.5]);
+
+        host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 1.0 / 60.0);
+        let msg = format!("{:?}", host.errors());
+        assert!(msg.contains("no option called material"), "{msg}");
+        assert!(host.take_draw_quads().is_empty(), "a refused call queues nothing");
+
+        host.run(&mut world, &dir.join("scripts"), 1.0 / 60.0, 2.0 / 60.0);
+        let msg = format!("{:?}", host.errors());
+        assert!(msg.contains("draw.tri: blend is") && msg.contains("glow"), "{msg}");
+        assert!(host.take_draw_tris().is_empty(), "a refused call queues nothing");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

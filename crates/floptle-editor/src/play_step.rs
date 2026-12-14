@@ -1796,7 +1796,9 @@ impl Editor {
                 self.script_quads.push((id, q));
             }
         }
-        self.script_quads.sort_by_key(|(id, _)| id.0);
+        // Stable: within one texture, blend and wrap, quads keep the order
+        // they were drawn in.
+        self.script_quads.sort_by_key(|(id, q)| (id.0, q.add, q.wrap));
         // Decals whose marks changed this frame get their picture's batch rebuilt.
         self.sync_decals();
         self.script_rects = self.script_host.take_draw_rects();

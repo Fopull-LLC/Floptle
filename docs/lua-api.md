@@ -2224,7 +2224,7 @@ draw.polyline(points, r,g,b [,a [, closed]]) — a connected line through every 
 
 ### `draw.quad`
 
-draw.quad(texture, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b [,a] [,u0,v0,u1,v1]) — one textured quad IN the world: depth-tested against the scene (a trail behind a pillar stays behind it), blended with the image's alpha, visible from both sides. The corners run around the quad; the colour tints the image. The UV rectangle defaults to the whole image — corner 0 sits at (u0,v0), corner 1 at (u1,v0), corner 2 at (u1,v1), corner 3 at (u0,v1). A ribbon is one quad per segment with u walking along it: paint the streak with u running tail→head and v across the width, then give segment i the slice u = i/n .. (i+1)/n. A sword trail, a tyre mark, a decal, a ground ring. Immediate mode: draw it every lateUpdate you want it.
+draw.quad(texture, x0,y0,z0, x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b [,a] [,u0,v0,u1,v1] [, { blend = "add", wrap = true }]) — one textured quad IN the world: depth-tested against the scene (a trail behind a pillar stays behind it), blended with the image's alpha, visible from both sides. The corners run around the quad; the colour tints the image. The UV rectangle defaults to the whole image — corner 0 sits at (u0,v0), corner 1 at (u1,v0), corner 2 at (u1,v1), corner 3 at (u0,v1). A ribbon is one quad per segment with u walking along it: paint the streak with u running tail→head and v across the width, then give segment i the slice u = i/n .. (i+1)/n. A sword trail, a tyre mark, a decal, a ground ring. The options table comes last: blend = "add" adds the quad to what is behind it instead of laying it over, so beams, glows and muzzle flashes build up light where they overlap (blend = "alpha" is the default); wrap = true repeats the image across UVs outside 0..1 whatever the texture's own wrap setting, so a long strip can scroll a tiling picture (u0 = t, u1 = t + length) without cutting a quad at every tile. An option it does not know is an error. Immediate mode: draw it every lateUpdate you want it.
 
 ```lua
 -- a ribbon between two marker nodes on a moving object (a blade's mid and tip):
@@ -2280,7 +2280,7 @@ draw.text(w - 24, 24, string.format("%.0f fps", 1 / dt), 18, 1, 1, 1, 0.7, "righ
 
 ### `draw.tri`
 
-draw.tri(x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b [,a]) — one filled triangle. The raw primitive under the solid shapes, for when you want your own.
+draw.tri(x1,y1,z1, x2,y2,z2, x3,y3,z3, r,g,b [,a] [, { blend = "add" }]) — one filled triangle. The raw primitive under the solid shapes, for when you want your own. blend = "add" adds it to what is behind it instead of laying it over (blend = "alpha" is the default).
 
 ## compute — gpu.* & compute.run
 

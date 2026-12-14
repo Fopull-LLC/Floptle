@@ -647,7 +647,8 @@ function draw.conic(center, e1, e2, p, ecc, segs, r, g, b, a, maxR) end
 ---@param r number 0..1 @param g number 0..1 @param b number 0..1
 ---@param a? number alpha, default 1
 ---@param u0? number @param v0? number @param u1? number @param v1? number UV rectangle, default 0,0,1,1
-function draw.quad(texture, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a, u0, v0, u1, v1) end
+---@param opts? { blend?: \"alpha\"|\"add\", wrap?: boolean } blend \"add\" adds it to what is behind; wrap repeats the image outside 0..1
+function draw.quad(texture, x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, r, g, b, a, u0, v0, u1, v1, opts) end
 
 ---Spawn a PREFAB instance (make one by dragging a node into the Assets panel).
 ---`\"bullet\"` finds `prefabs/bullet.prefab.ron`; subfolder names and full
