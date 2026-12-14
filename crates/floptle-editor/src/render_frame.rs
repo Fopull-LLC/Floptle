@@ -851,7 +851,7 @@ impl Editor {
                 gpu_mark!("sun shadow map");
                 // The frame's draws sorted into buckets once, for the sun
                 // map, the prepass and the colour pass to share.
-                let mut view_plan = raster.plan_view(&instances, &flsl_draws, &skin_draws);
+                let mut view_plan = raster.plan_view_for(&instances, &flsl_draws, &skin_draws, globals.view_proj);
                 let sun_t = floptle_core::profile::Span::new();
                 if raster.set_sun_map_layout(gpu, sun_map_size, globals.sun_near[0] > 0.5) {
                     raymarch.set_sun_map(gpu, Some(raster.sun_map_view()));

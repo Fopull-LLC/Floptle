@@ -1728,3 +1728,51 @@ mod trace_tests {
         assert!(o.distance(0.9, 0.9) > 0.0, "a frame corner is outside a disc's outline");
     }
 }
+
+/// **See-through sprites layer by their sorting layer, not by where the scene
+/// lists them.** A sorting layer is a depth nudge, and blended surfaces write
+/// no depth: drawn in scene order, a sprite on a later layer listed first was
+/// covered by one on an earlier layer listed after it, and the 2D light pass,
+/// which does depth-test, then lit the hidden one onto the visible one's
+/// pixels (a translucent ghost). They now draw back to front.
+#[cfg(all(test, feature = "editor-ui"))]
+#[test]
+fn sorting_layers_order_blended_sprites() {
+    use floptle_core::math::{DVec3, Quat, Vec3};
+    use floptle_core::{SortMode, Sorting};
+    let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+    ed.project.retro = false;
+    ed.project.sorting_layers = vec!["Back".into(), "Front".into()];
+    let sprite = |ed: &mut crate::Editor, x: f64, color: [f32; 3], layer: &str| {
+        let e = ed.world.spawn();
+        ed.world.insert(e, floptle_core::transform::Transform {
+            translation: DVec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::new(8.0, 8.0, 1.0),
+        });
+        ed.world.insert(e, floptle_core::Matter::Sprite { ppu: 1.0, size: 1.0, cell: 0, flip_x: false, flip_y: false, pivot: [0.5, 0.5] });
+        ed.world.insert(e, Material {
+            color,
+            unlit: true,
+            alpha: 0.9,
+            blend: floptle_core::BlendMode::Blend,
+            ..Default::default()
+        });
+        ed.world.insert(e, Sorting { layer: layer.into(), order: 0, mode: SortMode::Order });
+    };
+    // The front one first in the scene, the back one after it: scene order
+    // and layer order disagree.
+    sprite(&mut ed, -1.0, [1.0, 0.0, 0.0], "Front");
+    sprite(&mut ed, 1.0, [0.0, 0.0, 1.0], "Back");
+    let cam = floptle_render::RenderCamera::new(
+        DVec3::new(0.0, 0.0, 10.0),
+        Quat::IDENTITY,
+        floptle_render::Projection::of_camera(1.0, true, 24.0, 0.05, 1000.0),
+    );
+    let (w, h) = (96u32, 96u32);
+    let px = crate::shot::render_frame_pixels(&mut ed, &cam, None, w, h, u32::MAX, false).expect("device");
+    // The middle is where they overlap.
+    let o = (((h / 2) * w + w / 2) * 4) as usize;
+    let (r, b) = (px[o], px[o + 2]);
+    assert!(r > b + 80, "the sprite on the front layer was covered by the one behind it: red {r}, blue {b}");
+}

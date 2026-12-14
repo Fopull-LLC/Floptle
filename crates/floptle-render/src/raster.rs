@@ -1156,6 +1156,31 @@ fn group_by_key<K: Eq + std::hash::Hash + Copy, T: Copy>(
     groups
 }
 
+/// See-through draws in back-to-front order, as runs of one key.
+///
+/// `z` is the clip-space depth row of the view's projection (row 2 of
+/// view × projection): it grows with distance along the view axis under a
+/// perspective and an orthographic camera alike, so it orders a sprite's
+/// sorting-layer nudge exactly as the depth test does, and two cards side by
+/// side at one depth keep their order. Ties keep their input order. Each run
+/// of neighbours sharing a key is one draw.
+pub(crate) fn runs_back_to_front<K: PartialEq + Copy>(
+    items: impl Iterator<Item = (K, InstanceRaw)>,
+    z: [f32; 4],
+) -> Vec<(K, Vec<InstanceRaw>)> {
+    let depth = |r: &InstanceRaw| z[0] * r.model[3][0] + z[1] * r.model[3][1] + z[2] * r.model[3][2] + z[3];
+    let mut items: Vec<(f32, K, InstanceRaw)> = items.map(|(k, r)| (depth(&r), k, r)).collect();
+    items.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut runs: Vec<(K, Vec<InstanceRaw>)> = Vec::new();
+    for (_, k, r) in items {
+        match runs.last_mut() {
+            Some((lk, members)) if *lk == k => members.push(r),
+            _ => runs.push((k, vec![r])),
+        }
+    }
+    runs
+}
+
 /// [`group_by_key`] written straight into the instance list a pass uploads:
 /// appends every item to `out`, grouped by key in first-appearance order with
 /// members in input order, and returns each group's `(key, start, count)` in
@@ -6453,8 +6478,35 @@ impl Raster {
         flsl: &[FlslDraw],
         skins: &[SkinDraw],
     ) -> ViewPlan {
+        self.plan_view_inner(instances, flsl, skins, None)
+    }
+
+    /// [`Self::plan_view`] for a camera: the see-through draws (blended
+    /// materials, blended skins, blending shaders) are sorted back to front
+    /// along `view_proj`'s view axis, so they layer the way they stand —
+    /// a sprite's sorting layer and order included — instead of in the order
+    /// the scene lists them. Blended surfaces write no depth, so their draw
+    /// order is the only thing that decides which covers which.
+    pub fn plan_view_for(
+        &mut self,
+        instances: &[(MeshId, Option<TexId>, InstanceRaw)],
+        flsl: &[FlslDraw],
+        skins: &[SkinDraw],
+        view_proj: [[f32; 4]; 4],
+    ) -> ViewPlan {
+        let z = [view_proj[0][2], view_proj[1][2], view_proj[2][2], view_proj[3][2]];
+        self.plan_view_inner(instances, flsl, skins, Some(z))
+    }
+
+    fn plan_view_inner(
+        &mut self,
+        instances: &[(MeshId, Option<TexId>, InstanceRaw)],
+        flsl: &[FlslDraw],
+        skins: &[SkinDraw],
+        sort: Option<[f32; 4]>,
+    ) -> ViewPlan {
         let t = floptle_core::profile::Span::new();
-        let plan = ViewPlan::build(instances, flsl, skins, ExtFlags::of(&self.mat_ext_cpu), &self.flsl_classes());
+        let plan = ViewPlan::build(instances, flsl, skins, ExtFlags::of(&self.mat_ext_cpu), &self.flsl_classes(), sort);
         self.encode_frame.bucket_records += plan.len() as u32;
         self.note_bucket(t);
         plan
@@ -7898,6 +7950,23 @@ mod tests {
     /// order — and O(N) by construction, because thousands of unique terrain
     /// chunk MeshIds hit this every frame (the scan-per-key version it
     /// replaced went quadratic and collapsed frame rate near big planets).
+    #[test]
+    fn see_through_draws_run_far_to_near_and_ties_keep_their_order() {
+        let at = |z: f32| {
+            let mut r: super::InstanceRaw = bytemuck::Zeroable::zeroed();
+            r.model[3] = [0.0, 0.0, z, 1.0];
+            r
+        };
+        // Clip depth grows with -z here (a camera looking down -z).
+        let row = [0.0, 0.0, -1.0, 0.0];
+        let items = [('a', at(-1.0)), ('b', at(-5.0)), ('a', at(-5.0)), ('a', at(-3.0)), ('c', at(-3.0))];
+        let runs = super::runs_back_to_front(items.iter().copied(), row);
+        let keys: Vec<(char, usize)> = runs.iter().map(|(k, m)| (*k, m.len())).collect();
+        // Farthest first; the two at -5 keep their order (b then a), and the
+        // a at -5 runs on into the a at -3 as one draw.
+        assert_eq!(keys, vec![('b', 1), ('a', 2), ('c', 1), ('a', 1)]);
+    }
+
     #[test]
     fn group_by_key_preserves_first_appearance_order() {
         let items = [(7u32, 'a'), (3, 'b'), (7, 'c'), (9, 'd'), (3, 'e')];

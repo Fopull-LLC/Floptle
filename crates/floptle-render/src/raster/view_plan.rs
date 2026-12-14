@@ -113,16 +113,31 @@ pub(super) fn bucket_flsl_by(
     raws: &mut Vec<InstanceRaw>,
     wanted: impl Fn(&FlslBindingId, &InstanceRaw) -> bool,
 ) -> Vec<FlslBucket> {
-    let groups = group_by_key(
-        flsl.iter()
-            .filter(|(_, _, bind, raw)| wanted(bind, raw))
-            .map(|(id, tex, bind, raw)| ((id.0 as usize, tex.map(|t| t.0), bind.0, false), *raw))
-            .chain(skins.iter().filter_map(|d| {
-                let bind = d.flsl?;
-                wanted(&bind, &d.instance)
-                    .then(|| ((d.mesh.0 as usize, d.tex.map(|t| t.0), bind.0, true), Raster::skin_instance(d)))
-            })),
-    );
+    bucket_flsl_sorted(flsl, skins, raws, wanted, None)
+}
+
+/// [`bucket_flsl_by`], back to front along `sort` when it is given — see
+/// [`runs_back_to_front`].
+pub(super) fn bucket_flsl_sorted(
+    flsl: &[FlslDraw],
+    skins: &[SkinDraw],
+    raws: &mut Vec<InstanceRaw>,
+    wanted: impl Fn(&FlslBindingId, &InstanceRaw) -> bool,
+    sort: Option<[f32; 4]>,
+) -> Vec<FlslBucket> {
+    let items = flsl
+        .iter()
+        .filter(|(_, _, bind, raw)| wanted(bind, raw))
+        .map(|(id, tex, bind, raw)| ((id.0 as usize, tex.map(|t| t.0), bind.0, false), *raw))
+        .chain(skins.iter().filter_map(|d| {
+            let bind = d.flsl?;
+            wanted(&bind, &d.instance)
+                .then(|| ((d.mesh.0 as usize, d.tex.map(|t| t.0), bind.0, true), Raster::skin_instance(d)))
+        }));
+    let groups = match sort {
+        Some(z) => runs_back_to_front(items, z),
+        None => group_by_key(items),
+    };
     let mut buckets = Vec::with_capacity(groups.len());
     for ((mesh_idx, tex_key, bind_id, skinned), members) in groups {
         let start = raws.len() as u32;
@@ -134,9 +149,21 @@ pub(super) fn bucket_flsl_by(
 
 /// Skinned draws that `keep` accepts, bucketed by (mesh, texture) into `raws`.
 pub(super) fn bucket_skins_by(skins: &[SkinDraw], raws: &mut Vec<InstanceRaw>, keep: impl Fn(&SkinDraw) -> bool) -> Vec<Bucket> {
-    let groups = group_by_key(
-        skins.iter().filter(|d| keep(d)).map(|d| ((d.mesh.0 as usize, d.tex.map(|t| t.0)), Raster::skin_instance(d))),
-    );
+    bucket_skins_sorted(skins, raws, keep, None)
+}
+
+/// [`bucket_skins_by`], back to front along `sort` when it is given.
+pub(super) fn bucket_skins_sorted(
+    skins: &[SkinDraw],
+    raws: &mut Vec<InstanceRaw>,
+    keep: impl Fn(&SkinDraw) -> bool,
+    sort: Option<[f32; 4]>,
+) -> Vec<Bucket> {
+    let items = skins.iter().filter(|d| keep(d)).map(|d| ((d.mesh.0 as usize, d.tex.map(|t| t.0)), Raster::skin_instance(d)));
+    let groups = match sort {
+        Some(z) => runs_back_to_front(items, z),
+        None => group_by_key(items),
+    };
     let mut out = Vec::with_capacity(groups.len());
     for ((mesh_idx, tex_key), members) in groups {
         let start = raws.len() as u32;
@@ -188,6 +215,7 @@ impl ViewPlan {
         skins: &[SkinDraw],
         ext: ExtFlags,
         class: &[Option<FlslClass>],
+        sort: Option<[f32; 4]>,
     ) -> ViewPlan {
         let class_of = |b: &FlslBindingId| class.get(b.0 as usize).copied().flatten();
         let mut records: Vec<InstanceRaw> = Vec::with_capacity(instances.len() + flsl.len() + skins.len());
@@ -204,11 +232,31 @@ impl ViewPlan {
             .collect()
         };
         let opaque = bucketize(true, &mut records);
-        let transparent = bucketize(false, &mut records);
+        // See-through draws, back to front when the plan is for a camera:
+        // they write no depth, so their order is what layers them.
+        let transparent = match sort {
+            Some(z) => {
+                let runs = runs_back_to_front(
+                    instances
+                        .iter()
+                        .filter(|(_, _, raw)| ext.solid(raw) && !ext.opaque(raw))
+                        .map(|(id, tex, raw)| ((id.0 as usize, tex.map(|t| t.0)), *raw)),
+                    z,
+                );
+                let mut out = Vec::with_capacity(runs.len());
+                for ((mesh_idx, tex_key), members) in runs {
+                    let start = records.len() as u32;
+                    records.extend_from_slice(&members);
+                    out.push((mesh_idx, tex_key, start, members.len() as u32));
+                }
+                out
+            }
+            None => bucketize(false, &mut records),
+        };
         let flsl_opaque = bucket_flsl_by(flsl, skins, &mut records, |b, _| class_of(b).is_some_and(|c| c.opaque));
-        let flsl_blended = bucket_flsl_by(flsl, skins, &mut records, |b, _| class_of(b).is_some_and(|c| !c.opaque));
+        let flsl_blended = bucket_flsl_sorted(flsl, skins, &mut records, |b, _| class_of(b).is_some_and(|c| !c.opaque), sort);
         let skin_opaque = bucket_skins_by(skins, &mut records, |d| d.flsl.is_none() && ext.opaque(&d.instance));
-        let skin_blended = bucket_skins_by(skins, &mut records, |d| d.flsl.is_none() && !ext.opaque(&d.instance));
+        let skin_blended = bucket_skins_sorted(skins, &mut records, |d| d.flsl.is_none() && !ext.opaque(&d.instance), sort);
         let glass =
             instances.iter().filter(|(_, _, raw)| !ext.solid(raw)).map(|(id, _, raw)| (id.0 as usize, *raw)).collect();
 
@@ -540,7 +588,7 @@ mod tests {
             let (instances, flsl, skins, _) = mixed(seed, 300);
             let ext = extras();
             let class = classes();
-            let plan = ViewPlan::build(&instances, &flsl, &skins, ext.clone(), &class);
+            let plan = ViewPlan::build(&instances, &flsl, &skins, ext.clone(), &class, None);
             for deferred in [false, true] {
                 let (raws, o, t, fo, fb, so, sb) = old_colour(&instances, &flsl, &skins, &ext, &class, deferred);
                 let r = &plan.records;
@@ -565,7 +613,7 @@ mod tests {
             let (instances, flsl, skins, extra) = mixed(seed, 300);
             let ext = extras();
             let class = classes();
-            let plan = ViewPlan::build(&instances, &flsl, &skins, ext.clone(), &class);
+            let plan = ViewPlan::build(&instances, &flsl, &skins, ext.clone(), &class, None);
 
             // The prepass: everything, straight from the plan.
             let mut raws = Vec::new();
