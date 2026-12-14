@@ -1574,6 +1574,11 @@ pub struct Raster {
     /// by their pixels and sampling. A kit of models pointing at one texture
     /// library binds each map once, not once per model.
     shared_textures: HashMap<(u64, TexSampling), TexId>,
+    /// The size a texture says it is when that is not the size of its
+    /// pixels, by texture index: a vector picture is drawn from pixels at
+    /// whatever scale it is on screen, but a sprite measures it at the size
+    /// it was authored ([`Self::set_texture_logical_size`]).
+    logical_sizes: HashMap<u32, [u32; 2]>,
     /// Standalone material textures (decoupled from meshes), bound per-instance so
     /// a Material can re-texture any shape. Indexed by [`TexId`].
     textures: Vec<TexBind>,
@@ -2689,6 +2694,7 @@ impl Raster {
             scene_readers_deferred: false,
             blended_deferred: false,
             shared_textures: HashMap::new(),
+            logical_sizes: HashMap::new(),
             textures: Vec::new(),
             flsl_shaders: Vec::new(),
             flsl_bindings: Vec::new(),
@@ -3997,11 +4003,39 @@ impl Raster {
         &self._sun_map
     }
 
+    /// The size a texture is measured at, in pixels: what pixels-per-unit
+    /// divides, what an image's natural size is. The size of its pixels
+    /// ([`Self::texture_pixels`]) unless a logical size was set for it.
     pub fn texture_size(&self, id: TexId) -> Option<[f32; 2]> {
+        if let Some(&[w, h]) = self.logical_sizes.get(&id.0) {
+            return Some([w as f32, h as f32]);
+        }
+        self.texture_pixels(id)
+    }
+
+    /// How many pixels a texture holds on the GPU, across and down: what a
+    /// half-texel inset is measured in.
+    pub fn texture_pixels(&self, id: TexId) -> Option<[f32; 2]> {
         self.textures.get(id.0 as usize).map(|t| {
             let s = t._texture.size();
             [s.width as f32, s.height as f32]
         })
+    }
+
+    /// Have texture `id` report `size` from [`Self::texture_size`] whatever
+    /// its pixels are, or its pixels again with `None`. A vector picture
+    /// sets its authored size here, so its pixels can follow the zoom while
+    /// every sprite drawn from it keeps its size. Kept across
+    /// [`Self::replace_texture`].
+    pub fn set_texture_logical_size(&mut self, id: TexId, size: Option<[u32; 2]>) {
+        match size {
+            Some([w, h]) => {
+                self.logical_sizes.insert(id.0, [w.max(1), h.max(1)]);
+            }
+            None => {
+                self.logical_sizes.remove(&id.0);
+            }
+        }
     }
 
     /// A 1×1 **white** texture as an ordinary [`TexId`], registered once and
@@ -4107,6 +4141,7 @@ impl Raster {
         // A shared picture released by one holder is gone for the rest too,
         // so the next model to bring it uploads it afresh.
         self.shared_textures.retain(|_, t| *t != id);
+        self.logical_sizes.remove(&id.0);
         let blank = TextureData { pixels: vec![0; 4], width: 1, height: 1 };
         self.textures[id.0 as usize] = self.tex_bind(gpu, &blank, sampling);
     }

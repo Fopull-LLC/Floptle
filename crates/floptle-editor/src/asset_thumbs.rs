@@ -50,6 +50,12 @@ fn decode(path: &Path) -> Option<egui::ColorImage> {
     if std::fs::metadata(path).ok()?.len() > MAX_BYTES {
         return None;
     }
+    // A vector picture is drawn straight at the thumbnail's size.
+    if floptle_assets::svg::is_svg_path(path) {
+        let (w, h) = floptle_assets::svg::file_size(path)?;
+        let t = floptle_assets::svg::load_long_edge(path, w.max(h).min(EDGE))?;
+        return Some(egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.pixels));
+    }
     let img = image::open(path).ok()?;
     let img = if img.width().max(img.height()) > EDGE { img.thumbnail(EDGE, EDGE) } else { img };
     let rgba = img.to_rgba8();

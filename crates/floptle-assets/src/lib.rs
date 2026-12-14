@@ -17,6 +17,7 @@ pub mod glb_write;
 pub mod gltf_import;
 pub mod gltf_mirror;
 pub mod gltf_rig;
+pub mod svg;
 pub mod texture;
 
 pub use auto_rig::{add_flow_rig, RigReport};

@@ -1,0 +1,289 @@
+//! Vector pictures: an `.svg` drawn to pixels at whatever size it is wanted.
+//!
+//! An SVG has no pixels of its own, so it is measured by the size it was
+//! authored at, its `width` and `height` (its `viewBox` when it gives neither),
+//! in CSS pixels. That is what a texture's "size" means for one everywhere a
+//! PNG's pixel count would be read: pixels-per-unit, a sheet's cells, an
+//! image's natural size. A PNG exported from the same file at 1x is the same
+//! size on screen.
+//!
+//! What is drawn is another matter. [`rasterize`] draws the picture at any
+//! size, and the editor asks for the size the picture actually covers on
+//! screen, in power-of-two steps ([`next_bucket`]), so it stays sharp at
+//! every zoom.
+//!
+//! Drawn by resvg: gradients, opacity, masks and clip paths all work. Text
+//! is not drawn (no font database is carried): convert text to paths before
+//! exporting, as most tools offer. Pictures embedded in an SVG are not drawn
+//! either.
+
+use std::path::Path;
+
+use floptle_render::TextureData;
+use resvg::{tiny_skia, usvg};
+
+/// The longest side a vector picture is ever drawn at, in pixels: past this
+/// a sprite is bigger than any screen, and a picture this size is already
+/// 64 MB with its mip chain.
+pub const MAX_SIDE: u32 = 4096;
+
+/// The smallest step a picture is drawn at on its long side. Below it the
+/// saving is nothing and a tiny sprite would be re-drawn at every zoom.
+pub const MIN_BUCKET: u32 = 32;
+
+/// Whether `path` names a vector picture, by its extension.
+pub fn is_svg_path(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Whether `bytes` read as an SVG document: XML whose root is `<svg`. Read
+/// from the content, as every other picture is, so an SVG saved under the
+/// wrong extension still loads.
+pub fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    t.starts_with('<') && t.contains("<svg")
+}
+
+/// Parse an SVG document.
+pub fn parse(bytes: &[u8]) -> Result<usvg::Tree, String> {
+    usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).map_err(|e| e.to_string())
+}
+
+/// The size `tree` was authored at, in whole pixels, at least one each way:
+/// the texture size a sprite measures it by.
+pub fn natural_size(tree: &usvg::Tree) -> (u32, u32) {
+    let s = tree.size();
+    let side = |v: f32| (v.round().max(1.0) as u32).min(16384);
+    (side(s.width()), side(s.height()))
+}
+
+/// `natural` scaled so its long side is `long`, the short side in proportion
+/// and at least one pixel.
+pub fn size_for_long_edge(natural: (u32, u32), long: u32) -> (u32, u32) {
+    let (w, h) = (natural.0.max(1) as f64, natural.1.max(1) as f64);
+    let k = long.max(1) as f64 / w.max(h);
+    (((w * k).round() as u32).max(1), ((h * k).round() as u32).max(1))
+}
+
+/// Draw `tree` to exactly `w`×`h` straight-alpha RGBA8, the picture stretched
+/// to fill it. A transparent picture when `w` or `h` is zero.
+pub fn rasterize(tree: &usvg::Tree, w: u32, h: u32) -> TextureData {
+    let (w, h) = (w.max(1), h.max(1));
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(w, h) else {
+        return TextureData { pixels: vec![0; (w * h * 4) as usize], width: w, height: h };
+    };
+    let s = tree.size();
+    let ts = tiny_skia::Transform::from_scale(w as f32 / s.width().max(1e-6), h as f32 / s.height().max(1e-6));
+    resvg::render(tree, ts, &mut pixmap.as_mut());
+    // tiny-skia holds premultiplied colour; a texture is straight alpha.
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for p in pixmap.pixels() {
+        let c = p.demultiply();
+        pixels.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
+    }
+    TextureData { pixels, width: w, height: h }
+}
+
+/// Read and draw the SVG at `path` at its authored size.
+pub fn load(path: &Path) -> Option<TextureData> {
+    let bytes = floptle_vfs::read(path).ok()?;
+    let tree = parse(&bytes).ok()?;
+    let (w, h) = natural_size(&tree);
+    Some(rasterize(&tree, w, h))
+}
+
+/// Read and draw the SVG at `path` so its long side is `long` pixels.
+pub fn load_long_edge(path: &Path, long: u32) -> Option<TextureData> {
+    let bytes = floptle_vfs::read(path).ok()?;
+    let tree = parse(&bytes).ok()?;
+    let (w, h) = size_for_long_edge(natural_size(&tree), long);
+    Some(rasterize(&tree, w, h))
+}
+
+/// The authored size of the SVG at `path`, without drawing it.
+pub fn file_size(path: &Path) -> Option<(u32, u32)> {
+    let bytes = floptle_vfs::read(path).ok()?;
+    Some(natural_size(&parse(&bytes).ok()?))
+}
+
+/// The step a picture `want` pixels long on screen is drawn at: the power of
+/// two at or above it, kept between [`MIN_BUCKET`] and `max`.
+pub fn bucket_for(want: f32, max: u32) -> u32 {
+    let max = max.clamp(MIN_BUCKET, MAX_SIDE);
+    if !want.is_finite() || want <= MIN_BUCKET as f32 {
+        return MIN_BUCKET;
+    }
+    (want.ceil() as u32).checked_next_power_of_two().unwrap_or(max).clamp(MIN_BUCKET, max)
+}
+
+/// How many frames in a row a picture must want a smaller step before it is
+/// drawn smaller. Growing is at once: a blurry sprite is the bug this whole
+/// module exists for, and a sharp one a little too big costs only memory.
+pub const SHRINK_FRAMES: u32 = 30;
+
+/// The step a picture drawn at `current` pixels should be drawn at next,
+/// given that it covers `want` pixels on screen this frame, or `None` to
+/// keep it. `below` counts the frames it has wanted less in a row, and is
+/// kept here.
+///
+/// **Hysteresis**, so a zoom that hovers about a step does not re-draw the
+/// picture every frame: it grows as soon as it is wanted bigger than it is,
+/// but shrinks only once it has been wanted at under three eighths of its
+/// size (so under three quarters of the next step down) for
+/// [`SHRINK_FRAMES`] frames. `want` of zero means nothing drew it this frame
+/// and changes nothing.
+pub fn next_bucket(current: u32, want: f32, max: u32, below: &mut u32) -> Option<u32> {
+    if want.is_nan() || want <= 0.0 {
+        return None;
+    }
+    let target = bucket_for(want, max);
+    if target > current {
+        *below = 0;
+        return Some(target);
+    }
+    if want <= current as f32 * 0.375 && target < current {
+        *below += 1;
+        if *below >= SHRINK_FRAMES {
+            *below = 0;
+            return Some(target);
+        }
+        return None;
+    }
+    *below = 0;
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn px(t: &TextureData, x: u32, y: u32) -> [u8; 4] {
+        let i = ((y * t.width + x) * 4) as usize;
+        [t.pixels[i], t.pixels[i + 1], t.pixels[i + 2], t.pixels[i + 3]]
+    }
+
+    /// The authored size is the picture's `width`/`height`, and its `viewBox`
+    /// when it has neither: what a PNG exported at 1x would measure.
+    #[test]
+    fn the_size_is_the_authored_width_and_height_or_the_viewbox() {
+        let sized = parse(br#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="20" viewBox="0 0 4 2"/>"#).unwrap();
+        assert_eq!(natural_size(&sized), (48, 20));
+        let boxed = parse(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 32"><rect width="64" height="32"/></svg>"#).unwrap();
+        assert_eq!(natural_size(&boxed), (64, 32));
+        assert_eq!(size_for_long_edge((64, 32), 256), (256, 128));
+        assert_eq!(size_for_long_edge((20, 48), 96), (40, 96));
+        assert_eq!(size_for_long_edge((1000, 1), 32), (32, 1));
+    }
+
+    #[test]
+    fn an_svg_is_recognised_by_its_content() {
+        assert!(looks_like_svg(b"\xef\xbb\xbf<?xml version=\"1.0\"?>\n<!-- x -->\n<svg width=\"1\"/>"));
+        assert!(looks_like_svg(b"  <svg/>"));
+        assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n"));
+        assert!(!looks_like_svg(b"<html><body/></html>"));
+        assert!(is_svg_path(Path::new("art/Hero.SVG")));
+        assert!(!is_svg_path(Path::new("art/hero.png")));
+    }
+
+    /// Steps are powers of two of the on-screen long side, at least
+    /// [`MIN_BUCKET`] and at most the cap.
+    #[test]
+    fn the_step_is_the_power_of_two_at_or_above_the_screen_size() {
+        assert_eq!(bucket_for(1.0, 4096), MIN_BUCKET);
+        assert_eq!(bucket_for(64.0, 4096), 64);
+        assert_eq!(bucket_for(65.0, 4096), 128);
+        assert_eq!(bucket_for(1000.0, 4096), 1024);
+        assert_eq!(bucket_for(90_000.0, 4096), 4096);
+        assert_eq!(bucket_for(90_000.0, 2048), 2048, "the GPU's own limit caps it too");
+        assert_eq!(bucket_for(f32::INFINITY, 4096), MIN_BUCKET);
+    }
+
+    /// Growing is at once; shrinking waits for a much smaller want held for
+    /// [`SHRINK_FRAMES`] frames; a want just under the step, or a frame that
+    /// did not draw the picture, changes nothing.
+    #[test]
+    fn zooming_back_and_forth_about_a_step_does_not_redraw() {
+        let mut below = 0;
+        assert_eq!(next_bucket(256, 300.0, 4096, &mut below), Some(512), "grows the frame it is wanted bigger");
+        // Hovering about the step below: 512 is kept.
+        for w in [250.0, 260.0, 240.0, 270.0, 200.0] {
+            for _ in 0..100 {
+                assert_eq!(next_bucket(512, w, 4096, &mut below), None, "{w} redrew a 512 picture");
+            }
+        }
+        // Nothing drew it: kept, and the count does not move.
+        assert_eq!(next_bucket(512, 0.0, 4096, &mut below), None);
+        // Far smaller, but only for a moment: kept.
+        for _ in 0..SHRINK_FRAMES - 1 {
+            assert_eq!(next_bucket(512, 100.0, 4096, &mut below), None);
+        }
+        assert_eq!(next_bucket(512, 300.0, 4096, &mut below), None);
+        assert_eq!(below, 0, "a frame back near the step starts the count again");
+        // Far smaller and held there: shrinks.
+        let mut got = None;
+        for _ in 0..SHRINK_FRAMES {
+            got = got.or(next_bucket(512, 100.0, 4096, &mut below));
+        }
+        assert_eq!(got, Some(128));
+    }
+
+    /// A linear gradient runs from one stop's colour to the other's across
+    /// the picture, and a radial one from its centre out.
+    #[test]
+    fn gradients_draw_their_stops() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="10">
+            <defs><linearGradient id="g"><stop offset="0" stop-color="#ff0000"/><stop offset="1" stop-color="#0000ff"/></linearGradient></defs>
+            <rect width="100" height="10" fill="url(#g)"/></svg>"##;
+        // Drawn at twice its size, so the stops land at the new edges.
+        let t = rasterize(&parse(svg).unwrap(), 200, 20);
+        let (l, m, r) = (px(&t, 0, 10), px(&t, 100, 10), px(&t, 199, 10));
+        assert!(l[0] > 245 && l[2] < 10 && l[3] == 255, "left is the first stop: {l:?}");
+        assert!(r[2] > 245 && r[0] < 10, "right is the last stop: {r:?}");
+        assert!((100..=155).contains(&m[0]) && (100..=155).contains(&m[2]), "the middle is half of each: {m:?}");
+
+        let radial = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <defs><radialGradient id="r"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#000000"/></radialGradient></defs>
+            <rect width="40" height="40" fill="url(#r)"/></svg>"##;
+        let t = rasterize(&parse(radial).unwrap(), 40, 40);
+        let (c, e) = (px(&t, 20, 20), px(&t, 20, 1));
+        assert!(c[0] > 230, "the centre is the first stop: {c:?}");
+        assert!(e[0] < 40, "the edge is the last stop: {e:?}");
+    }
+
+    /// A clip path cuts the shape it clips, and opacity comes through as
+    /// straight alpha: half-transparent white is (255, 255, 255, 128), not
+    /// the premultiplied grey tiny-skia holds.
+    #[test]
+    fn a_clip_path_cuts_and_opacity_is_straight_alpha() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+            <defs><clipPath id="c"><circle cx="20" cy="20" r="10"/></clipPath></defs>
+            <rect width="40" height="40" fill="#00ff00" clip-path="url(#c)"/>
+            <rect x="0" y="0" width="4" height="4" fill="#ffffff" opacity="0.5"/></svg>"##;
+        let t = rasterize(&parse(svg).unwrap(), 40, 40);
+        assert_eq!(px(&t, 20, 20), [0, 255, 0, 255], "inside the clip");
+        assert_eq!(px(&t, 36, 36)[3], 0, "outside the clip, where the rect alone would have drawn");
+        assert_eq!(px(&t, 20, 4)[3], 0, "above the circle");
+        let half = px(&t, 1, 1);
+        assert!(half[0] == 255 && half[1] == 255 && (126..=130).contains(&half[3]), "{half:?}");
+    }
+
+    /// Drawn bigger, a vector edge stays one pixel wide: the point of an SVG.
+    #[test]
+    fn drawn_at_eight_times_an_edge_is_still_one_pixel_wide() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16">
+            <circle cx="8" cy="8" r="6" fill="#000"/></svg>"##;
+        let tree = parse(svg).unwrap();
+        for side in [16, 128] {
+            let t = rasterize(&tree, side, side);
+            // Across the middle row, count pixels that are neither empty nor solid.
+            let y = side / 2;
+            let soft = (0..side).filter(|&x| (8..248).contains(&px(&t, x, y)[3])).count();
+            assert!(soft <= 4, "{side}px: {soft} part-covered pixels across one row");
+            // …and the disc is drawn at that size: 12 of every 16 pixels across.
+            let solid = (0..side).filter(|&x| px(&t, x, y)[3] >= 128).count() as i64;
+            assert!((solid - (side * 3 / 4) as i64).abs() <= 1, "{side}px: the disc is {solid} pixels across");
+        }
+    }
+}

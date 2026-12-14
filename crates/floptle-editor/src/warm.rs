@@ -82,7 +82,7 @@ mod pool {
 
     /// One piece of work and its result, shared by the worker that runs it
     /// and whichever frame wants it first.
-    pub(super) struct Slot<T> {
+    pub(crate) struct Slot<T> {
         state: Mutex<State<T>>,
         done: Condvar,
         /// Its place in its pool's queue, for [`Pool::hurry`].
@@ -380,7 +380,7 @@ mod pool {
 
 /// A piece of work running elsewhere: on the pool, or (in a browser) a
 /// closure the pump runs itself.
-enum Job<T> {
+pub(crate) enum Job<T> {
     #[cfg(not(target_arch = "wasm32"))]
     Pool(std::sync::Arc<pool::Slot<T>>),
     #[cfg(target_arch = "wasm32")]
@@ -388,12 +388,12 @@ enum Job<T> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start<T: Send + 'static>(pool: &pool::Pool, work: impl FnOnce() -> T + Send + 'static) -> Option<Job<T>> {
+pub(crate) fn start<T: Send + 'static>(pool: &pool::Pool, work: impl FnOnce() -> T + Send + 'static) -> Option<Job<T>> {
     pool.submit(work).map(Job::Pool)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn start<T: 'static>(_pool: &pool::Pool, work: impl FnOnce() -> T + 'static) -> Option<Job<T>> {
+pub(crate) fn start<T: 'static>(_pool: &pool::Pool, work: impl FnOnce() -> T + 'static) -> Option<Job<T>> {
     Some(Job::Later(Some(Box::new(work))))
 }
 
@@ -401,7 +401,7 @@ impl<T> Job<T> {
     /// The result, once there is one. `Some(None)`: the work died. Work
     /// that runs here (in a browser) runs only while `inline` allows, one
     /// piece per unit.
-    fn poll(&mut self, inline: &mut usize) -> Option<Option<T>> {
+    pub(crate) fn poll(&mut self, inline: &mut usize) -> Option<Option<T>> {
         let _ = &inline;
         match self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -431,7 +431,7 @@ impl<T> Job<T> {
 
     /// The result now, for a frame that cannot draw without it: waited for
     /// if it is under way, done here if it has not started.
-    fn wait(self) -> Option<T> {
+    pub(crate) fn wait(self) -> Option<T> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Job::Pool(slot) => slot.wait(),
@@ -819,8 +819,14 @@ impl Editor {
         let drop = self.raster.as_ref()?.texture_quality();
         let file = self.resolve_asset_path(path);
         let name = path.to_string();
+        // A vector picture is read again at the size it is drawn now, not
+        // its authored size, or a quality change would blur it.
+        let svg_long = self.svg_textures.drawn_long(path, id);
         Some(move || {
-            let data = crate::project::decode_texture_file(&file, max, &name)?;
+            let data = match svg_long {
+                Some(long) => floptle_assets::svg::load_long_edge(&file, long.min(max))?,
+                None => crate::project::decode_texture_file(&file, max, &name)?,
+            };
             Some(floptle_render::PreparedTexture::new(data, sampling, drop))
         })
     }

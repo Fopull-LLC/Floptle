@@ -585,7 +585,7 @@ pub(crate) const NEVER_SHIPS: &[&str] = &[
 #[cfg(feature = "editor-ui")]
 pub(crate) const NEVER_SERVES: &[&str] = &[
     // Pictures. Every one of these is sampled by a GPU that is not here.
-    "png", "jpg", "jpeg", "tga", "bmp", "gif", "webp", "dds", "ktx", "ktx2", "hdr", "exr",
+    "png", "jpg", "jpeg", "tga", "bmp", "gif", "webp", "dds", "ktx", "ktx2", "hdr", "exr", "svg",
     // Sound, and the projects that make it.
     "ogg", "wav", "mp3", "flac", "aiff", "aif", "m4a", "opus",
     // Type. Nothing measures a glyph with nobody looking at it.
@@ -1275,7 +1275,7 @@ fn project_data_id(proj: &Path, cfg: &floptle_scene::ProjectConfigDoc, title: &s
 #[cfg(feature = "editor-ui")]
 const NAMED_MEDIA: &[&str] = &[
     "wav", "ogg", "mp3", "flac", "aiff", "aif", "m4a", "opus", "png", "jpg", "jpeg", "tga", "bmp", "gif",
-    "webp", "dds", "ktx2", "hdr", "exr", "glb", "gltf", "ttf", "otf", "mp4", "webm",
+    "webp", "dds", "ktx2", "hdr", "exr", "svg", "glb", "gltf", "ttf", "otf", "mp4", "webm",
 ];
 
 /// What an export report lists: the heaviest media files in the build whose

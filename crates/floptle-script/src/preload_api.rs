@@ -64,7 +64,7 @@ impl PreloadKind {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
         if floptle_audio::is_audio_path(path) {
             PreloadKind::Sound
-        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "tga" | "webp" | "gif" | "hdr" | "exr") {
+        } else if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "bmp" | "tga" | "webp" | "gif" | "hdr" | "exr" | "svg") {
             PreloadKind::Texture
         } else if ext == "flsl" {
             PreloadKind::Shader

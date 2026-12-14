@@ -720,6 +720,13 @@ pub(crate) fn render_frame_pixels(
     ed.scatter_cache.settle_all = true;
     // …and none for a texture-quality change to finish over either.
     ed.finish_texture_requality();
+    // A vector texture is drawn at the size a frame shows it, which takes
+    // a frame to measure: one is drawn and thrown away when there are any.
+    if !ed.svg_textures.is_empty() {
+        let _ = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
+        ed.pump_svg_textures();
+        ed.finish_svg_textures();
+    }
     let color = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
     ed.scatter_cache.settle_all = false;
     let color = color?;

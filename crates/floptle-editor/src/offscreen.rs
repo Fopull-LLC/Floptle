@@ -259,6 +259,8 @@ impl Editor {
         }
         self.apply_project_look();
         self.skin_variants.prune(&self.world);
+        // Vector textures drawn again for the size last frame showed them at.
+        self.pump_svg_textures();
         #[cfg(any(target_arch = "wasm32", test))]
         {
             self.model_queue_frame_spent = 0;
@@ -1011,7 +1013,13 @@ impl Editor {
                             .as_ref()
                             .zip(tex)
                             .and_then(|(r, id)| r.texture_size(id));
-                        let texel = px
+                        // The inset is in the pixels the GPU holds, which a
+                        // vector texture has more or fewer of than its size.
+                        let texel = self
+                            .raster
+                            .as_ref()
+                            .zip(tex)
+                            .and_then(|(r, id)| r.texture_pixels(id))
                             .map(|[w, h]| [1.0 / w.max(1.0), 1.0 / h.max(1.0)])
                             .unwrap_or([0.0, 0.0]);
                         let raws = crate::sprite2d::sprite_draws_of(
@@ -1044,7 +1052,7 @@ impl Editor {
                             .raster
                             .as_ref()
                             .zip(tex)
-                            .and_then(|(r, id)| r.texture_size(id))
+                            .and_then(|(r, id)| r.texture_pixels(id))
                             .map(|[w, h]| [1.0 / w.max(1.0), 1.0 / h.max(1.0)])
                             .unwrap_or([0.0, 0.0]);
                         let mut raws = Vec::new();
@@ -1282,6 +1290,13 @@ impl Editor {
                 ..Default::default()
             });
         }
+        // How big each vector texture is on screen, for next frame's pump.
+        self.svg_textures.note_draws(
+            self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),
+            view_proj,
+            [size.0.max(1) as f32, size.1.max(1) as f32],
+            instances.iter().map(|d| (d.0, d.1, &d.2)).chain(flsl_draws.iter().map(|d| (d.0, d.1, &d.3))),
+        );
         let show_blobs = !opts.overlay && self.project.matter && !blobs.is_empty();
         // A textured skybox is drawn by the raymarch pass (missed rays sample the
         // sky) — keep it running even with no terrain/blobs in the scene.

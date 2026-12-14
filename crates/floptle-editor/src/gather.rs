@@ -1896,6 +1896,7 @@ impl Editor {
         // Only while the cursor is actually over the viewport (not over an opaque
         // panel), matching where the drop is accepted.
         let ghost_over_scene = scene_hit(&egui.ctx, self.cursor, self.scene_rect);
+        let svg_viewport = [gpu.config.width as f32, gpu.config.height.max(1) as f32];
         let drag_ghost: Option<(String, DVec3)> = egui::DragAndDrop::payload::<AssetPayload>(&egui.ctx)
             .filter(|p| is_model(&p.path) && ghost_over_scene)
             .map(
@@ -2202,7 +2203,10 @@ impl Editor {
                     if let Some(&mesh) = self.mesh_ids.get(floptle_core::Shape::Plane as usize) {
                         let model = t.render_matrix(cam.world_position);
                         let px = tex.and_then(|id| raster.texture_size(id));
-                        let texel = px
+                        // The inset is in the pixels the GPU holds, which a
+                        // vector texture has more or fewer of than its size.
+                        let texel = tex
+                            .and_then(|id| raster.texture_pixels(id))
                             .map(|[w, h]| [1.0 / w.max(1.0), 1.0 / h.max(1.0)])
                             .unwrap_or([0.0, 0.0]);
                         let raws = crate::sprite2d::sprite_draws_of(
@@ -2232,7 +2236,7 @@ impl Editor {
                     if let Some(&mesh) = self.mesh_ids.get(floptle_core::Shape::Plane as usize) {
                         let model = t.render_matrix(cam.world_position);
                         let texel = tex
-                            .and_then(|id| raster.texture_size(id))
+                            .and_then(|id| raster.texture_pixels(id))
                             .map(|[w, h]| [1.0 / w.max(1.0), 1.0 / h.max(1.0)])
                             .unwrap_or([0.0, 0.0]);
                         let mut raws = Vec::new();
@@ -2487,6 +2491,13 @@ impl Editor {
         if !self.anim_ui.record {
             self.anim.restore_preview(&mut self.world);
         }
+        // How big each vector texture is on screen, for next frame's pump.
+        self.svg_textures.note_draws(
+            self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),
+            view_proj,
+            svg_viewport,
+            instances.iter().map(|d| (d.0, d.1, &d.2)).chain(flsl_draws.iter().map(|d| (d.0, d.1, &d.3))),
+        );
         Some(FrameInstances {
             sort_z,
             lights_2d,

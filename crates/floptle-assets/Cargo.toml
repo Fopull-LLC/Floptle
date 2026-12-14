@@ -26,6 +26,10 @@ gltf = { workspace = true, features = ["KHR_texture_transform"] }
 floptle-vfs = { path = "../floptle-vfs" }
 base64 = "0.22"
 image = { workspace = true } # loose texture decode (PNG/JPEG) for materials
+# Vector pictures (`.svg`) drawn to pixels at the size they cover on screen.
+# Apache-2.0 OR MIT. No default features: no font database (text is not drawn,
+# and a browser has no system fonts to find) and no embedded-bitmap decoders.
+resvg = { version = "0.51", default-features = false }
 serde_json = "1"            # build the glTF JSON chunk for the .glb writer (mirror-apply)
 # A model's import settings live in a `.rig.ron` sidecar beside it; the
 # importer reads the ones that change geometry (`origin`) itself.

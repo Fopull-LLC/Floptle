@@ -173,6 +173,7 @@ fn classify(rel: &str, kind: DirKind) -> Option<Facet> {
         (".tiff", Facet::Textures),
         (".gif", Facet::Textures),
         (".qoi", Facet::Textures),
+        (".svg", Facet::Textures),
         (".wav", Facet::Audio),
         (".ogg", Facet::Audio),
         (".mp3", Facet::Audio),

@@ -62,7 +62,7 @@ pub(crate) fn is_texture(path: &str) -> bool {
     // The decoder guesses format from content (see floptle_assets::load_texture), so
     // a mislabeled file loads regardless — but these are the extensions we surface in
     // texture pickers and the asset browser.
-    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".tif", ".tiff", ".gif", ".qoi"]
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".tif", ".tiff", ".gif", ".qoi", ".svg"]
         .iter()
         .any(|ext| p.ends_with(ext))
 }
@@ -399,7 +399,18 @@ pub(crate) fn tex_setting(
         .get(path)
         .or_else(|| settings.get(asset_rel_path(path, project_root).as_str()))
         .copied()
-        .unwrap_or_default()
+        .unwrap_or_else(|| default_tex_setting(path))
+}
+
+/// The settings a texture nobody has set anything on draws with: crisp, for
+/// pixel art, except a vector picture, which is drawn at the size it covers
+/// on screen and so is smooth, with mips for the steps between.
+pub(crate) fn default_tex_setting(path: &str) -> TexSetting {
+    if floptle_assets::svg::is_svg_path(Path::new(path)) {
+        TexSetting { filter: FilterMode::SmoothMipmaps, ..Default::default() }
+    } else {
+        TexSetting::default()
+    }
 }
 
 /// Collect the path of every importable model (.glb/.gltf) in the asset tree — for the

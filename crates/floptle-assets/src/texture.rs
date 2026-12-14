@@ -11,21 +11,38 @@ use std::path::Path;
 
 use floptle_render::TextureData;
 
-/// Decode an image file to a `DynamicImage`, guessing the format from its content
-/// so a mislabeled file (e.g. a WebP saved as `.png`) still loads. `None` on any
-/// I/O or decode error.
-fn decode(path: &Path) -> Option<image::DynamicImage> {
+/// A picture file, read: pixels, or a vector picture still to be drawn.
+enum Decoded {
+    Raster(image::DynamicImage),
+    Vector(Box<resvg::usvg::Tree>),
+}
+
+/// Decode an image file, guessing the format from its content so a mislabeled
+/// file (e.g. a WebP saved as `.png`) still loads. An SVG comes back undrawn
+/// (see [`crate::svg`]). `None` on any I/O or decode error.
+fn decode_any(path: &Path) -> Option<Decoded> {
     let bytes = floptle_vfs::read(path).ok()?;
+    if crate::svg::looks_like_svg(&bytes) {
+        return crate::svg::parse(&bytes).ok().map(|t| Decoded::Vector(Box::new(t)));
+    }
     image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
         .decode()
         .ok()
+        .map(Decoded::Raster)
 }
 
-/// Decode an image file to tightly-packed RGBA8. `None` on any error.
+/// Decode an image file to tightly-packed RGBA8. `None` on any error. An SVG
+/// is drawn at the size it was authored at.
 pub fn load_texture(path: &Path) -> Option<TextureData> {
-    let img = decode(path)?.to_rgba8();
+    let img = match decode_any(path)? {
+        Decoded::Raster(img) => img.to_rgba8(),
+        Decoded::Vector(tree) => {
+            let (w, h) = crate::svg::natural_size(&tree);
+            return Some(crate::svg::rasterize(&tree, w, h));
+        }
+    };
     let (width, height) = img.dimensions();
     Some(TextureData { pixels: img.into_raw(), width, height })
 }
@@ -44,8 +61,13 @@ pub fn load_texture_sized(path: &Path, w: u32, h: u32) -> Option<TextureData> {
 /// texture marked Pixelated still looked blurry on terrain while the identical image
 /// looked crisp on a mesh (meshes upload at native size and only choose a sampler).
 /// Callers that honour a texture's Pixelated setting must pass `nearest: true`.
+///
+/// An SVG is drawn at `w`×`h` directly, so it is as sharp as that size allows.
 pub fn load_texture_sized_filtered(path: &Path, w: u32, h: u32, nearest: bool) -> Option<TextureData> {
-    let img = decode(path)?;
+    let img = match decode_any(path)? {
+        Decoded::Raster(img) => img,
+        Decoded::Vector(tree) => return Some(crate::svg::rasterize(&tree, w, h)),
+    };
     let filter = if nearest {
         image::imageops::FilterType::Nearest
     } else {
@@ -67,6 +89,11 @@ pub fn encode_png(tex: &TextureData) -> Option<Vec<u8>> {
 /// Decode PNG (or any guessed format) bytes to tightly-packed RGBA8. The inverse of
 /// [`encode_png`].
 pub fn decode_png(bytes: &[u8]) -> Option<TextureData> {
+    if crate::svg::looks_like_svg(bytes) {
+        let tree = crate::svg::parse(bytes).ok()?;
+        let (w, h) = crate::svg::natural_size(&tree);
+        return Some(crate::svg::rasterize(&tree, w, h));
+    }
     let img = image::load_from_memory(bytes).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(TextureData { pixels: img.into_raw(), width, height })

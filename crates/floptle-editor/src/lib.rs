@@ -272,6 +272,7 @@ mod pkg_thumbs;
 mod place;
 mod material_bank;
 mod warm;
+mod svg_textures;
 mod vertex_snap;
 mod play;
 mod prefab;
@@ -3868,6 +3869,8 @@ struct Editor {
     /// `assets.warm`: images and material shaders being prepared ahead of
     /// their first use.
     warm: warm::Warm,
+    /// Vector textures, drawn again at the size they cover on screen.
+    svg_textures: svg_textures::SvgTextures,
     /// Compiled `stage post` `.flsl` screen shaders by path (mtime hot reload).
     post_flsl_cache: shaders::PostFlslCache,
     /// The pipelines behind them, and this frame's ordered pass list. one

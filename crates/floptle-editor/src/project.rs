@@ -175,6 +175,7 @@ impl Editor {
         self.note_asset(path, "assetUpload", upload.ms());
         self.texture_registry.insert(path.to_string(), id);
         self.texture_registry_setting.insert(path.to_string(), want);
+        self.note_svg_texture(path, id, data);
         Some(id)
     }
 
