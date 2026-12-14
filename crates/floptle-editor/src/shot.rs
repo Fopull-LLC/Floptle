@@ -1362,6 +1362,7 @@ mod tests {
                 sort_mode: None,
                 parallax: None,
                 camera_2d: None,
+                camera_room: None,
                 joint: None,
                 lit_2d: None,
                 light_layers: Vec::new(),

@@ -226,6 +226,7 @@ impl Editor {
         self.camera_gizmos.clear();
         self.light_gizmos.clear();
         self.volume_gizmos.clear();
+        self.room_gizmos.clear();
         self.rig_gizmos.clear();
         self.gi_probe_dots.clear();
         self.body_gizmos.clear();
@@ -731,6 +732,7 @@ impl Editor {
         let (gw, gh) = gpu_size;
         let v = GizmoView { cam, view_proj, aspect, gw, gh, filter: self.gizmo_filter };
         self.node_gizmos(v);
+        self.camera_room_gizmos(v);
         self.rig_gizmos(v);
         self.sun_gizmo(v);
         self.body_gizmos(v);
@@ -738,6 +740,63 @@ impl Editor {
         self.navmesh_gizmo(v);
         self.collider_gizmos(v);
         self.particle_gizmo(v);
+    }
+
+    /// 2D camera rooms and sections: every room's rectangle, and for each 2D
+    /// camera, where each of its sections lets the camera's centre go — the
+    /// section's maximal rectangles shrunk by half that camera's view. The
+    /// second is the one that answers "why does the camera stop here".
+    fn camera_room_gizmos(&mut self, v: GizmoView) {
+        let GizmoView { cam, view_proj, aspect, gw, gh, filter, .. } = v;
+        if !filter.volumes {
+            return;
+        }
+        use floptle_core::camera2d::{Camera2D, rooms_for};
+        let rect = |r: [f64; 4]| {
+            crate::viz::rect_lines(r, 0.0, cam.world_position, view_proj, gw, gh)
+        };
+        // Rect rooms with no camera yet still draw, so a level can be laid out
+        // before its camera exists.
+        let mut drawn: Vec<[f64; 4]> = Vec::new();
+        for r in rooms_for(&self.world, "") {
+            drawn.push(r.rect);
+            self.room_gizmos.push((rect(r.rect), false));
+        }
+        let cams: Vec<(String, f64)> = self
+            .world
+            .query::<Camera2D>()
+            .filter(|(e, _)| floptle_core::camera2d::is_ortho_camera(&self.world, *e))
+            .filter_map(|(e, c)| match self.world.get::<Matter>(e) {
+                Some(Matter::Camera { ortho_height, .. }) => Some((c.room_tag.clone(), *ortho_height as f64)),
+                _ => None,
+            })
+            .collect();
+        for (tag, height) in cams {
+            let rooms = rooms_for(&self.world, &tag);
+            for r in &rooms {
+                if !drawn.contains(&r.rect) {
+                    drawn.push(r.rect);
+                    self.room_gizmos.push((rect(r.rect), false));
+                }
+            }
+            let half = floptle_core::math::DVec2::new(height * 0.5 * aspect as f64, height * 0.5);
+            let mut sections: Vec<&str> = rooms.iter().map(|r| r.section.as_str()).filter(|s| !s.is_empty()).collect();
+            sections.sort_unstable();
+            sections.dedup();
+            for sec in sections {
+                let rects: Vec<[f64; 4]> = rooms.iter().filter(|r| r.section == sec).map(|r| r.rect).collect();
+                let shape = floptle_core::camera_rooms::maximal_rects(&rects);
+                for s in floptle_core::camera_rooms::shrunk_rects(&shape, half) {
+                    self.room_gizmos.push((rect(s), true));
+                }
+            }
+            // A room on its own is shrunk on its own.
+            for r in rooms.iter().filter(|r| r.section.is_empty()) {
+                for s in floptle_core::camera_rooms::shrunk_rects(&[r.rect], half) {
+                    self.room_gizmos.push((rect(s), true));
+                }
+            }
+        }
     }
 
     /// Cameras, lights, gravity and other volumes, audio reach, and nav links — every
@@ -2632,3 +2691,106 @@ impl Editor {
     }
 }
 
+
+#[cfg(test)]
+mod camera_room_gizmo_tests {
+    use floptle_core::math::{DVec3, Quat, Vec2};
+    use floptle_core::transform::Transform;
+    use floptle_core::Matter;
+
+    /// The editor draws every room, and where each section lets the camera's
+    /// centre go: an L-shaped section's two arms shrunk by half the view, and a
+    /// room on its own shrunk on its own.
+    ///
+    /// `OUT=/path/rooms.png cargo test -p floptle-editor --lib camera_room_gizmos`
+    /// also writes the lines to a picture: rooms green, shrunk bounds amber.
+    #[test]
+    fn camera_room_gizmos_draw_sections_and_their_shrunken_bounds() {
+        let mut ed = crate::Editor::default();
+        let room = |ed: &mut crate::Editor, cx: f64, cy: f64, w: f32, h: f32, section: &str| {
+            let e = ed.world.spawn();
+            ed.world.insert(e, Transform { translation: DVec3::new(cx, cy, 0.0), ..Transform::IDENTITY });
+            ed.world.insert(e, Matter::Empty);
+            ed.world.insert(e, floptle_core::camera_rooms::CameraRoom { size: [w, h], section: section.into() });
+        };
+        // An L: a 40x10 floor and a 10x30 shaft over its left end; and a 16x12
+        // room on its own to the right.
+        room(&mut ed, 20.0, 5.0, 40.0, 10.0, "keep");
+        room(&mut ed, 5.0, 25.0, 10.0, 30.0, "keep");
+        room(&mut ed, 52.0, 6.0, 16.0, 12.0, "");
+        let cam = ed.world.spawn();
+        ed.world.insert(cam, Transform::IDENTITY);
+        ed.world.insert(
+            cam,
+            Matter::Camera {
+                fov_y: 1.0,
+                active: true,
+                target: String::new(),
+                cull_mask: u32::MAX,
+                target_w: 0,
+                target_h: 0,
+                target_hz: 0.0,
+                ortho: true,
+                ortho_height: 6.0,
+                stack: Vec::new(),
+                draws: floptle_core::CameraDraws::default(),
+                post_after: false,
+                near: 0.05,
+                far: 300_000.0,
+            },
+        );
+        ed.world.insert(cam, floptle_core::camera2d::Camera2D::default());
+        // The editor's view: orthographic, looking down -Z at the whole level.
+        let (gw, gh) = (960.0f32, 640.0f32);
+        let aspect = 8.0 / 6.0; // the game camera's view: 8 wide, 6 tall
+        let rc = floptle_render::RenderCamera::new(
+            DVec3::new(30.0, 20.0, 50.0),
+            Quat::IDENTITY,
+            floptle_render::Projection::Orthographic { height: 48.0, near: 0.05, far: 1000.0, sky_fov: 1.0 },
+        );
+        let view_proj = rc.view_proj(gw / gh);
+        ed.camera_room_gizmos(super::GizmoView { cam: &rc, view_proj, aspect, gw, gh, filter: crate::GizmoFilter::default() });
+        let rooms = ed.room_gizmos.iter().filter(|(_, s)| !*s).count();
+        let shrunk = ed.room_gizmos.iter().filter(|(_, s)| *s).count();
+        assert_eq!(rooms, 3, "every room's rectangle");
+        assert_eq!(shrunk, 3, "the L's two arms, and the lone room");
+        assert!(ed.room_gizmos.iter().all(|(l, _)| l.len() == 4), "each a closed rectangle");
+        // The shaft arm shrunk by 4 x 3: x 4..6, y 3..37 — a thin upright.
+        let px = |x: f64, y: f64| {
+            let p = crate::viz::project(DVec3::new(x, y, 0.0), rc.world_position, view_proj, gw, gh).unwrap();
+            (p.x, p.y)
+        };
+        let want = [px(4.0, 3.0), px(6.0, 37.0)];
+        let found = ed.room_gizmos.iter().any(|(l, s)| {
+            *s && {
+                let xs: Vec<f32> = l.iter().flat_map(|(a, b)| [a.x, b.x]).collect();
+                let ys: Vec<f32> = l.iter().flat_map(|(a, b)| [a.y, b.y]).collect();
+                let near = |v: &[f32], t: f32| v.iter().any(|x| (x - t).abs() < 0.5);
+                near(&xs, want[0].0) && near(&xs, want[1].0) && near(&ys, want[0].1) && near(&ys, want[1].1)
+            }
+        });
+        assert!(found, "the shaft's shrunken bounds are drawn: {:?}", ed.room_gizmos);
+        if let Ok(out) = std::env::var("OUT") {
+            let mut img = image::RgbaImage::from_pixel(gw as u32, gh as u32, image::Rgba([24, 26, 30, 255]));
+            let mut line = |a: Vec2, b: Vec2, c: [u8; 4]| {
+                let n = ((b - a).length().ceil() as usize).max(1);
+                for i in 0..=n {
+                    let p = a + (b - a) * (i as f32 / n as f32);
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1)] {
+                        let (x, y) = (p.x as i64 + dx, p.y as i64 + dy);
+                        if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
+                            img.put_pixel(x as u32, y as u32, image::Rgba(c));
+                        }
+                    }
+                }
+            };
+            for (l, s) in &ed.room_gizmos {
+                let c = if *s { [240, 190, 90, 255] } else { [120, 220, 140, 255] };
+                for (a, b) in l {
+                    line(*a, *b, c);
+                }
+            }
+            img.save(&out).expect("write the picture");
+        }
+    }
+}

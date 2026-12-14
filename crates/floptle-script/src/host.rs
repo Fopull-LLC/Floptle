@@ -3585,6 +3585,10 @@ impl ScriptHost {
         let view_info: Rc<RefCell<crate::view_api::ViewInfo>> =
             Rc::new(RefCell::new(crate::view_api::ViewInfo::default()));
         crate::view_api::install_camera_api(&lua, view_info.clone(), shared.scene.clone());
+        let camera_transitions: Rc<RefCell<crate::view_api::CameraTransitions>> = Rc::default();
+        if let Err(e) = crate::view_api::install_camera_transitions(&lua, camera_transitions.clone()) {
+            floptle_say::say_err!("[lua] failed to install camera.transition: {e}");
+        }
         if let Err(e) = crate::data_api::install(&lua) {
             floptle_say::say_err!("[lua] failed to install the data API: {e}");
         }
@@ -3710,6 +3714,7 @@ impl ScriptHost {
             nav_mesh,
             nav_agents,
             view_info,
+            camera_transitions,
             warp_request,
             physics_pause_request,
             ignore_pairs,
@@ -5132,6 +5137,23 @@ impl ScriptHost {
 
     /// Feed this frame's active game camera + viewport (`camera.worldToScreen`
     /// reads it). Fed every frame regardless of focus, so the map can pick.
+    /// The `camera.transition` calls scripts made since the last take, for the
+    /// active 2D camera.
+    pub fn take_camera_transitions(&self) -> Vec<crate::view_api::CameraTransitionRequest> {
+        std::mem::take(&mut self.camera_transitions.borrow_mut().requests)
+    }
+
+    /// Transition functions whose moment has come: they run in the next frame's
+    /// scripts, before `update`.
+    pub fn camera_transition_due(&self, ids: impl IntoIterator<Item = u64>) {
+        self.camera_transitions.borrow_mut().due.extend(ids);
+    }
+
+    /// Whether the active camera is in a transition, for `camera.transitioning()`.
+    pub fn set_camera_transitioning(&self, on: bool) {
+        self.camera_transitions.borrow_mut().active = on;
+    }
+
     pub fn set_view(&self, info: crate::view_api::ViewInfo) {
         *self.view_info.borrow_mut() = info;
     }
@@ -5574,6 +5596,7 @@ impl ScriptHost {
         self.account.borrow_mut().set_playing(playing);
         if !playing {
             self.preloads.borrow_mut().cancel_all();
+            self.camera_transitions.borrow_mut().cancel_all();
             self.terrain_planet.borrow_mut().cancel_all();
             self.terrain_chunks.borrow_mut().cancel_all();
             self.textures.borrow_mut().reset();
@@ -7316,6 +7339,7 @@ impl ScriptHost {
         self.part_end("callbacksHttp", t);
         let t = self.part_start();
         crate::preload_api::drain(&self.lua, &self.preloads, &self.logs);
+        crate::view_api::drain_transitions(&self.lua, &self.camera_transitions, &self.logs);
         self.part_end("callbacksPreload", t);
         let t = self.part_start();
         crate::write_api::drain(&self.lua, &self.writes, &self.logs);

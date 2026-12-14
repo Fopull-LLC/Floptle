@@ -1068,6 +1068,16 @@ impl Editor {
                 }
             }
         }
+        if let Some((e, r)) = cmd.set_camera_room.take() {
+            self.record();
+            match r {
+                Some(r) => self.world.insert(e, r),
+                None => {
+                    self.world.remove::<floptle_core::camera_rooms::CameraRoom>(e);
+                }
+            }
+            self.scene_dirty = true;
+        }
         if let Some(req) = cmd.do_set_layer.clone() {
             // Already answered — the modal put the final target list here.
             self.apply_layer(&req.targets, &req.layer);

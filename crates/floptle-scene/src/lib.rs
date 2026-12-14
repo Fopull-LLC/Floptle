@@ -249,6 +249,10 @@ pub struct NodeDoc {
     /// every camera that has not opted in. See [`floptle_core::camera2d::Camera2D`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_2d: Option<Camera2DDoc>,
+    /// A room for 2D cameras on this node (`None` = not a room, unless a
+    /// camera's room tag makes it one). See [`floptle_core::camera_rooms::CameraRoom`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_room: Option<CameraRoomDoc>,
     /// A joint holding this node's body to another node or to the world. See
     /// [`floptle_core::joint::Joint`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1051,6 +1055,64 @@ pub struct Camera2DDoc {
     /// Pixel-perfect zoom: the art's pixels per unit. `0` = off.
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub art_pixels: f32,
+    /// Zoom in when the view is too big for the part of a section the target
+    /// is in. See `Camera2D::auto_zoom`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_zoom: bool,
+    /// How the camera crosses between sections: `glide`, `cut`, `cover`,
+    /// `move` or `reveal`. Empty = `glide`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub transition: String,
+    /// Seconds a transition takes; absent = the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_seconds: Option<f32>,
+    /// The colour a cover or reveal fills the screen with; absent = black.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition_color: Option<[f32; 4]>,
+    /// The transition for particular pairs of sections.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transition_rules: Vec<TransitionRuleDoc>,
+}
+
+/// One pair of sections and the transition between them. See
+/// [`floptle_core::camera_rooms::TransitionRule`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct TransitionRuleDoc {
+    /// A section's name, or `*` for any.
+    #[serde(default)]
+    pub a: String,
+    #[serde(default)]
+    pub b: String,
+    /// `glide`, `cut`, `cover`, `move` or `reveal`.
+    #[serde(default)]
+    pub style: String,
+    /// Seconds; `0` = the camera's own.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub seconds: f32,
+}
+
+/// A room for a 2D camera on this node. See
+/// [`floptle_core::camera_rooms::CameraRoom`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct CameraRoomDoc {
+    /// Width and height in the node's units; `(0, 0)` = the node's tile layers.
+    #[serde(default, skip_serializing_if = "is_zero2")]
+    pub size: (f32, f32),
+    /// The section it belongs to; empty = a room on its own.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub section: String,
+}
+
+impl From<&floptle_core::camera_rooms::CameraRoom> for CameraRoomDoc {
+    fn from(c: &floptle_core::camera_rooms::CameraRoom) -> Self {
+        Self { size: (c.size[0], c.size[1]), section: c.section.clone() }
+    }
+}
+
+impl From<&CameraRoomDoc> for floptle_core::camera_rooms::CameraRoom {
+    fn from(d: &CameraRoomDoc) -> Self {
+        Self { size: [d.size.0.max(0.0), d.size.1.max(0.0)], section: d.section.clone() }
+    }
 }
 
 fn default_smoothing() -> f32 {
@@ -1078,6 +1140,11 @@ impl Default for Camera2DDoc {
             look_ahead: (0.0, 0.0),
             room_tag: String::new(),
             art_pixels: 0.0,
+            auto_zoom: false,
+            transition: String::new(),
+            transition_seconds: None,
+            transition_color: None,
+            transition_rules: Vec::new(),
         }
     }
 }
@@ -1095,6 +1162,19 @@ impl From<&floptle_core::camera2d::Camera2D> for Camera2DDoc {
             look_ahead: (c.look_ahead[0], c.look_ahead[1]),
             room_tag: c.room_tag.clone(),
             art_pixels: c.art_pixels,
+            auto_zoom: c.auto_zoom,
+            transition: match c.transition {
+                floptle_core::camera_rooms::TransitionStyle::Glide => String::new(),
+                t => t.name().to_string(),
+            },
+            transition_seconds: (c.transition_seconds != floptle_core::camera2d::DEFAULT_TRANSITION_SECONDS)
+                .then_some(c.transition_seconds),
+            transition_color: (c.transition_color != [0.0, 0.0, 0.0, 1.0]).then_some(c.transition_color),
+            transition_rules: c
+                .transition_rules
+                .iter()
+                .map(|r| TransitionRuleDoc { a: r.a.clone(), b: r.b.clone(), style: r.style.name().to_string(), seconds: r.seconds })
+                .collect(),
         }
     }
 }
@@ -1112,6 +1192,25 @@ impl From<&Camera2DDoc> for floptle_core::camera2d::Camera2D {
             look_ahead: [d.look_ahead.0, d.look_ahead.1],
             room_tag: d.room_tag.clone(),
             art_pixels: d.art_pixels,
+            auto_zoom: d.auto_zoom,
+            // A style this build does not know (written by a newer one) is a
+            // glide: the camera still gets where it is going.
+            transition: floptle_core::camera_rooms::TransitionStyle::parse(&d.transition).unwrap_or_default(),
+            transition_seconds: d
+                .transition_seconds
+                .filter(|s| s.is_finite())
+                .map_or(floptle_core::camera2d::DEFAULT_TRANSITION_SECONDS, |s| s.clamp(0.0, 30.0)),
+            transition_color: d.transition_color.unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            transition_rules: d
+                .transition_rules
+                .iter()
+                .map(|r| floptle_core::camera_rooms::TransitionRule {
+                    a: r.a.clone(),
+                    b: r.b.clone(),
+                    style: floptle_core::camera_rooms::TransitionStyle::parse(&r.style).unwrap_or_default(),
+                    seconds: if r.seconds.is_finite() { r.seconds.clamp(0.0, 30.0) } else { 0.0 },
+                })
+                .collect(),
             ..Default::default()
         }
     }
@@ -5508,6 +5607,9 @@ pub fn spawn_node(node: &NodeDoc, world: &mut World) -> floptle_core::Entity {
     if let Some(c) = node.camera_2d.as_ref() {
         world.insert(e, floptle_core::camera2d::Camera2D::from(c));
     }
+    if let Some(r) = node.camera_room.as_ref() {
+        world.insert(e, floptle_core::camera_rooms::CameraRoom::from(r));
+    }
     if let Some(j) = node.joint.as_ref() {
         world.insert(e, floptle_core::joint::Joint::from(j));
     }
@@ -5791,6 +5893,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             sort_mode,
             parallax,
             camera_2d: world.get::<floptle_core::camera2d::Camera2D>(e).map(Camera2DDoc::from),
+            camera_room: world.get::<floptle_core::camera_rooms::CameraRoom>(e).map(CameraRoomDoc::from),
             joint: world.get::<floptle_core::joint::Joint>(e).map(JointDoc::from),
             matter: MatterDoc::from(matter),
             scripts,
@@ -6258,6 +6361,55 @@ mod tests {
         assert!(!g.shaking(), "a loaded camera is not mid-shake");
     }
 
+    /// Sections, transitions and rect rooms survive the file; a camera that
+    /// uses none of them writes none of their keys, so an old scene saved again
+    /// does not change.
+    #[test]
+    fn sections_transitions_and_rect_rooms_round_trip() {
+        use floptle_core::camera_rooms::{CameraRoom, TransitionRule, TransitionStyle};
+        use floptle_core::camera2d::Camera2D;
+        let plain = ron::ser::to_string(&Camera2DDoc::from(&Camera2D::default())).unwrap();
+        for key in ["auto_zoom", "transition", "camera_room"] {
+            assert!(!plain.contains(key), "a camera without sections wrote `{key}`: {plain}");
+        }
+        let c = Camera2D {
+            auto_zoom: true,
+            transition: TransitionStyle::Move,
+            transition_seconds: 0.8,
+            transition_color: [1.0, 1.0, 1.0, 1.0],
+            transition_rules: vec![TransitionRule { a: "*".into(), b: "boss".into(), style: TransitionStyle::Cover, seconds: 1.5 }],
+            ..Default::default()
+        };
+        let text = ron::ser::to_string(&Camera2DDoc::from(&c)).unwrap();
+        let back = Camera2D::from(&ron::from_str::<Camera2DDoc>(&text).unwrap());
+        assert!(back.auto_zoom);
+        assert_eq!(back.transition, TransitionStyle::Move);
+        assert_eq!(back.transition_seconds, 0.8);
+        assert_eq!(back.transition_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(back.transition_rules, c.transition_rules);
+        // A style a newer build wrote is a glide here, not a failed load.
+        let back = Camera2D::from(&ron::from_str::<Camera2DDoc>("(transition: \"spiral\")").unwrap());
+        assert_eq!(back.transition, TransitionStyle::Glide);
+
+        let mut world = floptle_core::World::new();
+        let room = world.spawn();
+        world.insert(room, floptle_core::Transform::default());
+        world.insert(room, floptle_core::Name("Room".into()));
+        world.insert(room, floptle_core::Matter::Empty);
+        world.insert(room, CameraRoom { size: [20.0, 11.0], section: "caves".into() });
+        let other = world.spawn();
+        world.insert(other, floptle_core::Transform::default());
+        world.insert(other, floptle_core::Name("Other".into()));
+        world.insert(other, floptle_core::Matter::Empty);
+        let text = ron::ser::to_string_pretty(&to_doc("test", &world), Default::default()).unwrap();
+        assert_eq!(text.matches("camera_room").count(), 1, "only the room writes one:\n{text}");
+        let back: SceneDoc = ron::from_str(&text).unwrap();
+        let mut world2 = floptle_core::World::new();
+        spawn_into(&back, &mut world2);
+        let got: Vec<CameraRoom> = world2.query::<CameraRoom>().map(|(_, r)| r.clone()).collect();
+        assert_eq!(got, vec![CameraRoom { size: [20.0, 11.0], section: "caves".into() }]);
+    }
+
     /// A material's spritesheet survives a save/load, and a material that isn't a
     /// sheet writes no sheet keys at all — so adding this feature can't churn
     /// every existing material file in a project's diff.
@@ -6515,6 +6667,7 @@ mod tests {
                     spring_bones: None,
                     cloud_layer: None,
                     camera_2d: None,
+                    camera_room: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -6682,6 +6835,7 @@ mod tests {
                     spring_bones: None,
                     cloud_layer: None,
                     camera_2d: None,
+                    camera_room: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -6738,6 +6892,7 @@ mod tests {
                     spring_bones: None,
                     cloud_layer: None,
                     camera_2d: None,
+                    camera_room: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -6791,6 +6946,7 @@ mod tests {
                     spring_bones: None,
                     cloud_layer: None,
                     camera_2d: None,
+                    camera_room: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,

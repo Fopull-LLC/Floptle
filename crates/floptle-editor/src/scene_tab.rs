@@ -1034,6 +1034,25 @@ impl EditorTabViewer<'_> {
             }
         }
 
+        // 2D camera rooms in green, and in amber where each section lets the
+        // camera's centre go: the room shrunk by half the view. The amber is
+        // the answer to "why does the camera stop here".
+        if !game && !self.room_gizmos.is_empty() {
+            let painter = ui
+                .ctx()
+                .layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("room_gizmos")))
+                .with_clip_rect(rect);
+            let ppp = self.ppp;
+            let pt = |v: Vec2| egui::pos2(v.x / ppp, v.y / ppp);
+            let room = egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(120, 220, 140, 200));
+            let shrunk = egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(240, 190, 90, 200));
+            for (lines, inner) in self.room_gizmos {
+                for (a, b) in lines {
+                    painter.line_segment([pt(*a), pt(*b)], if *inner { shrunk } else { room });
+                }
+            }
+        }
+
         // Point-light gizmos (a warm cross + range ring) so unselected lights are
         // visible/placeable. Editor view only (the gather is gated on !game_view).
         if !game && !self.light_gizmos.is_empty() {

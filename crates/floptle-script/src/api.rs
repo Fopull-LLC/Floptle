@@ -3251,6 +3251,11 @@ pub(crate) fn apply_rich_sets(
                 look_ahead_y,
                 room_tag,
                 art_pixels,
+                auto_zoom,
+                transition,
+                transition_time,
+                transition_color,
+                transition_rules,
                 off,
             } => {
                 if off {
@@ -3317,7 +3322,44 @@ pub(crate) fn apply_rich_sets(
                     if let Some(v) = art_pixels.filter(|v| v.is_finite() && *v >= 0.0) {
                         c.art_pixels = v;
                     }
+                    if let Some(v) = auto_zoom {
+                        c.auto_zoom = v;
+                    }
+                    if let Some(v) = transition {
+                        c.transition = v;
+                    }
+                    if let Some(v) = transition_time.filter(|v| v.is_finite()) {
+                        c.transition_seconds = v.clamp(0.0, 30.0);
+                    }
+                    if let Some(v) = transition_color {
+                        c.transition_color = v;
+                    }
+                    if let Some(v) = transition_rules {
+                        c.transition_rules = v;
+                    }
                     world.insert(e, c);
+                }
+            }
+            RichSet::MatterCameraRoom { width, height, section, off } => {
+                if off {
+                    world.remove::<floptle_core::camera_rooms::CameraRoom>(e);
+                } else {
+                    let mut r = world
+                        .get::<floptle_core::camera_rooms::CameraRoom>(e)
+                        .cloned()
+                        .unwrap_or_default();
+                    // Negative and not-a-number are not sizes; zero is "the
+                    // node's tile layers", so it goes through.
+                    if let Some(v) = width.filter(|v| v.is_finite()) {
+                        r.size[0] = v.max(0.0);
+                    }
+                    if let Some(v) = height.filter(|v| v.is_finite()) {
+                        r.size[1] = v.max(0.0);
+                    }
+                    if let Some(s) = section {
+                        r.section = s;
+                    }
+                    world.insert(e, r);
                 }
             }
             RichSet::CameraShake { amount, seconds } => {
@@ -3725,8 +3767,41 @@ pub(crate) const CAMERA_2D_KEYS: &[&str] = &[
     "lookAheadY",
     "roomTag",
     "artPixels",
+    "autoZoom",
+    "transition",
+    "transitionTime",
+    "transitionColor",
+    "transitionRules",
     "off",
 ];
+
+/// Every key `node:setCameraRoom{...}` reads.
+pub(crate) const CAMERA_ROOM_KEYS: &[&str] = &["width", "height", "section", "off"];
+
+/// A transition style by name, or an error naming them all.
+pub(crate) fn transition_style(call: &str, s: &str) -> mlua::Result<floptle_core::camera_rooms::TransitionStyle> {
+    floptle_core::camera_rooms::TransitionStyle::parse(s).ok_or_else(|| {
+        let all: Vec<&str> = floptle_core::camera_rooms::TransitionStyle::ALL.iter().map(|t| t.name()).collect();
+        mlua::Error::runtime(format!("{call}: \"{s}\" is not a transition (one of: {})", all.join(", ")))
+    })
+}
+
+/// `{r, g, b}` or `{r, g, b, a}`, each 0 to 1.
+pub(crate) fn color4(call: &str, key: &str, v: mlua::Value) -> mlua::Result<Option<[f32; 4]>> {
+    match v {
+        mlua::Value::Nil => Ok(None),
+        mlua::Value::Table(c) => {
+            let mut color = [0.0, 0.0, 0.0, 1.0];
+            for (i, slot) in color.iter_mut().enumerate() {
+                if let Some(v) = c.get::<Option<f32>>(i + 1)?.filter(|v| v.is_finite()) {
+                    *slot = v.clamp(0.0, 1.0);
+                }
+            }
+            Ok(Some(color))
+        }
+        _ => Err(mlua::Error::runtime(format!("{call}: `{key}` is {{r, g, b}} or {{r, g, b, a}}, each 0 to 1"))),
+    }
+}
 
 /// Every key `node:setSprite{...}` reads.
 pub(crate) const SPRITE_KEYS: &[&str] =
@@ -7335,6 +7410,66 @@ fn node_construction_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlu
                         look_ahead_y: t.get::<Option<f32>>("lookAheadY")?,
                         room_tag: t.get::<Option<String>>("roomTag")?,
                         art_pixels: t.get::<Option<f32>>("artPixels")?,
+                        auto_zoom: t.get::<Option<bool>>("autoZoom")?,
+                        transition: t
+                            .get::<Option<String>>("transition")?
+                            .map(|s| transition_style("node:setCamera2D", &s))
+                            .transpose()?,
+                        transition_time: t.get::<Option<f32>>("transitionTime")?,
+                        transition_color: color4("node:setCamera2D", "transitionColor", t.get("transitionColor")?)?,
+                        transition_rules: match t.get::<mlua::Value>("transitionRules")? {
+                            mlua::Value::Nil => None,
+                            mlua::Value::Table(list) => {
+                                let mut rules = Vec::new();
+                                for r in list.sequence_values::<Table>() {
+                                    let r = r.map_err(|_| {
+                                        mlua::Error::runtime(
+                                            "node:setCamera2D: `transitionRules` is a list of { a =, b =, style =, seconds = }",
+                                        )
+                                    })?;
+                                    crate::opts::check_keys(&r, &["a", "b", "style", "seconds"], "node:setCamera2D transitionRules")?;
+                                    let style = r.get::<Option<String>>("style")?.unwrap_or_else(|| "glide".into());
+                                    rules.push(floptle_core::camera_rooms::TransitionRule {
+                                        a: r.get::<Option<String>>("a")?.unwrap_or_default(),
+                                        b: r.get::<Option<String>>("b")?.unwrap_or_default(),
+                                        style: transition_style("node:setCamera2D", &style)?,
+                                        seconds: r
+                                            .get::<Option<f32>>("seconds")?
+                                            .filter(|v| v.is_finite())
+                                            .map_or(0.0, |v| v.clamp(0.0, 30.0)),
+                                    });
+                                }
+                                Some(rules)
+                            }
+                            _ => {
+                                return Err(mlua::Error::runtime(
+                                    "node:setCamera2D: `transitionRules` is a list of { a =, b =, style =, seconds = }",
+                                ))
+                            }
+                        },
+                        off: t.get::<Option<bool>>("off")?.unwrap_or(false),
+                    },
+                ));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let q = q.clone();
+        // node:setCameraRoom{ width = 20, height = 11, section = "caves" } —
+        // a rectangle a 2D camera keeps its view inside, for a level built
+        // without a tilemap or laid out at run time.
+        methods.set(
+            "setCameraRoom",
+            lua.create_function(move |_, (this, t): (Table, Table)| {
+                let e: u32 = this.raw_get("__id")?;
+                crate::opts::check_keys(&t, CAMERA_ROOM_KEYS, "node:setCameraRoom")?;
+                q.borrow_mut().push((
+                    e,
+                    crate::RichSet::MatterCameraRoom {
+                        width: t.get::<Option<f32>>("width")?,
+                        height: t.get::<Option<f32>>("height")?,
+                        section: t.get::<Option<String>>("section")?,
                         off: t.get::<Option<bool>>("off")?.unwrap_or(false),
                     },
                 ));

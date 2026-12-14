@@ -5744,6 +5744,7 @@ impl EditorTabViewer<'_> {
         }
         lighting_2d_row(ui, world, e, self.sorting_names, cmd);
         camera_2d_section(ui, world, e, cmd);
+        camera_room_row(ui, world, e, cmd);
         ui.horizontal_wrapped(|ui| {
             ui.label("tags");
             let mut remove: Option<String> = None;
@@ -8921,6 +8922,28 @@ fn camera_2d_section(
             }
             ui.end_row();
 
+            ui.label("auto zoom").on_hover_text(
+                "when the view is too big for the part of a section the target is in (a narrow shaft), zoom in until it fits — never out past the height you gave the camera. Off, the camera centres on the axis that does not fit.",
+            );
+            changed |= ui.checkbox(&mut next.auto_zoom, "").changed();
+            ui.end_row();
+
+            ui.label("transition").on_hover_text(
+                "how the camera crosses from one section to another. glide eases across; cut jumps; cover fills the screen with the colour, jumps while it is covered, and clears; move pans across at a steady speed; reveal jumps under the colour and clears it. A door can play one from a script: camera.transition(style, fn).",
+            );
+            ui.horizontal_wrapped(|ui| {
+                changed |= transition_combo(ui, ("cam2d_tr", e), &mut next.transition);
+                changed |= ui
+                    .add(egui::DragValue::new(&mut next.transition_seconds).speed(0.01).range(0.0..=30.0).suffix(" s"))
+                    .on_hover_text("seconds the transition takes")
+                    .changed();
+                changed |= ui
+                    .color_edit_button_rgba_unmultiplied(&mut next.transition_color)
+                    .on_hover_text("the colour a cover or reveal fills the screen with")
+                    .changed();
+            });
+            ui.end_row();
+
             ui.label("art pixels").on_hover_text(
                 "pixel-perfect zoom: your art's pixels per world unit (8 for 8×8 tiles a unit across). The camera's height is held at the nearest value where each art pixel covers a whole number of screen pixels, so none draws two wide beside one drawn three, and the pixel snap is set to match. 0 is off.",
             );
@@ -8986,6 +9009,39 @@ fn camera_2d_section(
             next.pixel_snap = 0.0;
             changed = true;
         }
+        // Rules per pair of sections.
+        ui.label("between sections").on_hover_text(
+            "a different transition for particular pairs of sections, in either direction. * matches any section. The first rule that matches wins; otherwise the transition above plays.",
+        );
+        let mut drop_rule = None;
+        for (i, r) in next.transition_rules.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                changed |= ui.add(egui::TextEdit::singleline(&mut r.a).desired_width(70.0).hint_text("section")).changed();
+                ui.label("↔");
+                changed |= ui.add(egui::TextEdit::singleline(&mut r.b).desired_width(70.0).hint_text("section")).changed();
+                changed |= transition_combo(ui, ("cam2d_rule", e, i), &mut r.style);
+                changed |= ui
+                    .add(egui::DragValue::new(&mut r.seconds).speed(0.01).range(0.0..=30.0).suffix(" s"))
+                    .on_hover_text("seconds; 0 uses the camera's own")
+                    .changed();
+                if ui.small_button("✖").on_hover_text("remove this rule").clicked() {
+                    drop_rule = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop_rule {
+            next.transition_rules.remove(i);
+            changed = true;
+        }
+        if ui.small_button("+ rule").clicked() {
+            next.transition_rules.push(floptle_core::camera_rooms::TransitionRule {
+                a: "*".into(),
+                b: "*".into(),
+                style: floptle_core::camera_rooms::TransitionStyle::Cover,
+                seconds: 0.0,
+            });
+            changed = true;
+        }
         crate::responsive::para(
             ui,
             egui::RichText::new("shake it from a script: node:shake(amount, seconds)")
@@ -8995,6 +9051,81 @@ fn camera_2d_section(
     });
     if changed {
         cmd.set_camera_2d = Some((e, Some(next)));
+    }
+}
+
+/// A transition style picker. True when it changed.
+fn transition_combo(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    v: &mut floptle_core::camera_rooms::TransitionStyle,
+) -> bool {
+    let mut changed = false;
+    let w = crate::responsive::fit_here_wrapping(ui, 70.0);
+    egui::ComboBox::from_id_salt(salt).selected_text(v.name()).width(w).show_ui(ui, |ui| {
+        for t in floptle_core::camera_rooms::TransitionStyle::ALL {
+            changed |= ui.selectable_value(v, t, t.name()).changed();
+        }
+    });
+    changed
+}
+
+/// **A room for 2D cameras on this node.** Offered on an empty node or a tile
+/// layer in a scene that has a 2D camera, and on any node that already is one —
+/// a 3D project never sees it.
+fn camera_room_row(ui: &mut egui::Ui, world: &floptle_core::World, e: floptle_core::Entity, cmd: &mut crate::EditorCmd) {
+    let cur = world.get::<floptle_core::camera_rooms::CameraRoom>(e);
+    let offered = cur.is_some()
+        || (matches!(world.get::<Matter>(e), Some(Matter::Empty) | Some(Matter::Tilemap { .. }))
+            && world.query::<floptle_core::camera2d::Camera2D>().next().is_some());
+    if !offered {
+        return;
+    }
+    let mut want = cur.is_some();
+    if crate::responsive::check(ui, &mut want, "camera room")
+        .on_hover_text(
+            "a rectangle a 2D camera keeps its view inside — a room for a level with no tilemap. Rooms with the same section name are one space: the camera may show anywhere in their union, and never outside it. Crossing into another section plays the camera's transition.",
+        )
+        .changed()
+    {
+        let fresh = floptle_core::camera_rooms::CameraRoom {
+            size: if matches!(world.get::<Matter>(e), Some(Matter::Tilemap { .. })) { [0.0, 0.0] } else { [20.0, 11.25] },
+            section: String::new(),
+        };
+        cmd.set_camera_room = Some((e, want.then_some(fresh)));
+        return;
+    }
+    let Some(cur) = cur else { return };
+    let mut next = cur.clone();
+    let mut changed = false;
+    crate::responsive::group(ui, |ui| {
+        crate::responsive::grid(ui, "cam_room", |ui| {
+            ui.label("size").on_hover_text(
+                "width and height, centred on the node and scaled with it. 0 × 0 takes the area of the tile layers this node is or holds.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                for (i, axis) in ["w ", "h "].iter().enumerate() {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut next.size[i]).speed(0.1).range(0.0..=100_000.0).prefix(*axis))
+                        .changed();
+                }
+            });
+            ui.end_row();
+            ui.label("section").on_hover_text(
+                "rooms with the same section name are one camera space. Empty is a room on its own.",
+            );
+            changed |= ui.add(egui::TextEdit::singleline(&mut next.section).hint_text("e.g. caves")).changed();
+            ui.end_row();
+        });
+        if next.from_tiles() {
+            crate::responsive::para(
+                ui,
+                egui::RichText::new("no size: the room is this node's tile layers").weak().small(),
+            );
+        }
+    });
+    if changed {
+        cmd.set_camera_room = Some((e, Some(next)));
     }
 }
 
@@ -9793,12 +9924,27 @@ mod tests {
                 limit_min: [-100.0, -20.0],
                 limit_max: [200.0, 40.0],
                 pixel_snap: 32.0,
+                auto_zoom: true,
+                transition_rules: vec![floptle_core::camera_rooms::TransitionRule {
+                    a: "overworld".into(),
+                    b: "dungeon".into(),
+                    style: floptle_core::camera_rooms::TransitionStyle::Reveal,
+                    seconds: 0.75,
+                }],
                 ..Default::default()
             },
         );
         let mut cmd = crate::EditorCmd::default();
         crate::responsive::tests::assert_fits("the 2D camera section", |ui| {
             camera_2d_section(ui, &world, e, &mut cmd);
+        });
+        // A room on an empty node beside it.
+        let room = world.spawn();
+        world.insert(room, floptle_core::Transform::default());
+        world.insert(room, Matter::Empty);
+        world.insert(room, floptle_core::camera_rooms::CameraRoom { size: [320.0, 180.0], section: "overworld".into() });
+        crate::responsive::tests::assert_fits("the camera room row", |ui| {
+            camera_room_row(ui, &world, room, &mut cmd);
         });
     }
 

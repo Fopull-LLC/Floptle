@@ -222,6 +222,11 @@ impl Editor {
                 .world
                 .get::<floptle_core::camera2d::Camera2D>(e)
                 .map(floptle_scene::Camera2DDoc::from),
+            // …and the camera room it is, so a duplicated room is a room.
+            camera_room: self
+                .world
+                .get::<floptle_core::camera_rooms::CameraRoom>(e)
+                .map(floptle_scene::CameraRoomDoc::from),
             // …and its joint, so a duplicated wheel is still a wheel.
             joint: self.world.get::<floptle_core::joint::Joint>(e).map(floptle_scene::JointDoc::from),
             terrain_gen,
@@ -418,6 +423,9 @@ impl Editor {
         if let Some(c) = node.camera_2d.as_ref() {
             self.world.insert(e, floptle_core::camera2d::Camera2D::from(c));
         }
+        if let Some(r) = node.camera_room.as_ref() {
+            self.world.insert(e, floptle_core::camera_rooms::CameraRoom::from(r));
+        }
         if let Some((x, y)) = node.parallax {
             let p = floptle_core::Parallax { factor: [x, y] };
             if !p.is_identity() {
@@ -524,6 +532,7 @@ impl Editor {
             light_shadow_strength,
             light_height,
             camera_2d,
+            camera_room,
             joint,
         } = doc;
 
@@ -551,6 +560,7 @@ impl Editor {
         self.world.remove::<floptle_core::Layer>(e);
         self.world.remove::<floptle_core::Tags>(e);
         self.world.remove::<floptle_core::camera2d::Camera2D>(e);
+        self.world.remove::<floptle_core::camera_rooms::CameraRoom>(e);
         self.world.remove::<floptle_core::joint::Joint>(e);
         self.world.remove::<floptle_core::Sorting>(e);
         self.world.remove::<floptle_core::Parallax>(e);
@@ -637,6 +647,7 @@ impl Editor {
             id: None,
             parent_id: None,
             camera_2d: None,
+            camera_room: None,
             joint: None,
             terrain_gen: None,
             terrain_fine_paint: None,
@@ -890,6 +901,7 @@ impl Editor {
                 id: None,
                 parent_id: None,
                 camera_2d: None,
+                camera_room: None,
                 joint: None,
                 terrain_gen: None,
                 terrain_fine_paint: None,

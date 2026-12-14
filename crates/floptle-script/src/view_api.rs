@@ -226,6 +226,105 @@ pub(crate) fn install_camera_api(lua: &Lua, view: Rc<RefCell<ViewInfo>>, scene: 
     let _ = lua.globals().set("camera", t);
 }
 
+/// Every key `camera.transition`'s options table reads.
+pub(crate) const TRANSITION_KEYS: &[&str] = &["seconds", "color"];
+
+/// A `camera.transition` a script asked for this frame, for the host to hand
+/// to the active 2D camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CameraTransitionRequest {
+    pub style: floptle_core::camera_rooms::TransitionStyle,
+    pub seconds: Option<f32>,
+    pub color: Option<[f32; 4]>,
+    /// The function to run when the screen allows, by id. See
+    /// [`floptle_core::camera2d::TransitionRun::callback`].
+    pub callback: Option<u64>,
+}
+
+/// `camera.transition` state: what was asked for, the functions waiting for
+/// their moment, and the ones whose moment has come.
+#[derive(Default)]
+pub struct CameraTransitions {
+    pub(crate) requests: Vec<CameraTransitionRequest>,
+    pub(crate) waiting: std::collections::HashMap<u64, mlua::RegistryKey>,
+    pub(crate) due: Vec<u64>,
+    pub(crate) next: u64,
+    /// Is the active camera in a transition? Fed by the host each frame.
+    pub(crate) active: bool,
+}
+
+impl CameraTransitions {
+    /// Forget every waiting function (the scripts are going away).
+    pub fn cancel_all(&mut self) {
+        self.requests.clear();
+        self.waiting.clear();
+        self.due.clear();
+        self.active = false;
+    }
+}
+
+/// `camera.transition(style [, fn] [, { seconds =, color = }])` and
+/// `camera.transitioning()`.
+pub(crate) fn install_camera_transitions(lua: &Lua, state: Rc<RefCell<CameraTransitions>>) -> mlua::Result<()> {
+    let t: mlua::Table = lua.globals().get("camera")?;
+    let st = state.clone();
+    t.set(
+        "transition",
+        lua.create_function(
+            move |lua, (style, f, opts): (String, Option<mlua::Function>, Option<mlua::Table>)| {
+                let style = crate::api::transition_style("camera.transition", &style)?;
+                let (mut seconds, mut color) = (None, None);
+                if let Some(o) = &opts {
+                    crate::opts::check_keys(o, TRANSITION_KEYS, "camera.transition")?;
+                    seconds = crate::opts::opt_num(o, "camera.transition", "seconds", 0.0, 30.0)?.map(|s| s as f32);
+                    color = crate::api::color4("camera.transition", "color", o.get("color")?)?;
+                }
+                let mut s = st.borrow_mut();
+                let callback = match f {
+                    Some(f) => {
+                        s.next += 1;
+                        let id = s.next;
+                        s.waiting.insert(id, lua.create_registry_value(f)?);
+                        Some(id)
+                    }
+                    None => None,
+                };
+                s.requests.push(CameraTransitionRequest { style, seconds, color, callback });
+                Ok(())
+            },
+        )?,
+    )?;
+    let st = state;
+    t.set("transitioning", lua.create_function(move |_, ()| Ok(st.borrow().active))?)?;
+    Ok(())
+}
+
+/// Run every transition function whose moment has come: frame pass only.
+pub(crate) fn drain_transitions(
+    lua: &Lua,
+    state: &Rc<RefCell<CameraTransitions>>,
+    logs: &Rc<RefCell<Vec<crate::ScriptLog>>>,
+) {
+    // Collected with the borrow held, called with it released: a door's
+    // function may well start another transition.
+    let ready: Vec<mlua::RegistryKey> = {
+        let Ok(mut s) = state.try_borrow_mut() else { return };
+        let due = std::mem::take(&mut s.due);
+        due.into_iter().filter_map(|id| s.waiting.remove(&id)).collect()
+    };
+    for key in ready {
+        let Ok(f) = lua.registry_value::<mlua::Function>(&key) else { continue };
+        let _ = lua.remove_registry_value(key);
+        if let Err(e) = f.call::<()>(()) {
+            logs.borrow_mut().push(crate::ScriptLog {
+                level: crate::LogLevel::Error,
+                msg: format!("camera.transition callback: {e}"),
+                source: None,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

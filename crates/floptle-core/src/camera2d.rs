@@ -14,7 +14,46 @@
 //! reading its node's transform each frame: a shake written into the transform
 //! and read back is a shake the follow then chases and the limits then clamp.
 
+pub use crate::camera_rooms::{CameraRoom, Room, TransitionRule, TransitionStyle};
 use crate::math::DVec2;
+
+/// A section's name, its rooms' rectangles, and their maximal rectangles.
+pub type SectionShape = (String, Vec<[f64; 4]>, Vec<[f64; 4]>);
+
+/// Seconds a section transition takes unless the camera says otherwise.
+pub const DEFAULT_TRANSITION_SECONDS: f32 = 0.5;
+
+/// A transition in progress: from a section crossing, or from a script's
+/// `camera.transition`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionRun {
+    pub style: TransitionStyle,
+    pub seconds: f32,
+    /// Seconds since it began (after any wait for its callback).
+    pub t: f32,
+    /// Where the camera was when the motion began, for a glide or a move.
+    pub from: Option<DVec2>,
+    /// A script function to run at the moment the screen allows it: when a
+    /// cover has filled the screen, and at once for every other style. The
+    /// camera holds still for the frame that runs it, so whatever it does (a
+    /// door moving the player) has happened before the camera moves on.
+    pub callback: Option<u64>,
+    /// Has the callback been handed to the host, and is the camera holding
+    /// for it this frame?
+    pub fired: bool,
+    pub waiting: bool,
+    /// Has the camera made its jump (a cover past half way, a reveal, a cut)?
+    pub cut: bool,
+    /// The colour, when the script gave one.
+    pub color: Option<[f32; 4]>,
+}
+
+impl TransitionRun {
+    pub fn new(style: TransitionStyle, seconds: f32, callback: Option<u64>, color: Option<[f32; 4]>) -> Self {
+        let seconds = if seconds.is_finite() { seconds.clamp(0.0, 30.0) } else { DEFAULT_TRANSITION_SECONDS };
+        Self { style, seconds, t: 0.0, from: None, callback, fired: false, waiting: false, cut: false, color }
+    }
+}
 
 /// Follow behaviour for an orthographic camera. Additive — a camera without one
 /// is exactly the camera that existed before.
@@ -70,6 +109,20 @@ pub struct Camera2D {
     pub zoom_asked: Option<f32>,
     /// The height last written, to tell a script's own write from ours.
     pub zoom_written: Option<f32>,
+    /// When the view is too big for the part of a section the target is in,
+    /// zoom in until it fits, and never out past the height the camera was
+    /// given. Off, the camera centres on the axis that does not fit.
+    pub auto_zoom: bool,
+    /// How the camera crosses from one section to another, where no rule in
+    /// [`transition_rules`](Self::transition_rules) says otherwise.
+    pub transition: TransitionStyle,
+    /// Seconds a transition takes.
+    pub transition_seconds: f32,
+    /// The colour a cover or reveal fills the screen with, RGBA.
+    pub transition_color: [f32; 4],
+    /// The transition for particular pairs of sections. The first rule that
+    /// matches wins.
+    pub transition_rules: Vec<TransitionRule>,
 
     // ---- live state, never saved ----
     /// Where the follow has got to. Seeded from the node's transform the first
@@ -103,11 +156,30 @@ pub struct Camera2D {
     /// The limits keep the VIEW inside them, so they need to know how far it
     /// reaches either side of the centre. Set by [`step_all_view`].
     pub view_half: DVec2,
-    /// The rooms, as world rectangles `[min x, min y, max x, max y]`, this
-    /// frame. Set by [`step_all_view`].
-    pub rooms: Vec<[f64; 4]>,
-    /// The room the camera is keeping to, once the target has entered one.
+    /// The rooms this frame, each a world rectangle and its section. Set by
+    /// [`step_all_view`].
+    pub rooms: Vec<Room>,
+    /// The room the camera is keeping to, once the target has entered one —
+    /// a room with no section. See [`section`](Self::section) for the rest.
     pub room: Option<[f64; 4]>,
+    /// The section the camera is keeping to, once the target has entered one
+    /// of its rooms.
+    pub section: Option<String>,
+    /// The current section's rooms and their maximal rectangles, kept until
+    /// the rooms change.
+    pub shape: Option<SectionShape>,
+    /// The auto-zoom applied, as a fraction of the authored view height, and
+    /// the one this frame wants. `1` is the authored zoom.
+    pub zoom_fit: f64,
+    pub zoom_goal: f64,
+    /// The authored height auto-zoom works from, and the height it last wrote.
+    pub zoom_base: Option<f32>,
+    pub zoom_fit_written: Option<f32>,
+    /// The transition playing, if one is.
+    pub run: Option<TransitionRun>,
+    /// Script callbacks whose moment has come: the host runs these and the
+    /// camera carries on the frame after. See [`TransitionRun::callback`].
+    pub due: Vec<u64>,
     /// Where the target was last frame, to tell which way it is going.
     pub last_target: Option<DVec2>,
     /// The look-ahead this frame, eased towards the way the target moves.
@@ -137,8 +209,21 @@ impl Default for Camera2D {
             art_pixels: 0.0,
             zoom_asked: None,
             zoom_written: None,
+            auto_zoom: false,
+            transition: TransitionStyle::Glide,
+            transition_seconds: DEFAULT_TRANSITION_SECONDS,
+            transition_color: [0.0, 0.0, 0.0, 1.0],
+            transition_rules: Vec::new(),
             rooms: Vec::new(),
             room: None,
+            section: None,
+            shape: None,
+            zoom_fit: 1.0,
+            zoom_goal: 1.0,
+            zoom_base: None,
+            zoom_fit_written: None,
+            run: None,
+            due: Vec::new(),
             last_target: None,
             lead: DVec2::ZERO,
         }
@@ -184,6 +269,147 @@ impl Camera2D {
         self.shake_total = self.shake_total.max(self.shake_left);
     }
 
+    /// The transition for crossing from section `from` to `to` (empty = a room
+    /// with no section): the first matching rule, or the camera's own.
+    pub fn transition_between(&self, from: &str, to: &str) -> (TransitionStyle, f32) {
+        for r in &self.transition_rules {
+            if r.matches(from, to) {
+                let secs = if r.seconds > 0.0 { r.seconds } else { self.transition_seconds };
+                return (r.style, secs);
+            }
+        }
+        (self.transition, self.transition_seconds)
+    }
+
+    /// Start a transition from a script (a door): `callback` is run when the
+    /// screen allows — under a full cover, at once otherwise. A transition
+    /// already playing is replaced, and its callback, if it had not run yet,
+    /// runs now rather than never.
+    pub fn begin_transition(
+        &mut self,
+        style: TransitionStyle,
+        seconds: Option<f32>,
+        color: Option<[f32; 4]>,
+        callback: Option<u64>,
+    ) {
+        if let Some(old) = self.run.take()
+            && let Some(cb) = old.callback
+            && !old.fired
+        {
+            self.due.push(cb);
+        }
+        self.run = Some(TransitionRun::new(style, seconds.unwrap_or(self.transition_seconds), callback, color));
+    }
+
+    /// Is a transition playing? A game reads this to hold its player still
+    /// while the screen changes.
+    pub fn transitioning(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The colour over the screen this frame, alpha included, while a cover or
+    /// reveal plays.
+    pub fn cover(&self) -> Option<[f32; 4]> {
+        let r = self.run.as_ref()?;
+        let a = match r.style {
+            TransitionStyle::Cover => {
+                let half = (r.seconds * 0.5).max(1e-4);
+                if r.cut { 1.0 - (r.t - half) / half } else { r.t / half }
+            }
+            TransitionStyle::Reveal => {
+                if r.cut { 1.0 - r.t / r.seconds.max(1e-4) } else { 1.0 }
+            }
+            _ => return None,
+        };
+        let mut c = r.color.unwrap_or(self.transition_color);
+        c[3] *= a.clamp(0.0, 1.0);
+        Some(c)
+    }
+
+    /// The current section's maximal rectangles, worked out again only when
+    /// its rooms change.
+    pub fn section_shape(&mut self, section: &str) -> Vec<[f64; 4]> {
+        let rects: Vec<[f64; 4]> = self.rooms.iter().filter(|r| r.section == section).map(|r| r.rect).collect();
+        if let Some((s, r, m)) = &self.shape
+            && s == section
+            && *r == rects
+        {
+            return m.clone();
+        }
+        let m = crate::camera_rooms::maximal_rects(&rects);
+        self.shape = Some((section.to_string(), rects, m.clone()));
+        m
+    }
+
+    /// Play one frame of the running transition towards `aim`. True when the
+    /// transition placed the camera itself this frame, so the follow must not.
+    fn advance_run(&mut self, aim: DVec2, dt: f32) -> bool {
+        let Some(mut run) = self.run.take() else { return false };
+        let dt = dt.max(0.0);
+        // A callback handed over last frame has run by now, in this frame's
+        // scripts.
+        run.waiting = false;
+        let half = run.seconds * 0.5;
+        let moment = match run.style {
+            TransitionStyle::Cover => run.t >= half,
+            _ => true,
+        };
+        if moment
+            && !run.fired
+            && let Some(cb) = run.callback
+        {
+            self.due.push(cb);
+            run.fired = true;
+            run.waiting = true;
+            self.run = Some(run);
+            return true;
+        }
+        let (placed, done) = match run.style {
+            TransitionStyle::Cut => {
+                self.pos = aim;
+                run.cut = true;
+                (true, true)
+            }
+            TransitionStyle::Glide | TransitionStyle::Move => {
+                let from = *run.from.get_or_insert(self.pos);
+                run.t += dt;
+                let s = if run.seconds <= 1e-6 { 1.0 } else { (run.t / run.seconds).clamp(0.0, 1.0) as f64 };
+                let e = if run.style == TransitionStyle::Glide { s * s * (3.0 - 2.0 * s) } else { s };
+                self.pos = from + (aim - from) * e;
+                (true, s >= 1.0)
+            }
+            TransitionStyle::Cover => {
+                if run.cut {
+                    run.t += dt;
+                    (false, run.t >= run.seconds)
+                } else if run.t >= half {
+                    // Covered: the jump nobody sees.
+                    self.pos = aim;
+                    run.cut = true;
+                    (true, run.seconds <= 1e-6)
+                } else {
+                    // Filling: the old view holds still under the colour.
+                    run.t = (run.t + dt).min(half);
+                    (true, false)
+                }
+            }
+            TransitionStyle::Reveal => {
+                if run.cut {
+                    run.t += dt;
+                    (false, run.t >= run.seconds)
+                } else {
+                    self.pos = aim;
+                    run.cut = true;
+                    (true, run.seconds <= 1e-6)
+                }
+            }
+        };
+        if !done {
+            self.run = Some(run);
+        }
+        placed
+    }
+
     /// True while the shake still has something to spend.
     pub fn shaking(&self) -> bool {
         self.shake_left > 0.0 && self.shake_amp > 0.0
@@ -224,6 +450,11 @@ impl Camera2D {
         // clamp and shake it.
         if target.is_none() {
             self.pos = unshaken;
+            // A transition still runs its course with nothing to follow: a
+            // script driving the camera by hand can cover the screen too.
+            let here = self.pos;
+            self.advance_run(here, dt);
+            self.zoom_goal = 1.0;
         }
         if let Some(raw) = target {
             // 0. Look-ahead: lead the way the target is moving, and keep
@@ -251,10 +482,45 @@ impl Camera2D {
             target += self.lead;
             // The room the target stands in. Leaving every room keeps the last
             // one, so a gap between two rooms does not let the view drift free.
-            if let Some(r) = self.rooms.iter().find(|r| raw.x >= r[0] && raw.x <= r[2] && raw.y >= r[1] && raw.y <= r[3]) {
-                self.room = Some(*r);
+            //
+            // A section the target is still inside is kept even where another
+            // room overlaps it, or two sections that overlap would trade the
+            // camera back and forth on every frame the target stood in both.
+            let before = (self.section.clone(), self.room);
+            let inside = |r: &[f64; 4]| raw.x >= r[0] && raw.x <= r[2] && raw.y >= r[1] && raw.y <= r[3];
+            let in_section = self
+                .section
+                .as_ref()
+                .is_some_and(|s| self.rooms.iter().any(|r| &r.section == s && inside(&r.rect)));
+            if !in_section && let Some(r) = self.rooms.iter().find(|r| inside(&r.rect)) {
+                if r.section.is_empty() {
+                    self.room = Some(r.rect);
+                    self.section = None;
+                } else {
+                    self.section = Some(r.section.clone());
+                    self.room = None;
+                }
             }
-            if let Some(r) = self.room {
+            // Crossing into another section plays its transition. Between
+            // rooms with no section it is the smoothing's glide, as it always
+            // was; the very first room is simply where the camera starts.
+            let had = before.0.is_some() || before.1.is_some();
+            let changed = self.section != before.0 || self.room != before.1;
+            let named = before.0.is_some() || self.section.is_some();
+            if had && changed && named && self.run.is_none() {
+                let (style, secs) =
+                    self.transition_between(before.0.as_deref().unwrap_or(""), self.section.as_deref().unwrap_or(""));
+                self.run = Some(TransitionRun::new(style, secs, None, None));
+            }
+            let mut zoom_goal = 1.0;
+            if let Some(sec) = self.section.clone() {
+                // A section: anywhere in the union of its rooms, never outside.
+                let shape = self.section_shape(&sec);
+                let authored = self.view_half / self.zoom_fit.max(1e-3);
+                let (aim, z) = crate::camera_rooms::section_aim(&shape, raw, target, authored, self.auto_zoom);
+                target = aim;
+                zoom_goal = z;
+            } else if let Some(r) = self.room {
                 // Clamped before the smoothing, not after, so a change of room
                 // is a glide rather than a cut.
                 for i in 0..2 {
@@ -263,6 +529,10 @@ impl Camera2D {
                     target[i] = if lo <= hi { target[i].clamp(lo, hi) } else { (lo + hi) * 0.5 };
                 }
             }
+            self.zoom_goal = zoom_goal;
+            // A transition moves the camera itself while it plays; the dead
+            // zone and the smoothing take over again once it is done.
+            let moved = self.advance_run(target, dt);
             // 1. Dead zone: only the part of the gap that leaves the box counts.
             let mut want = self.pos;
             for i in 0..2 {
@@ -279,11 +549,40 @@ impl Camera2D {
             // that looks right in the editor and drifts on someone else's machine.
             let tau = self.smoothing.max(0.0) as f64;
             let k = if tau <= 1e-6 { 1.0 } else { 1.0 - (-(dt.max(0.0) as f64) / tau).exp() };
-            self.pos += (want - self.pos) * k;
+            if !moved {
+                self.pos += (want - self.pos) * k;
+            }
+        }
+        // Auto-zoom eases on the same time constant as the follow, so the
+        // camera closes in at the pace it moves.
+        {
+            let tau = self.smoothing.max(0.0) as f64;
+            let k = if tau <= 1e-6 { 1.0 } else { 1.0 - (-(dt.max(0.0) as f64) / tau).exp() };
+            self.zoom_fit += (self.zoom_goal - self.zoom_fit) * k;
+            if (self.zoom_fit - self.zoom_goal).abs() < 1e-6 {
+                self.zoom_fit = self.zoom_goal;
+            }
         }
         // Whether a limit is holding the camera this frame, rather than the
         // target leading it: the pixel snap below treats the two differently.
         let before_limits = self.pos;
+        // In a section the camera itself, not only its aim, stays inside the
+        // union. A smoothed camera travels in a straight line, and a straight
+        // line between two good views in an L can cross the empty corner; this
+        // slides it round the bend instead. A glide or a move between sections
+        // is let through: it is on its way from one to the other. So is a
+        // cover still holding the old view before its jump.
+        let gliding = self
+            .run
+            .as_ref()
+            .is_some_and(|r| matches!(r.style, TransitionStyle::Glide | TransitionStyle::Move) || !r.cut);
+        if let Some(raw) = target
+            && let Some(sec) = self.section.clone()
+            && !gliding
+        {
+            let shape = self.section_shape(&sec);
+            self.pos = crate::camera_rooms::section_aim(&shape, raw, self.pos, self.view_half, false).0;
+        }
         // 3. Limits, on the followed position — so the state itself never leaves
         // the level and there is nothing to un-clamp when the target comes back.
         // They bound what is SHOWN: the centre stays half a view inside each
@@ -376,6 +675,13 @@ pub fn pixel_perfect_height(asked: f32, screen_px: f32, art_pixels: f32) -> (f32
     (screen_px / (k * art_pixels), k)
 }
 
+/// [`pixel_perfect_height`], never taller than `asked`.
+pub fn pixel_perfect_height_within(asked: f32, screen_px: f32, art_pixels: f32) -> (f32, f32) {
+    let per = screen_px / (asked.max(1e-3) * art_pixels.max(1e-3));
+    let k = per.ceil().max(1.0);
+    (screen_px / (k * art_pixels), k)
+}
+
 /// [`step_all_view`], also knowing how many pixels tall the picture is
 /// (`screen_px`: the retro height, or the window's), which pixel-perfect
 /// zoom (`Camera2D::art_pixels`) needs.
@@ -396,7 +702,15 @@ pub fn step_all_screen(world: &mut crate::ecs::World, dt: f32, t: f64, aspect: O
                 c.zoom_asked = Some(cur);
             }
             let write = if c.art_pixels > 0.0 {
-                let (h, k) = pixel_perfect_height(c.zoom_asked.unwrap_or(cur), px, c.art_pixels);
+                let asked = c.zoom_asked.unwrap_or(cur);
+                let fit = c.zoom_fit as f32;
+                // Auto-zoom closing in rounds to the next whole scale IN, so
+                // the view still fits where it was zoomed to fit.
+                let (h, k) = if fit < 1.0 {
+                    pixel_perfect_height_within(asked * fit, px, c.art_pixels)
+                } else {
+                    pixel_perfect_height(asked, px, c.art_pixels)
+                };
                 c.pixel_snap = k * c.art_pixels;
                 Some(h)
             } else {
@@ -457,14 +771,17 @@ pub fn step_all_screen(world: &mut crate::ecs::World, dt: f32, t: f64, aspect: O
             }
         }
     }
-    // Rooms, by tag, only when some camera keeps to them.
+    // Rooms, by tag, only when some camera keeps to them. A room on a node
+    // ([`CameraRoom`]) counts for a camera with no tag as well, so a game with
+    // no tilemap needs nothing but the rooms.
+    let any_rect = world.query::<CameraRoom>().next().is_some();
     let tags: Vec<String> = world
         .query::<Camera2D>()
-        .filter(|(_, c)| !c.room_tag.is_empty())
+        .filter(|(_, c)| !c.room_tag.is_empty() || any_rect)
         .map(|(_, c)| c.room_tag.clone())
         .collect();
-    let rooms: std::collections::HashMap<String, Vec<[f64; 4]>> = tags.into_iter().map(|t| {
-        let r = rooms_tagged(world, &t);
+    let rooms: std::collections::HashMap<String, Vec<Room>> = tags.into_iter().map(|t| {
+        let r = rooms_for(world, &t);
         (t, r)
     }).collect();
     for (e, follow) in jobs {
@@ -508,23 +825,82 @@ pub fn step_all_screen(world: &mut crate::ecs::World, dt: f32, t: f64, aspect: O
         if let Some(tr) = world.get_mut::<crate::transform::Transform>(e) {
             tr.translation = local.translation;
         }
+        apply_auto_zoom(world, e);
+    }
+}
+
+/// Write the auto-zoom into the camera's height: the authored height times
+/// [`Camera2D::zoom_fit`]. A height that is not the one written last was put
+/// there by somebody else (the Inspector, a script zooming) and becomes the new
+/// authored one. Once auto-zoom is off and the zoom is back to 1, the authored
+/// height is handed back and nothing is written again.
+///
+/// Pixel-perfect cameras take the zoom through their own rounding instead.
+fn apply_auto_zoom(world: &mut crate::ecs::World, e: crate::ecs::Entity) {
+    let Some(crate::matter::Matter::Camera { ortho_height, .. }) = world.get::<crate::matter::Matter>(e) else { return };
+    let cur = *ortho_height;
+    let Some(c) = world.get_mut::<Camera2D>(e) else { return };
+    if c.art_pixels > 0.0 || !(c.auto_zoom || c.zoom_base.is_some()) {
+        return;
+    }
+    if c.zoom_fit_written != Some(cur) {
+        c.zoom_base = Some(cur);
+    }
+    let base = c.zoom_base.unwrap_or(cur);
+    let h = if !c.auto_zoom && c.zoom_fit >= 1.0 {
+        c.zoom_base = None;
+        c.zoom_fit_written = None;
+        c.zoom_fit = 1.0;
+        base
+    } else {
+        let h = (base as f64 * c.zoom_fit) as f32;
+        c.zoom_fit_written = Some(h);
+        h
+    };
+    if h != cur
+        && let Some(crate::matter::Matter::Camera { ortho_height, .. }) = world.get_mut::<crate::matter::Matter>(e)
+    {
+        *ortho_height = h;
     }
 }
 
 /// The world rectangle of every node tagged `tag`: the tile layers it is, or
 /// holds anywhere beneath it, together.
 pub fn rooms_tagged(world: &crate::ecs::World, tag: &str) -> Vec<[f64; 4]> {
-    let mut out: std::collections::BTreeMap<u32, [f64; 4]> = std::collections::BTreeMap::new();
+    rooms_for(world, tag).into_iter().map(|r| r.rect).collect()
+}
+
+/// Every room a camera with room tag `tag` keeps to:
+///
+/// - each node tagged `tag`, as the area of the tile layers it is or holds;
+/// - each node with a [`CameraRoom`] — tagged `tag`, or any when `tag` is
+///   empty — as its rectangle, or as its tile layers when the rectangle has no
+///   size.
+///
+/// In node order, each with the section its `CameraRoom` names.
+pub fn rooms_for(world: &crate::ecs::World, tag: &str) -> Vec<Room> {
+    let tagged = |n: crate::ecs::Entity| {
+        !tag.is_empty() && world.get::<crate::matter::Tags>(n).is_some_and(|t| t.0.iter().any(|x| x == tag))
+    };
+    // Is `n` a room made of tile layers, and of which section?
+    let tile_room = |n: crate::ecs::Entity| -> Option<String> {
+        match world.get::<CameraRoom>(n) {
+            Some(cr) if cr.from_tiles() && (tag.is_empty() || tagged(n)) => Some(cr.section.clone()),
+            Some(_) => None,
+            None => tagged(n).then(String::new),
+        }
+    };
+    let mut out: std::collections::BTreeMap<u32, Room> = std::collections::BTreeMap::new();
     for (e, m) in world.query::<crate::matter::Matter>() {
         let crate::matter::Matter::Tilemap { cols, rows, tile, .. } = m else { continue };
-        // The tagged node this layer belongs to: itself, or its nearest
-        // tagged ancestor.
+        // The room node this layer belongs to: itself, or its nearest
+        // ancestor that is one.
         let mut at = Some(e);
         let mut room = None;
         let mut guard = 0;
         while let Some(n) = at {
-            if world.get::<crate::matter::Tags>(n).is_some_and(|t| t.0.iter().any(|x| x == tag)) {
-                room = Some(n);
+            if let Some(sec) = tile_room(n) {
+                room = Some((n, sec));
                 break;
             }
             at = world.get::<crate::matter::Parent>(n).map(|p| p.0);
@@ -533,19 +909,32 @@ pub fn rooms_tagged(world: &crate::ecs::World, tag: &str) -> Vec<[f64; 4]> {
                 break;
             }
         }
-        let Some(room) = room else { continue };
-        let xf = crate::matter::world_transform(world, e);
-        let (hw, hh) = (*cols as f64 * *tile as f64 * 0.5, *rows as f64 * *tile as f64 * 0.5);
-        let mut r = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-        for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-            let local = crate::math::Vec3::new((sx * hw) as f32, (sy * hh) as f32, 0.0);
-            let p = xf.translation + (xf.rotation * (xf.scale * local)).as_dvec3();
-            r = [r[0].min(p.x), r[1].min(p.y), r[2].max(p.x), r[3].max(p.y)];
+        let Some((room, section)) = room else { continue };
+        let r = world_rect(world, e, *cols as f64 * *tile as f64 * 0.5, *rows as f64 * *tile as f64 * 0.5);
+        let e = out.entry(room.index()).or_insert(Room { rect: r, section });
+        let o = &mut e.rect;
+        *o = [o[0].min(r[0]), o[1].min(r[1]), o[2].max(r[2]), o[3].max(r[3])];
+    }
+    for (e, cr) in world.query::<CameraRoom>() {
+        if cr.from_tiles() || crate::matter::is_disabled(world, e) || !(tag.is_empty() || tagged(e)) {
+            continue;
         }
-        let e = out.entry(room.index()).or_insert(r);
-        *e = [e[0].min(r[0]), e[1].min(r[1]), e[2].max(r[2]), e[3].max(r[3])];
+        let r = world_rect(world, e, cr.size[0] as f64 * 0.5, cr.size[1] as f64 * 0.5);
+        out.insert(e.index(), Room { rect: r, section: cr.section.clone() });
     }
     out.into_values().collect()
+}
+
+/// The world-space bounds of a `2hw` by `2hh` rectangle centred on node `e`.
+fn world_rect(world: &crate::ecs::World, e: crate::ecs::Entity, hw: f64, hh: f64) -> [f64; 4] {
+    let xf = crate::matter::world_transform(world, e);
+    let mut r = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let local = crate::math::Vec3::new((sx * hw) as f32, (sy * hh) as f32, 0.0);
+        let p = xf.translation + (xf.rotation * (xf.scale * local)).as_dvec3();
+        r = [r[0].min(p.x), r[1].min(p.y), r[2].max(p.x), r[3].max(p.y)];
+    }
+    r
 }
 
 #[cfg(test)]
@@ -602,7 +991,7 @@ mod tests {
     fn the_camera_keeps_to_the_room_the_target_is_in() {
         let mut c = Camera2D { smoothing: 0.2, ..Default::default() };
         c.view_half = DVec2::new(4.0, 2.0);
-        c.rooms = vec![[0.0, 0.0, 20.0, 10.0], [20.0, 0.0, 40.0, 10.0]];
+        c.rooms = vec![Room::plain([0.0, 0.0, 20.0, 10.0]), Room::plain([20.0, 0.0, 40.0, 10.0])];
         c.step(at(10.0, 5.0), None, 0.016, 0.0);
         for _ in 0..120 {
             c.step(at(10.0, 5.0), Some(at(19.0, 5.0)), 1.0 / 60.0, 0.0);
@@ -1086,5 +1475,257 @@ mod tests {
         world.get_mut::<Camera2D>(e).unwrap().art_pixels = 0.0;
         step_all_screen(&mut world, 1.0 / 60.0, 0.0, Some(16.0 / 9.0), Some(240.0));
         assert_eq!(height(&world), 11.0);
+    }
+
+    // ---- sections, rect rooms and transitions ----
+
+    fn ortho_cam(world: &mut crate::ecs::World, x: f64, y: f64, height: f32) -> crate::ecs::Entity {
+        let cam = world.spawn();
+        let mut t = crate::transform::Transform::default();
+        t.translation.x = x;
+        t.translation.y = y;
+        world.insert(cam, t);
+        world.insert(
+            cam,
+            crate::matter::Matter::Camera {
+                fov_y: 1.0,
+                active: true,
+                target: String::new(),
+                cull_mask: u32::MAX,
+                target_w: 0,
+                target_h: 0,
+                target_hz: 0.0,
+                ortho: true,
+                ortho_height: height,
+                stack: Vec::new(),
+                draws: crate::CameraDraws::default(),
+                post_after: false,
+                near: 0.05,
+                far: 300_000.0,
+            },
+        );
+        cam
+    }
+
+    fn named(world: &mut crate::ecs::World, name: &str, x: f64, y: f64) -> crate::ecs::Entity {
+        let e = world.spawn();
+        let mut t = crate::transform::Transform::default();
+        t.translation.x = x;
+        t.translation.y = y;
+        world.insert(e, t);
+        world.insert(e, crate::matter::Name(name.into()));
+        e
+    }
+
+    fn rect_room(world: &mut crate::ecs::World, cx: f64, cy: f64, w: f32, h: f32, section: &str) -> crate::ecs::Entity {
+        let e = world.spawn();
+        let mut t = crate::transform::Transform::default();
+        t.translation.x = cx;
+        t.translation.y = cy;
+        world.insert(e, t);
+        world.insert(e, CameraRoom { size: [w, h], section: section.into() });
+        e
+    }
+
+    fn view_inside(rects: &[[f64; 4]], c: DVec2, half: DVec2) -> bool {
+        let eps = 1e-6;
+        (0..=10).all(|i| {
+            (0..=10).all(|j| {
+                let p = DVec2::new(c.x - half.x + 2.0 * half.x * i as f64 / 10.0, c.y - half.y + 2.0 * half.y * j as f64 / 10.0);
+                rects.iter().any(|r| p.x >= r[0] - eps && p.x <= r[2] + eps && p.y >= r[1] - eps && p.y <= r[3] + eps)
+            })
+        })
+    }
+
+    /// The acceptance case end to end: two rect rooms on plain nodes, no
+    /// tilemap anywhere, make one L-shaped section. A smoothed camera chasing a
+    /// target along the floor and up the shaft never shows outside the L — not
+    /// even crossing the corner, where a straight-line glide would cut across
+    /// the empty quarter.
+    #[test]
+    fn a_rect_room_l_section_never_shows_outside_its_union() {
+        let mut world = crate::ecs::World::default();
+        // Floor 40×10 from (0,0); shaft 10×30 above its left end.
+        rect_room(&mut world, 20.0, 5.0, 40.0, 10.0, "keep");
+        rect_room(&mut world, 5.0, 25.0, 10.0, 30.0, "keep");
+        let union = [[0.0, 0.0, 40.0, 10.0], [0.0, 10.0, 10.0, 40.0]];
+        let player = named(&mut world, "P", 35.0, 2.0);
+        let cam = ortho_cam(&mut world, 35.0, 5.0, 6.0);
+        world.insert(cam, Camera2D { follow: "P".into(), smoothing: 0.3, ..Default::default() });
+        let aspect = 8.0 / 6.0; // a view 8 wide and 6 tall
+        let half = DVec2::new(4.0, 3.0);
+        // The player walks left along the floor, then straight up the shaft —
+        // fast, so the smoothed camera lags round the bend.
+        let mut path = Vec::new();
+        for i in 0..=60 {
+            path.push(DVec2::new(35.0 - 30.0 * i as f64 / 60.0, 2.0));
+        }
+        for i in 0..=60 {
+            path.push(DVec2::new(5.0, 2.0 + 36.0 * i as f64 / 60.0));
+        }
+        for _ in 0..120 {
+            path.push(DVec2::new(5.0, 38.0));
+        }
+        for p in path {
+            world.get_mut::<crate::transform::Transform>(player).unwrap().translation = crate::math::DVec3::new(p.x, p.y, 0.0);
+            step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(aspect));
+            let t = world.get::<crate::transform::Transform>(cam).unwrap().translation;
+            assert!(view_inside(&union, DVec2::new(t.x, t.y), half), "the view left the L at {t:?} chasing {p:?}");
+        }
+        let t = world.get::<crate::transform::Transform>(cam).unwrap().translation;
+        assert!((t.x - 5.0).abs() < 0.01 && (t.y - 37.0).abs() < 0.05, "up the shaft, the camera went up it: {t:?}");
+        assert_eq!(world.get::<Camera2D>(cam).unwrap().section.as_deref(), Some("keep"));
+        assert!(world.get::<Camera2D>(cam).unwrap().run.is_none(), "one section: no transition ever played");
+    }
+
+    /// A room needs no tilemap: a rect room on a plain node is a room, with no
+    /// tag on the camera, and its rectangle follows the node's scale.
+    #[test]
+    fn a_rect_room_node_works_with_no_tilemap() {
+        let mut world = crate::ecs::World::default();
+        let r = rect_room(&mut world, 10.0, 0.0, 20.0, 10.0, "");
+        world.get_mut::<crate::transform::Transform>(r).unwrap().scale = crate::math::Vec3::new(2.0, 1.0, 1.0);
+        assert_eq!(rooms_for(&world, ""), vec![Room::plain([-10.0, -5.0, 30.0, 5.0])]);
+        // A camera with a room tag keeps to rooms carrying it only.
+        assert!(rooms_for(&world, "level").is_empty());
+        world.insert(r, crate::matter::Tags(vec!["level".into()]));
+        assert_eq!(rooms_for(&world, "level").len(), 1);
+        // And a zero-size room on a tagged tilemap node names its section.
+        let tiles = world.spawn();
+        world.insert(tiles, crate::transform::Transform::IDENTITY);
+        world.insert(tiles, crate::matter::Matter::Tilemap { cols: 4, rows: 2, tile: 1.0, data: vec![], tileset: String::new() });
+        world.insert(tiles, CameraRoom { size: [0.0, 0.0], section: "caves".into() });
+        let got = rooms_for(&world, "");
+        assert!(got.contains(&Room { rect: [-2.0, -1.0, 2.0, 1.0], section: "caves".into() }), "{got:?}");
+        // End to end: the camera keeps its view inside the rect room.
+        let mut world = crate::ecs::World::default();
+        rect_room(&mut world, 10.0, 0.0, 20.0, 10.0, "");
+        named(&mut world, "P", 19.0, 0.0);
+        let cam = ortho_cam(&mut world, 10.0, 0.0, 6.0);
+        world.insert(cam, Camera2D { follow: "P".into(), smoothing: 0.0, ..Default::default() });
+        step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(8.0 / 6.0));
+        step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(8.0 / 6.0));
+        let x = world.get::<crate::transform::Transform>(cam).unwrap().translation.x;
+        assert!((x - 16.0).abs() < 1e-5, "the view's right edge stops at the room's: {x}");
+    }
+
+    /// Two sections, A then B to its right. Walking across plays the camera's
+    /// transition: by default a glide that eases over in its time, following
+    /// the target as it goes.
+    #[test]
+    fn crossing_to_another_section_glides_by_default() {
+        let mut c = Camera2D { smoothing: 0.0, view_half: DVec2::new(4.0, 3.0), ..Default::default() };
+        c.rooms = vec![
+            Room { rect: [0.0, 0.0, 20.0, 10.0], section: "a".into() },
+            Room { rect: [20.0, 0.0, 40.0, 10.0], section: "b".into() },
+        ];
+        c.step(at(16.0, 5.0), Some(at(19.0, 5.0)), 1.0 / 60.0, 0.0);
+        assert_eq!(c.pos.x, 16.0);
+        c.step(at(16.0, 5.0), Some(at(21.0, 5.0)), 1.0 / 60.0, 0.0);
+        let run = c.run.clone().expect("crossing plays a transition");
+        assert_eq!(run.style, TransitionStyle::Glide);
+        assert!(c.pos.x > 16.0 && c.pos.x < 17.0, "a glide starts slowly: {}", c.pos.x);
+        // Half way through its half second it is half way across.
+        for _ in 0..14 {
+            c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 1.0 / 60.0, 0.0);
+        }
+        assert!((c.pos.x - 20.0).abs() < 0.3, "half way at half time: {}", c.pos.x);
+        for _ in 0..20 {
+            c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 1.0 / 60.0, 0.0);
+        }
+        assert!(c.run.is_none(), "over after its time");
+        assert_eq!(c.pos.x, 24.0, "in B, the view's left edge on B's");
+    }
+
+    /// A rule for the pair: a cover fills the screen while the old view holds
+    /// still, the camera jumps while covered, and the colour clears.
+    #[test]
+    fn a_cover_between_two_sections_jumps_while_the_screen_is_covered() {
+        let mut c = Camera2D { smoothing: 0.0, view_half: DVec2::new(4.0, 3.0), ..Default::default() };
+        c.transition_rules.push(TransitionRule { a: "a".into(), b: "b".into(), style: TransitionStyle::Cover, seconds: 0.4 });
+        c.rooms = vec![
+            Room { rect: [0.0, 0.0, 20.0, 10.0], section: "a".into() },
+            Room { rect: [20.0, 0.0, 40.0, 10.0], section: "b".into() },
+        ];
+        c.step(at(16.0, 5.0), Some(at(19.0, 5.0)), 0.1, 0.0);
+        assert!(c.cover().is_none());
+        c.step(at(16.0, 5.0), Some(at(21.0, 5.0)), 0.1, 0.0);
+        assert_eq!(c.pos.x, 16.0, "the old view holds while the screen fills");
+        let a = c.cover().expect("covering")[3];
+        assert!((a - 0.5).abs() < 1e-6, "half filled after half the fill: {a}");
+        c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 0.1, 0.0);
+        assert_eq!(c.pos.x, 16.0);
+        assert_eq!(c.cover().unwrap()[3], 1.0, "fully covered");
+        c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 0.1, 0.0);
+        assert_eq!(c.pos.x, 24.0, "the jump, under the cover");
+        c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 0.1, 0.0);
+        assert!((c.cover().unwrap()[3] - 0.5).abs() < 1e-6, "clearing");
+        c.step(at(0.0, 0.0), Some(at(21.0, 5.0)), 0.1, 0.0);
+        assert!(c.cover().is_none() && c.run.is_none(), "cleared and over");
+        // Back the other way the same rule applies.
+        c.step(at(0.0, 0.0), Some(at(19.0, 5.0)), 0.1, 0.0);
+        assert_eq!(c.run.as_ref().map(|r| r.style), Some(TransitionStyle::Cover));
+    }
+
+    /// A door's transition from a script: the callback is handed over at full
+    /// cover, the camera holds for the frame that runs it, and only then jumps
+    /// to wherever the callback put the target.
+    #[test]
+    fn a_door_runs_its_callback_under_the_cover() {
+        let mut c = Camera2D { smoothing: 0.0, view_half: DVec2::new(4.0, 3.0), ..Default::default() };
+        c.step(at(0.0, 0.0), Some(at(0.0, 0.0)), 0.1, 0.0);
+        c.begin_transition(TransitionStyle::Cover, Some(0.2), Some([1.0, 1.0, 1.0, 1.0]), Some(7));
+        c.step(at(0.0, 0.0), Some(at(0.0, 0.0)), 0.1, 0.0);
+        assert!(c.due.is_empty(), "not yet: the screen is still filling");
+        c.step(at(0.0, 0.0), Some(at(0.0, 0.0)), 0.1, 0.0);
+        assert_eq!(c.due, vec![7], "covered: the door's function runs now");
+        assert_eq!(c.cover().unwrap(), [1.0, 1.0, 1.0, 1.0], "in the colour the script asked for");
+        c.due.clear();
+        // The callback moved the player to (50, 0).
+        c.step(at(0.0, 0.0), Some(at(50.0, 0.0)), 0.1, 0.0);
+        assert_eq!(c.pos.x, 50.0, "jumped to the player after the callback");
+        assert!(c.transitioning());
+        c.step(at(0.0, 0.0), Some(at(50.0, 0.0)), 0.1, 0.0);
+        assert!(!c.transitioning());
+        // A glide door runs its callback first and glides from the old view.
+        c.begin_transition(TransitionStyle::Glide, Some(0.2), None, Some(8));
+        c.step(at(0.0, 0.0), Some(at(50.0, 0.0)), 0.1, 0.0);
+        assert_eq!((c.due.clone(), c.pos.x), (vec![8], 50.0), "callback first, camera held");
+        c.step(at(0.0, 0.0), Some(at(70.0, 0.0)), 0.1, 0.0);
+        assert!(c.pos.x > 50.0 && c.pos.x < 70.0, "gliding: {}", c.pos.x);
+        // Replacing a transition before its callback ran still runs it.
+        c.due.clear();
+        c.begin_transition(TransitionStyle::Cover, Some(1.0), None, Some(9));
+        c.begin_transition(TransitionStyle::Cut, None, None, None);
+        assert_eq!(c.due, vec![9]);
+    }
+
+    /// Auto-zoom, through the height: a view wider than a shaft closes in to
+    /// fit it, and hands the authored height back once the target is out.
+    #[test]
+    fn auto_zoom_closes_in_to_fit_and_gives_the_height_back() {
+        let mut world = crate::ecs::World::default();
+        rect_room(&mut world, 20.0, 5.0, 40.0, 10.0, "keep");
+        rect_room(&mut world, 5.0, 25.0, 10.0, 30.0, "keep");
+        let player = named(&mut world, "P", 30.0, 5.0);
+        let cam = ortho_cam(&mut world, 30.0, 5.0, 9.0);
+        world.insert(cam, Camera2D { follow: "P".into(), smoothing: 0.0, auto_zoom: true, ..Default::default() });
+        let height = |w: &crate::ecs::World| match w.get::<crate::matter::Matter>(cam) {
+            Some(crate::matter::Matter::Camera { ortho_height, .. }) => *ortho_height,
+            _ => unreachable!(),
+        };
+        let aspect = 16.0 / 9.0; // 16 wide: too wide for the 10-wide shaft
+        step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(aspect));
+        assert_eq!(height(&world), 9.0, "on the floor the view fits");
+        world.get_mut::<crate::transform::Transform>(player).unwrap().translation = crate::math::DVec3::new(5.0, 30.0, 0.0);
+        for _ in 0..3 {
+            step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(aspect));
+        }
+        assert!((height(&world) - 9.0 * 10.0 / 16.0).abs() < 1e-4, "closed in to the shaft's width: {}", height(&world));
+        world.get_mut::<crate::transform::Transform>(player).unwrap().translation = crate::math::DVec3::new(30.0, 5.0, 0.0);
+        for _ in 0..3 {
+            step_all_view(&mut world, 1.0 / 60.0, 0.0, Some(aspect));
+        }
+        assert_eq!(height(&world), 9.0, "never past the authored height");
     }
 }

@@ -472,6 +472,55 @@ impl Editor {
         out
     }
 
+    /// Give this frame's `camera.transition` calls to the active camera. With
+    /// no orthographic camera to play them on, a call's function still runs:
+    /// a door must open whatever the camera is.
+    pub(crate) fn hand_camera_transitions(&mut self) {
+        let reqs = self.script_host.take_camera_transitions();
+        if reqs.is_empty() {
+            return;
+        }
+        let cam = floptle_core::active_camera(&self.world)
+            .filter(|e| floptle_core::camera2d::is_ortho_camera(&self.world, *e));
+        for r in reqs {
+            match cam {
+                Some(e) => {
+                    let mut c = self.world.get::<floptle_core::camera2d::Camera2D>(e).cloned().unwrap_or_default();
+                    c.begin_transition(r.style, r.seconds, r.color, r.callback);
+                    self.world.insert(e, c);
+                }
+                None => self.script_host.camera_transition_due(r.callback),
+            }
+        }
+    }
+
+    /// Hand the host every transition function whose moment came this frame,
+    /// and tell `camera.transitioning()` whether the active camera is in one.
+    pub(crate) fn collect_camera_callbacks(&mut self) {
+        let cams: Vec<floptle_core::Entity> = self
+            .world
+            .query::<floptle_core::camera2d::Camera2D>()
+            .filter(|(_, c)| !c.due.is_empty())
+            .map(|(e, _)| e)
+            .collect();
+        for e in cams {
+            if let Some(c) = self.world.get_mut::<floptle_core::camera2d::Camera2D>(e) {
+                let due = std::mem::take(&mut c.due);
+                self.script_host.camera_transition_due(due);
+            }
+        }
+        let on = floptle_core::active_camera(&self.world)
+            .and_then(|e| self.world.get::<floptle_core::camera2d::Camera2D>(e))
+            .is_some_and(|c| c.transitioning());
+        self.script_host.set_camera_transitioning(on);
+    }
+
+    /// The colour a camera transition lays over the screen this frame.
+    pub(crate) fn camera_cover(&self) -> Option<[f32; 4]> {
+        let e = floptle_core::active_camera(&self.world)?;
+        self.world.get::<floptle_core::camera2d::Camera2D>(e)?.cover()
+    }
+
     /// How much of the screen a scene fade covers this frame, 0 to 1, and its
     /// colour.
     pub(crate) fn scene_fade_cover(&self) -> Option<[f32; 4]> {
@@ -1941,7 +1990,9 @@ impl Editor {
             self.gpu.as_ref().map(|g| g.config.height as f32)
         };
         self.timed_wait("cameras2d", |ed| {
-            floptle_core::camera2d::step_all_screen(&mut ed.world, sdt, ed.play_t as f64, Some(aspect), screen_px)
+            ed.hand_camera_transitions();
+            floptle_core::camera2d::step_all_screen(&mut ed.world, sdt, ed.play_t as f64, Some(aspect), screen_px);
+            ed.collect_camera_callbacks();
         });
         // Particles tick last: emitter node transforms are final for the frame
         // (scripts → animation → physics → attachments → particles). Apply any
@@ -2302,6 +2353,118 @@ mod scene_fade_tests {
         ed.play_step(0.25, true);
         assert!(ed.scene_fade_cover().is_none(), "the fade is over");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod camera_transition_tests {
+    use floptle_core::math::DVec3;
+    use floptle_core::transform::Transform;
+    use floptle_core::{Matter, Name, ScriptInst, Scripts};
+
+    /// A door, through the real frame loop: `camera.transition("cover", fn)`
+    /// fills the screen, runs `fn` (which moves the player) only once it is
+    /// covered, and the 2D camera jumps to the player under the cover — never
+    /// in view. `camera.transitioning()` reads true the whole time.
+    #[test]
+    fn a_door_moves_the_player_under_a_cover() {
+        let dir = std::env::temp_dir().join(format!("floptle-cam-door-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        floptle_vfs::create_dir_all(dir.join("scripts")).unwrap();
+        floptle_vfs::write(
+            dir.join("scripts/door.lua"),
+            "local done = false
+function update(node, dt)
+  print(\"EV transitioning \" .. tostring(camera.transitioning()))
+  if done then return end
+  done = true
+  camera.transition(\"cover\", function()
+    find(\"Player\").x = 100
+    print(\"EV moved\")
+  end, { seconds = 0.2, color = {1, 0, 0} })
+end
+",
+        )
+        .unwrap();
+        let mut ed = crate::Editor { project_root: dir.clone(), ..Default::default() };
+        let player = ed.world.spawn();
+        ed.world.insert(player, Transform::IDENTITY);
+        ed.world.insert(player, Name("Player".into()));
+        ed.world.insert(player, Matter::Empty);
+        ed.world.insert(
+            player,
+            Scripts(vec![ScriptInst {
+                kind: "door".into(),
+                enabled: true,
+                params: Default::default(),
+                refs: Vec::new(),
+                strs: Vec::new(),
+                pinned_bools: None,
+            }]),
+        );
+        let cam = ed.world.spawn();
+        ed.world.insert(cam, Transform { translation: DVec3::new(0.0, 0.0, 10.0), ..Transform::IDENTITY });
+        ed.world.insert(
+            cam,
+            Matter::Camera {
+                fov_y: 1.0,
+                active: true,
+                target: String::new(),
+                cull_mask: u32::MAX,
+                target_w: 0,
+                target_h: 0,
+                target_hz: 0.0,
+                ortho: true,
+                ortho_height: 10.0,
+                stack: Vec::new(),
+                draws: floptle_core::CameraDraws::default(),
+                post_after: false,
+                near: 0.05,
+                far: 300_000.0,
+            },
+        );
+        ed.world.insert(
+            cam,
+            floptle_core::camera2d::Camera2D { follow: "Player".into(), smoothing: 0.0, ..Default::default() },
+        );
+        ed.toggle_play();
+        assert!(ed.playing);
+        let cam_x = |ed: &crate::Editor| ed.world.get::<Transform>(cam).unwrap().translation.x;
+        let player_x = |ed: &crate::Editor| ed.world.get::<Transform>(player).unwrap().translation.x;
+        let mut seen_cover = false;
+        let mut moved_at = None;
+        for frame in 0..30 {
+            ed.play_step(0.05, true);
+            ed.drain_script_logs();
+            assert!(ed.script_host.errors().is_empty(), "{:?}", ed.script_host.errors());
+            let cover = ed.camera_cover();
+            if player_x(&ed) > 50.0 && moved_at.is_none() {
+                moved_at = Some(frame);
+                let c = cover.expect("the player moved while the screen was covered");
+                assert_eq!(c, [1.0, 0.0, 0.0, 1.0], "fully covered, in the colour asked for");
+            }
+            if cam_x(&ed) > 50.0 {
+                let c = cover.map_or(0.0, |c| c[3]);
+                assert!(seen_cover && c > 0.99, "the camera jumped where it could be seen (cover {c})");
+                break;
+            }
+            seen_cover |= cover.is_some();
+            assert!(cam_x(&ed).abs() < 1e-9, "the camera held still until the jump: {}", cam_x(&ed));
+        }
+        ed.drain_script_logs();
+        assert!(moved_at.is_some(), "the door's function never ran: {:?}", ed.console.entries.iter().map(|e| e.msg.clone()).collect::<Vec<_>>());
+        assert!((cam_x(&ed) - 100.0).abs() < 1e-9, "the camera ended on the player: {}", cam_x(&ed));
+        for _ in 0..10 {
+            ed.play_step(0.05, true);
+        }
+        assert!(ed.camera_cover().is_none(), "the cover cleared");
+        ed.drain_script_logs();
+        let ev: Vec<String> =
+            ed.console.entries.iter().filter_map(|e| e.msg.strip_prefix("EV ").map(str::to_string)).collect();
+        assert_eq!(ev.iter().filter(|e| *e == "moved").count(), 1, "{ev:?}");
+        assert!(ev.iter().any(|e| e == "transitioning true"), "{ev:?}");
+        assert_eq!(ev.last().map(String::as_str), Some("transitioning false"), "{ev:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

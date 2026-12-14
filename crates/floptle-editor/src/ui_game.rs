@@ -774,11 +774,25 @@ impl Editor {
         // World-space layers render in the scene, not as an overlay.
         let (layers, ents) = self.ui_layer_trees(|l| !l.is_world());
         let fade = self.scene_fade_cover();
-        if layers.is_empty() && self.script_rects.is_empty() && self.script_texts.is_empty() && fade.is_none() {
+        let cover = if self.playing { self.camera_cover() } else { None };
+        if layers.is_empty()
+            && self.script_rects.is_empty()
+            && self.script_texts.is_empty()
+            && fade.is_none()
+            && cover.is_none()
+        {
             return Vec::new();
         }
         let Some(uir) = self.ui_render.as_ref() else { return Vec::new() };
         let mut out = Vec::new();
+        // A camera transition's cover goes over the world and under the HUD:
+        // it hides the jump between two views, and a health bar that blinks
+        // out on every door is not part of that.
+        if let Some(c) = cover {
+            let mut dl = floptle_ui::DrawList::default();
+            dl.quads.push(floptle_ui::Quad { rect: [0.0, 0.0, viewport[0], viewport[1]], color: c, ..Default::default() });
+            out.push((dl, 1.0));
+        }
         let mut textures: Vec<String> = Vec::new();
         for (_, layer, roots) in &layers {
             let scale = layer.scale_for_global(viewport, self.script_host.ui_scale());

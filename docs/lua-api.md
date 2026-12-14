@@ -33,7 +33,7 @@ each group, and meant to be searched.
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
 - [weather — wind](#weather--wind) — 10
 - [scatter — instanced props](#scatter--instanced-props) — 13
-- [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 38
+- [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 41
 - [vessels — assembly.*](#vessels--assembly) — 17
 - [the camera & the screen](#the-camera--the-screen) — 9
 - [physics controls — pause & step](#physics-controls--pause--step) — 5
@@ -3570,9 +3570,25 @@ EMPTY_TILE — the tilemap cell value that leaves a square empty (u32::MAX, 4294
 
 b:draw(x, y [, z] [, scale] [, rot] [, cell] [, r, g, b, a]) — draw one sprite THIS FRAME, positioned in the batch node's local space. Immediate mode, exactly like draw.* : what you draw this frame is what shows, and next frame starts empty — there is no pool to grow and no clear() to forget. `scale` is one number, or a vec2 for squash-and-stretch: b:draw(x, y, 0, vec2(1.4, 0.6)). The tint is the thing a shared Material could never give one sprite: flash one enemy red without blinking it off.
 
+### `camera.transition`
+
+camera.transition(style, fn, opts) — play a transition on the active 2D camera: what a door calls. style is "glide" (ease across), "cut" (jump), "cover" (fill the screen with the colour, jump while covered, clear), "move" (pan at a steady speed) or "reveal" (jump under the colour and clear it). fn runs when the screen allows — under a full cover for "cover", at once otherwise — and the camera holds still for the frame it runs in, so a player moved inside it is followed over in that style:
+
+camera.transition("cover", function() player:setPosition(40, 3, 0) end)
+
+opts: seconds, color ({r, g, b[, a]}). With no orthographic camera active the function still runs.
+
+### `camera.transitioning`
+
+camera.transitioning() → bool — true while the active 2D camera is playing a transition, from a door or from crossing between sections. Hold the player still while it is.
+
 ### `node:setCamera2D`
 
-node:setCamera2D{follow="Player", smoothing=0.12, deadZoneX=1.5, deadZoneY=0.75, limits=true, minX=0, minY=0, maxX=200, maxY=40, pixelSnap=32, lookAheadX=3, roomTag="room"} — how this ORTHOGRAPHIC camera follows. Every key is optional and keeps what the node had, per axis; off=true removes the behaviour. The order is dead zone, then smoothing, then limits: the camera does not move until the target leaves the box, closes the rest exponentially (smoothing is SECONDS to cover about two thirds of the gap, the same at 30fps and 144), then clamps inside the rectangle so it never shows outside the level. Setting `follow` to a DIFFERENT node restarts the follow where the camera is, so handing the camera to a second character does not send it travelling between them; follow="" stops following and keeps the limits, and with no target the camera's position is left to whatever else is moving it. `pixelSnap` is pixels per world unit and lands the DRAWN camera on a whole pixel of that grid — the same number a Sprite's `ppu` uses, and what camera.pixelsPerUnit() answers; 0 turns it off. Without it a camera that stops between two pixels resamples every sprite by a fraction of one and pixel art shimmers along its edges while nothing is moving; the follow keeps its sub-pixel place, so the camera can still creep slower than a pixel a frame. `lookAheadX`/`lookAheadY` lead the target by that many world units the way it last moved, and keep the lead while it stands still. `roomTag` names a tag: every node carrying it is a room, the area of the tile layers it is or holds, and the camera keeps its view inside the room the target is in, gliding to the next as the target crosses over (imported Tiled and LDtk levels are tagged "level"). `artPixels` is your art's pixels per world unit: the camera's height is held at the nearest value where each art pixel covers a whole number of screen pixels, and the pixel snap is set to match; 0 is off. It does nothing on anything that is not an orthographic camera.
+node:setCamera2D{follow="Player", smoothing=0.12, deadZoneX=1.5, deadZoneY=0.75, limits=true, minX=0, minY=0, maxX=200, maxY=40, pixelSnap=32, lookAheadX=3, roomTag="room"} — how this ORTHOGRAPHIC camera follows. Every key is optional and keeps what the node had, per axis; off=true removes the behaviour. The order is dead zone, then smoothing, then limits: the camera does not move until the target leaves the box, closes the rest exponentially (smoothing is SECONDS to cover about two thirds of the gap, the same at 30fps and 144), then clamps inside the rectangle so it never shows outside the level. Setting `follow` to a DIFFERENT node restarts the follow where the camera is, so handing the camera to a second character does not send it travelling between them; follow="" stops following and keeps the limits, and with no target the camera's position is left to whatever else is moving it. `pixelSnap` is pixels per world unit and lands the DRAWN camera on a whole pixel of that grid — the same number a Sprite's `ppu` uses, and what camera.pixelsPerUnit() answers; 0 turns it off. Without it a camera that stops between two pixels resamples every sprite by a fraction of one and pixel art shimmers along its edges while nothing is moving; the follow keeps its sub-pixel place, so the camera can still creep slower than a pixel a frame. `lookAheadX`/`lookAheadY` lead the target by that many world units the way it last moved, and keep the lead while it stands still. `roomTag` names a tag: every node carrying it is a room, the area of the tile layers it is or holds, and the camera keeps its view inside the room the target is in, gliding to the next as the target crosses over (imported Tiled and LDtk levels are tagged "level"). `artPixels` is your art's pixels per world unit: the camera's height is held at the nearest value where each art pixel covers a whole number of screen pixels, and the pixel snap is set to match; 0 is off. Sections: `autoZoom` zooms in (never out past the authored height) when the view is too big for the part of a section the target is in; `transition` ("glide", "cut", "cover", "move", "reveal"), `transitionTime` and `transitionColor` say how the camera crosses between sections, and `transitionRules = { {a="town", b="caves", style="cover"} }` sets it for particular pairs (either direction, "*" for any). It does nothing on anything that is not an orthographic camera.
+
+### `node:setCameraRoom`
+
+node:setCameraRoom{width=20, height=11.25, section="caves"} — make this node a room for 2D cameras: a rectangle the view stays inside, for a level with no tilemap. Centred on the node and scaled with it; width and height 0 take the area of the tile layers the node is or holds. Rooms with the same section are one camera space: the view may go anywhere in their union, never outside it, and crossing into another section plays the camera's transition. A camera with no roomTag keeps to every room; one with a roomTag keeps to rooms carrying it. off=true removes the room.
 
 ### `node:setParallax`
 

@@ -20,6 +20,7 @@
 
 pub mod access;
 pub mod camera2d;
+pub mod camera_rooms;
 pub mod cloud_layer;
 pub mod ecs;
 pub mod gpu;

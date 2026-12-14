@@ -121,7 +121,8 @@
 ---@field getsorting fun(self: Node): table Short alias of sorting.
 ---@field getSorting fun(self: Node): table Short alias of sorting.
 ---@field setParallax fun(self: Node, t: table) How much of the camera's movement this layer KEEPS, per axis: x and y. 1 moves with the world (the default), 0 pins it to the camera as if infinitely far away.
----@field setCamera2D fun(self: Node, t: table) How this ORTHOGRAPHIC camera follows. Keys (all optional, each per axis): follow, smoothing, deadZoneX, deadZoneY, limits, minX, minY, maxX, maxY, pixelSnap, lookAheadX, lookAheadY, roomTag, off. pixelSnap is pixels per world unit and lands the DRAWN camera on a whole pixel of that grid (0 = off), which is what stops pixel art shimmering when the camera stops between two. Dead zone, then smoothing, then limits. Does nothing on anything that is not an orthographic camera. `artPixels` (the art's pixels per unit) holds the zoom pixel-perfect.
+---@field setCamera2D fun(self: Node, t: table) How this ORTHOGRAPHIC camera follows. Keys (all optional, each per axis): follow, smoothing, deadZoneX, deadZoneY, limits, minX, minY, maxX, maxY, pixelSnap, lookAheadX, lookAheadY, roomTag, off. pixelSnap is pixels per world unit and lands the DRAWN camera on a whole pixel of that grid (0 = off), which is what stops pixel art shimmering when the camera stops between two. Dead zone, then smoothing, then limits. Does nothing on anything that is not an orthographic camera. `artPixels` (the art's pixels per unit) holds the zoom pixel-perfect. Sections: `autoZoom` zooms in when the view is too big for the part of a section the target is in; `transition` ("glide"|"cut"|"cover"|"move"|"reveal"), `transitionTime` (seconds) and `transitionColor` ({r, g, b[, a]}) say how the camera crosses between sections; `transitionRules` is a list of { a =, b =, style =, seconds = } for particular pairs (either way round, `*` for any).
+---@field setCameraRoom fun(self: Node, t: table) Make this node a room for 2D cameras: a rectangle the view stays inside. Keys (all optional): width, height (the node's units, centred on it and scaled with it; 0 x 0 takes the node's tile layers), section (rooms with the same section are one camera space, and the view never shows outside their union), off. A camera with no roomTag keeps to every such room; one with a roomTag keeps to those carrying it.
 ---@field shake fun(self: Node, amount: number, seconds?: number) Shake a 2D camera: amount is a distance in world units, seconds defaults to 0.3, and it fades out. Added to what is DRAWN and never fed back into the follow. Calling it again takes the LOUDER amplitude and the LONGER time, each independently.
 ---@field setLighting2D fun(self: Node, t: table) 2D lighting, from a script. Keys: mode (auto/2d/3d), layers (the sorting layers a light reaches), blocks (auto/on/off, whether a receiver occludes), inner, falloff, shadows, shadowStrength (0 to 1, how much a caster stops), height (above the plane, for normal maps), sun (light from one direction, everywhere).
 ---@field setPointLight fun(self: Node, t: table) Construction API: make this node a light, or retune one. Keys (all optional, each keeping what the node had, INCLUDING its emitter shape): color, intensity, range.
@@ -1426,6 +1427,19 @@ function camera.worldToScreen(x, y, z) end
 ---@param sy number
 ---@return number, number, number, number, number, number
 function camera.screenToRay(sx, sy) end
+---Play a camera transition on the active 2D camera — what a door calls.
+---`style` is "glide", "cut", "cover", "move" or "reveal". `fn` runs
+---when the screen allows: under a full cover for "cover", at once for the
+---rest. Move the player inside it and the camera follows them over in that
+---style. `opts`: `seconds`, `color` ({r, g, b[, a]}, for cover and reveal).
+---@param style string
+---@param fn? fun()
+---@param opts? table
+function camera.transition(style, fn, opts) end
+---True while the active 2D camera is playing a transition — hold the player
+---still while it is.
+---@return boolean
+function camera.transitioning() end
 ---Photograph the world through a camera (the active one when `cam` is left out)
 ---into an encoded PNG or JPEG, answered on a later frame: `fn(bytes, err)`.
 ---`opts`: `w`, `h` (1–4096), `format` ("png"|"jpeg"), `quality` (1–100, JPEG),

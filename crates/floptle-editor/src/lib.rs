@@ -635,6 +635,8 @@ struct EditorCmd {
     set_shadow_2d: Option<(Entity, floptle_core::Cast2D)>,
     /// Add, change or remove a node's 2D camera behaviour. `None` removes it.
     set_camera_2d: Option<(Entity, Option<floptle_core::camera2d::Camera2D>)>,
+    /// Add, change or remove the camera room on a node. `None` removes it.
+    set_camera_room: Option<(Entity, Option<floptle_core::camera_rooms::CameraRoom>)>,
     /// A project layer was renamed in Project Settings: (old, new). The open
     /// scene's nodes follow the rename (per keystroke, so they stay in sync).
     rename_layer: Option<(String, String)>,
@@ -1229,6 +1231,9 @@ struct EditorTabViewer<'a> {
     camera_gizmos: &'a [CameraGizmo],
     light_gizmos: &'a [Vec<(Vec2, Vec2)>],
     volume_gizmos: &'a [Vec<(Vec2, Vec2)>],
+    /// 2D camera rooms (`false`) and where each section lets the camera's
+    /// centre go (`true`).
+    room_gizmos: &'a [(Vec<(Vec2, Vec2)>, bool)],
     /// The selected rigged meshes' skeletons, projected for this frame.
     rig_gizmos: &'a [crate::viz::RigViz],
     /// Baked-GI probes projected to screen: position, baked colour, and whether
@@ -2989,6 +2994,9 @@ struct Editor {
     /// The areas of effect nothing else draws: probe boxes, navmesh bounds,
     /// audio ranges.
     volume_gizmos: Vec<Vec<(Vec2, Vec2)>>,
+    /// 2D camera rooms, and each section's bounds shrunk by half the view:
+    /// `(lines, shrunk)`.
+    room_gizmos: Vec<(Vec<(Vec2, Vec2)>, bool)>,
     /// The projected skeletons of the selected rigged meshes — drawn, and the
     /// thing a viewport click tests against to select a bone.
     rig_gizmos: Vec<crate::viz::RigViz>,

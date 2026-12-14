@@ -442,6 +442,7 @@ mod tests {
             spring_bones: None,
             cloud_layer: None,
             camera_2d: None,
+            camera_room: None,
             joint: None,
             sort_mode: None,
             parallax: None,

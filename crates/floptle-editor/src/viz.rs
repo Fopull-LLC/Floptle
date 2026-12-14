@@ -735,6 +735,26 @@ pub(crate) fn box_lines(
     lines
 }
 
+/// A flat rectangle `[min x, min y, max x, max y]` at depth `z`: four edges.
+/// A rectangle with no width or height (a section too small for the view, on
+/// that axis) is still drawn, as the line the camera is held on.
+pub(crate) fn rect_lines(r: [f64; 4], z: f64, cam_world: DVec3, vp: Mat4, w: f32, h: f32) -> Vec<(Vec2, Vec2)> {
+    let c = [
+        DVec3::new(r[0], r[1], z),
+        DVec3::new(r[2], r[1], z),
+        DVec3::new(r[2], r[3], z),
+        DVec3::new(r[0], r[3], z),
+    ];
+    let p: Vec<Option<Vec2>> = c.iter().map(|q| project(*q, cam_world, vp, w, h)).collect();
+    let mut lines = Vec::new();
+    for i in 0..4 {
+        if let (Some(a), Some(b)) = (p[i], p[(i + 1) % 4]) {
+            lines.push((a, b));
+        }
+    }
+    lines
+}
+
 /// A nav link: the line an agent crosses, with an arrowhead at each end it can
 /// be entered from.
 ///

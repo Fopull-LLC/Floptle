@@ -419,7 +419,7 @@ pub use assembly_api::{AssemblyCmd, AssemblyImpact, AssemblyInfo};
 pub use space_api::{belt_orbits, SpaceBodyInfo, SpaceInfo};
 pub use terrain_api::{ImpostorRule, TerrainWater, TerrainWaterRule, LodAnchor, MAX_PENDING_OPS, PrepareAsk, TERRAIN_EDIT_BUDGET_MS, TerrainCopy, TerrainEdit, TerrainOp, TerrainOpMode, TerrainYield, UnmadeRegion, copy_terrain_files};
 pub use rollback_api::{ScriptState, MAX_STATE_DEPTH};
-pub use view_api::ViewInfo;
+pub use view_api::{CameraTransitionRequest, ViewInfo};
 
 /// Severity of a captured script log line (the engine Console colors by this).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1068,6 +1068,8 @@ pub struct ScriptHost {
     /// This frame's active game camera + viewport (`camera.worldToScreen` reads
     /// it; the editor feeds it every frame). Powers map click-on-line picking.
     view_info: Rc<RefCell<view_api::ViewInfo>>,
+    /// `camera.transition` requests and the functions waiting on them.
+    camera_transitions: Rc<RefCell<view_api::CameraTransitions>>,
     /// A pending `space.warp(m)` request the editor drains + applies.
     warp_request: Rc<RefCell<Option<f64>>>,
     /// A pending `physics.pause(on)` request the editor drains + applies.
@@ -2590,6 +2592,15 @@ pub enum RichSet {
         room_tag: Option<String>,
         /// Pixel-perfect zoom: the art's pixels per unit; `0` is off.
         art_pixels: Option<f32>,
+        /// Zoom in when the view is too big for the part of a section the
+        /// target is in.
+        auto_zoom: Option<bool>,
+        /// The transition between sections, by name.
+        transition: Option<floptle_core::camera_rooms::TransitionStyle>,
+        transition_time: Option<f32>,
+        transition_color: Option<[f32; 4]>,
+        /// Replaces the camera's rules for pairs of sections.
+        transition_rules: Option<Vec<floptle_core::camera_rooms::TransitionRule>>,
         /// `off = true` removes the behaviour entirely.
         off: bool,
     },
@@ -2725,6 +2736,9 @@ pub enum RichSet {
         terrain: Option<bool>,
         fog: Option<bool>,
     },
+    /// `node:setCameraRoom{ width =, height =, section = }` — make this node
+    /// a room for 2D cameras, or retune one. `off = true` removes it.
+    MatterCameraRoom { width: Option<f32>, height: Option<f32>, section: Option<String>, off: bool },
 }
 
 /// What a script can ask about a tilemap node without reaching into the ECS.
@@ -3025,6 +3039,8 @@ pub fn option_keys(call: &str) -> Option<&'static [&'static str]> {
         "node:setSprite" => api::SPRITE_KEYS,
         "node:setParallax" => api::PARALLAX_KEYS,
         "node:setCamera2D" => api::CAMERA_2D_KEYS,
+        "node:setCameraRoom" => api::CAMERA_ROOM_KEYS,
+        "camera.transition" => view_api::TRANSITION_KEYS,
         "node:setLighting2D" => api::LIGHTING_2D_KEYS,
         "node:setPointLight" => api::POINT_LIGHT_KEYS,
         "node:setJoint" => api::JOINT_KEYS,

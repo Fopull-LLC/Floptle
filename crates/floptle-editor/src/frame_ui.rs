@@ -1611,6 +1611,7 @@ impl Editor {
             camera_gizmos: self.camera_gizmos.as_slice(),
             light_gizmos: self.light_gizmos.as_slice(),
             volume_gizmos: self.volume_gizmos.as_slice(),
+            room_gizmos: self.room_gizmos.as_slice(),
             rig_gizmos: self.rig_gizmos.as_slice(),
             gi_probe_dots: self.gi_probe_dots.as_slice(),
             body_gizmos: self.body_gizmos.as_slice(),
