@@ -63,7 +63,7 @@ pub use env::{EnvMap, ENV_H, ENV_W};
 pub use frame::{ORTHO_DEPTH, Projection, RenderCamera};
 pub use gi::GiVolume;
 pub use grid::Grid;
-pub use light2d::{Light2d, Light2dInstance, Light2dUniform};
+pub use light2d::{Casts2d, Light2d, Light2dInstance, Light2dUniform};
 pub use lines::{LineVertex, Lines};
 pub use tris::{TexTriBatch, TexTriVertex, TriVertex, Tris};
 pub use mesh::{

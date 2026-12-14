@@ -441,26 +441,33 @@ pub enum Cast2D {
     Auto,
     Yes,
     No,
+    /// Casts onto everything on other sorting layers, and never onto its own
+    /// layer. For a big painted surface — a room's ground art — whose every
+    /// pixel is its lit face: what is behind it goes dark, and it does not
+    /// shade itself in streaks under a low sun.
+    Others,
 }
 
 impl Cast2D {
-    pub const ALL: [Cast2D; 3] = [Cast2D::Auto, Cast2D::Yes, Cast2D::No];
+    pub const ALL: [Cast2D; 4] = [Cast2D::Auto, Cast2D::Yes, Cast2D::No, Cast2D::Others];
 
     pub fn name(self) -> &'static str {
         match self {
             Cast2D::Auto => "auto",
             Cast2D::Yes => "on",
             Cast2D::No => "off",
+            Cast2D::Others => "others",
         }
     }
 
-    pub const ACCEPTS: &'static [&'static str] = &["auto", "on", "off"];
+    pub const ACCEPTS: &'static [&'static str] = &["auto", "on", "off", "others"];
 
     pub fn parse(s: &str) -> Option<Cast2D> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" | "" => Some(Cast2D::Auto),
             "on" | "yes" | "true" => Some(Cast2D::Yes),
             "off" | "no" | "false" => Some(Cast2D::No),
+            "others" => Some(Cast2D::Others),
             _ => None,
         }
     }
@@ -484,6 +491,7 @@ pub struct Shadow2D(pub Cast2D);
 pub fn resolve_shadow_2d(cast: Cast2D, flat_matter: bool, collidable: bool) -> (bool, &'static str) {
     match cast {
         Cast2D::Yes => (true, "set to cast"),
+        Cast2D::Others => (true, "casts onto other sorting layers, never its own"),
         Cast2D::No => (false, "set not to cast"),
         Cast2D::Auto if flat_matter && collidable => (true, "casts where it is solid"),
         Cast2D::Auto if flat_matter => (false, "not collidable, so nothing to cast from"),

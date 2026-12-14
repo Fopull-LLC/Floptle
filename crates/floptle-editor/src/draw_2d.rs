@@ -188,7 +188,7 @@ pub(crate) fn lit_2d_ranks(
     project: &floptle_scene::ProjectConfigDoc,
     flat_camera: bool,
     reach: u64,
-) -> HashMap<Entity, (u32, bool)> {
+) -> HashMap<Entity, (u32, floptle_render::Casts2d)> {
     if reach == 0 {
         return HashMap::new();
     }
@@ -218,11 +218,15 @@ pub(crate) fn lit_2d_ranks(
 /// collision *is* its light occlusion and the two can never drift apart. The
 /// cover that stops a bullet is the cover that stops the light, from one piece
 /// of data.
-pub(crate) fn casts_2d(world: &floptle_core::World, e: Entity) -> bool {
+pub(crate) fn casts_2d(world: &floptle_core::World, e: Entity) -> floptle_render::Casts2d {
     let cast = world.get::<floptle_core::Shadow2D>(e).map(|s| s.0).unwrap_or_default();
     let flat_matter = matches!(world.get::<Matter>(e), Some(Matter::Tilemap { .. }));
     let collidable = world.get::<floptle_core::Collidable>(e).is_some();
-    floptle_core::resolve_shadow_2d(cast, flat_matter, collidable).0
+    match (floptle_core::resolve_shadow_2d(cast, flat_matter, collidable).0, cast) {
+        (false, _) => floptle_render::Casts2d::No,
+        (true, floptle_core::Cast2D::Others) => floptle_render::Casts2d::OntoOthers,
+        (true, _) => floptle_render::Casts2d::Yes,
+    }
 }
 
 /// How a casting tilemap casts: `(do its tiles cast, the occluder to lay over
@@ -238,16 +242,18 @@ pub(crate) fn tilemap_casting(
     world: &floptle_core::World,
     tilemaps: &HashMap<Entity, crate::sprite2d::TileGpu>,
     e: Entity,
-    casts: bool,
-) -> (bool, Option<floptle_render::MeshId>) {
-    if !casts {
-        return (false, None);
+    casts: floptle_render::Casts2d,
+) -> (floptle_render::Casts2d, Option<floptle_render::MeshId>) {
+    use floptle_render::Casts2d;
+    if !casts.any() {
+        return (Casts2d::No, None);
     }
     match tilemaps.get(&e).and_then(|t| t.occluder) {
-        Some(m) => (false, Some(m)),
+        Some(m) => (Casts2d::No, Some(m)),
         None => {
             let set = world.get::<floptle_core::Shadow2D>(e).map(|s| s.0).unwrap_or_default();
-            (set == floptle_core::Cast2D::Yes, None)
+            let asked = matches!(set, floptle_core::Cast2D::Yes | floptle_core::Cast2D::Others);
+            (if asked { casts } else { Casts2d::No }, None)
         }
     }
 }
@@ -316,13 +322,16 @@ mod lit_2d_tests {
         let mut world = World::default();
         let e = world.spawn();
         let mut maps = HashMap::new();
-        assert_eq!(tilemap_casting(&world, &maps, e, false), (false, None), "not casting at all");
-        assert_eq!(tilemap_casting(&world, &maps, e, true), (false, None), "auto with nothing solid");
+        use floptle_render::Casts2d::{No, OntoOthers, Yes};
+        assert_eq!(tilemap_casting(&world, &maps, e, No), (No, None), "not casting at all");
+        assert_eq!(tilemap_casting(&world, &maps, e, Yes), (No, None), "auto with nothing solid");
         world.insert(e, floptle_core::Shadow2D(floptle_core::Cast2D::Yes));
-        assert_eq!(tilemap_casting(&world, &maps, e, true), (true, None), "set to cast, nothing solid");
+        assert_eq!(tilemap_casting(&world, &maps, e, Yes), (Yes, None), "set to cast, nothing solid");
+        world.insert(e, floptle_core::Shadow2D(floptle_core::Cast2D::Others));
+        assert_eq!(tilemap_casting(&world, &maps, e, OntoOthers), (OntoOthers, None), "others, nothing solid");
         let occ = floptle_render::MeshId(7);
         maps.insert(e, crate::sprite2d::TileGpu::for_test(Some(occ)));
-        assert_eq!(tilemap_casting(&world, &maps, e, true), (false, Some(occ)), "the squares, never the tiles");
+        assert_eq!(tilemap_casting(&world, &maps, e, Yes), (No, Some(occ)), "the squares, never the tiles");
     }
 
     /// **A material applies whole, or it is not the material.**
@@ -455,7 +464,7 @@ mod lit_2d_tests {
 
         let got = lit_2d_ranks(&world, &p, true, reach);
         assert_eq!(got.len(), 1, "a batch the light cannot reach was still filled");
-        assert_eq!(got.get(&ground).copied(), Some((p.sorting_rank("Ground"), false)));
+        assert_eq!(got.get(&ground).copied(), Some((p.sorting_rank("Ground"), floptle_render::Casts2d::No)));
         assert!(!got.contains_key(&chars), "Characters is on no light's mask");
     }
 

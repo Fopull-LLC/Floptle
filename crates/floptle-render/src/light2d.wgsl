@@ -327,7 +327,12 @@ fn falloff_at(i: u32, d: f32) -> f32 {
 ///   turned towards a light is lit and only what is behind it goes dark.
 /// * **It never marches past the light.** The segment ends there, so a caster
 ///   on the far side of a lamp does not shade the near side.
-fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool) -> bool {
+///
+/// `own_rank` is the receiver's sorting layer when it casts `others`, -1 when
+/// not: every caster on that layer is then passed through, the surface's own
+/// body among them, so a big painted surface does not shade itself in streaks
+/// wherever its art has a soft-edged detail line to "leave" through.
+fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_casts: bool, own_rank: i32) -> bool {
     if (steps < 1.0 || L.falloff[i].z <= 0.0) {
         return false;
     }
@@ -344,7 +349,8 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
         // `a` is 1 only where a surface that casts was written. Empty space —
         // the holes a tilemap is mostly made of — never blocks anything,
         // because `fs_fill` discards there rather than writing a clear pixel.
-        let solid = g.a > 0.5 && reaches(i, u32(round(g.r * 63.0)));
+        let r = u32(round(g.r * 63.0));
+        let solid = g.a > 0.25 && reaches(i, r) && i32(r) != own_rank;
         if (!left_self) {
             // Still inside our own body. Everything up to leaving it is ours.
             left_self = !solid;
@@ -391,7 +397,12 @@ fn shade(in: FullOut) -> Delta {
 
     var acc = L.ambient.rgb;
     let n = min(u32(L.count.x), 16u);
-    let self_casts = surf.a > 0.5;
+    let self_casts = surf.a > 0.25;
+    // `shadow_2d: others`, stored as a half: nothing on this layer shades it.
+    var own_rank = -1;
+    if (self_casts && surf.a < 0.75) {
+        own_rank = i32(rank);
+    }
     for (var i = 0u; i < n; i = i + 1u) {
         // A light that does not reach this pixel's sorting layer contributes
         // nothing — this is how a torch passes over a background without
@@ -440,7 +451,7 @@ fn shade(in: FullOut) -> Delta {
         }
         // In shadow: what the light's shadow strength lets through, which is
         // nothing at the default of 1.
-        if (occluded(i, in.clip.xy, light_px, steps, self_casts)) {
+        if (occluded(i, in.clip.xy, light_px, steps, self_casts, own_rank)) {
             x = x * (1.0 - L.falloff[i].z);
             if (x <= 0.0) {
                 continue;

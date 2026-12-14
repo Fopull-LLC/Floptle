@@ -75,14 +75,14 @@ impl Light2dInstance {
     /// and without it the G-buffer draws the whole sheet across the quad. The
     /// only additions are the sorting rank and whether the surface blocks
     /// light, which the raster instance has nowhere to put.
-    pub fn from_raster(raw: &crate::raster::InstanceRaw, rank: u32, casts: bool) -> Self {
+    pub fn from_raster(raw: &crate::raster::InstanceRaw, rank: u32, casts: impl Into<Casts2d>) -> Self {
         Self {
             model: raw.model,
             tint: raw.color,
             // rim.w is the raster pass's packed tiling flags, carried across
             // whole rather than unpacked and repacked — the two passes then
             // cannot disagree about what mode this surface is sampled in.
-            meta: [rank as f32, if casts { 1.0 } else { 0.0 }, raw.rim[3], 0.0],
+            meta: [rank as f32, casts.into().flag(), raw.rim[3], 0.0],
             tile: raw.tile,
         }
     }
@@ -90,7 +90,7 @@ impl Light2dInstance {
     /// Whether this surface blocks light — the flag the shadow march reads back
     /// out of the G-buffer's alpha channel.
     pub fn casts(&self) -> bool {
-        self.meta[1] > 0.5
+        self.meta[1] > 0.25
     }
 
     /// A shape that blocks light and is not drawn: a tilemap's solid squares,
@@ -107,6 +107,43 @@ impl Light2dInstance {
 
     pub fn is_occluder(&self) -> bool {
         self.meta[3] > 0.5
+    }
+}
+
+/// Whether a flat surface blocks 2D light, as the G-buffer stores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Casts2d {
+    /// Light passes.
+    #[default]
+    No,
+    /// Blocks light, its own body's face lit (`shadow_2d: on`).
+    Yes,
+    /// Blocks light for other sorting layers only: no surface on its own layer
+    /// is shaded by it, or by anything else on that layer
+    /// (`shadow_2d: others`).
+    OntoOthers,
+}
+
+impl Casts2d {
+    /// The G-buffer's surface alpha: 0 passes, 1 casts, a half casts but not
+    /// onto its own layer. An 8-bit target holds the half as 128/255, which
+    /// the shader reads between its 0.25 and 0.75 thresholds.
+    pub fn flag(self) -> f32 {
+        match self {
+            Casts2d::No => 0.0,
+            Casts2d::Yes => 1.0,
+            Casts2d::OntoOthers => 0.5,
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self != Casts2d::No
+    }
+}
+
+impl From<bool> for Casts2d {
+    fn from(b: bool) -> Self {
+        if b { Casts2d::Yes } else { Casts2d::No }
     }
 }
 

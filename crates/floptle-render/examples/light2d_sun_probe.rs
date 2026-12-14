@@ -4,6 +4,11 @@
 //!   square that blocks light in the middle. The floor left of the square is
 //!   lit, the floor to its right is in its shadow, and the same scene with a
 //!   square that does not block is lit on both sides.
+//! * **self** — big painted ground on a later sorting layer, with a hole in
+//!   its art, in front of a background floor. Set `on`, the ground right of the
+//!   hole traces back through the hole into more of itself and goes dark: the
+//!   streaks a low sun drew across painted ground. Set `others`, the ground stays
+//!   lit, and the background beyond it is still in its shadow.
 //! * **spot** — a lamp above the floor aimed straight down with a narrow cone:
 //!   the floor under it is lit, the floor beside it, inside its range but
 //!   outside the cone, is not.
@@ -11,7 +16,7 @@
 //! Run: cargo run -p floptle-render --example light2d_sun_probe -- <outdir>
 
 use floptle_render::{
-    instance_of_mat, Globals, Gpu, Light2dInstance, Light2dUniform, MaterialParams, Projection,
+    instance_of_mat, Casts2d, Globals, Gpu, Light2dInstance, Light2dUniform, MaterialParams, Projection,
     Raster, RenderCamera, TexId, TexSampling, TextureData, mesh,
 };
 use glam::{DVec3, Mat4, Quat, Vec3};
@@ -75,6 +80,49 @@ fn main() {
     assert!((ol - or).abs() < 0.01, "a sun lights evenly with nothing in the way: {ol:.3} vs {or:.3}");
     assert!((bl - ol).abs() < 0.01, "the side the sun comes from stays lit: {bl:.3} vs {ol:.3}");
     assert!(br < or - 0.15, "the square must shadow the floor beyond it: {br:.3} vs open {or:.3}");
+
+    // ---- self ----
+    // 12×4 texels of grey with one transparent column: a gap in painted art.
+    let (gw, gh) = (12u32, 4u32);
+    let holed: Vec<u8> = (0..gw * gh)
+        .flat_map(|i| if i % gw == 5 { [0u8, 0, 0, 0] } else { [150u8, 150, 150, 255] })
+        .collect();
+    let holed_tex = raster.register_texture(
+        &gpu,
+        &TextureData { pixels: holed, width: gw, height: gh },
+        TexSampling::default(),
+    );
+    let ground_md = mesh::tilemap(1, 1, 1.0, 1, 1, [0.0, 0.0], &[0]);
+    let ground = raster.register(&gpu, &ground_md, None);
+    // x -3..3, y -1..1; the hole spans x -0.5..0.
+    let ground_raw = instance_of_mat(
+        Mat4::from_scale_rotation_translation(Vec3::new(6.0, 2.0, 1.0), Quat::IDENTITY, Vec3::new(0.0, 0.0, 0.1)),
+        &mat,
+    );
+    const BACK: u32 = 1;
+    const LEVEL: u32 = 2;
+    let mut low_sun = sun;
+    low_sun.mask[0] = [(1 << BACK) | (1 << LEVEL), 0, 0, 0];
+    let mut seen = Vec::new();
+    for (name, casts) in [("on", Casts2d::Yes), ("others", Casts2d::OntoOthers)] {
+        let flat = [
+            (floor, Some::<TexId>(tex), Light2dInstance::from_raster(&raw, BACK, false)),
+            (ground, Some::<TexId>(holed_tex), Light2dInstance::from_raster(&ground_raw, LEVEL, casts)),
+        ];
+        let px = shot(&gpu, &mut raster, S, view_proj, floor, tex, &raw, &flat, Some(&low_sun));
+        save_png(&px, S, &format!("{dir}/light2d_self_{name}.png"));
+        let at = |wx, wy| {
+            let (x, y) = px_of(wx, wy);
+            luma(&px, S, x, y)
+        };
+        let (inside, behind, before) = (at(1.5, 0.0), at(5.0, 0.0), at(-5.0, 0.0));
+        println!("self, ground {name}: inside past the hole {inside:.3}, background behind {behind:.3}, before {before:.3}");
+        seen.push((inside, behind, before));
+    }
+    let ((on_in, on_behind, _), (oth_in, oth_behind, oth_before)) = (seen[0], seen[1]);
+    assert!(on_in < oth_in - 0.15, "`on` shades its own art past a hole: {on_in:.3} vs others {oth_in:.3}");
+    assert!(oth_behind < oth_before - 0.15, "`others` still shadows the layer behind it: {oth_behind:.3} vs {oth_before:.3}");
+    assert!((on_behind - oth_behind).abs() < 0.01, "and as darkly as `on`: {on_behind:.3} vs {oth_behind:.3}");
 
     // ---- spot ----
     let mut spot = base;

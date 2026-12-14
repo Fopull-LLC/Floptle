@@ -8798,7 +8798,9 @@ fn lighting_2d_row(
                 .response
                 .on_hover_text(
                     "auto: a tilemap casts from the collision it already has, so a \
-                     level's collision IS its light occlusion. on makes anything cast.",
+                     level's collision IS its light occlusion. on makes anything cast. \
+                     others casts onto other sorting layers but never its own, for big \
+                     painted ground that should not shade itself under a low sun.",
                 );
             let collidable = world.get::<floptle_core::Collidable>(e).is_some();
             let (casts, why) =
