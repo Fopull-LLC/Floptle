@@ -1947,6 +1947,13 @@ function weather.removeWind(id) end
 ---@param point Vec3
 ---@return Vec3
 function weather.windAt(point) end
+---How finely every cloud layer is marched: `scale` the share of the view's
+---size (0.125..1, default 0.5), `steps` along each ray (4..512, default 64).
+---@param opts {scale?: number, steps?: integer}
+function weather.setCloudQuality(opts) end
+---What the cloud layers are marched at now.
+---@return {scale: number, steps: integer}
+function weather.cloudQuality() end
 ---Where a planet-frame direction falls on a sphere cloud layer's cube3x2
 ---weather map: face 0..5 (+X -X +Y -Y +Z -Z), u and v -1..1 across it.
 ---@param dir Vec3

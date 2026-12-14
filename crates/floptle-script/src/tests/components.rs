@@ -1240,6 +1240,15 @@ fn a_script_makes_steers_and_removes_a_cloud_layer() {
             "  end\n",
             "  local c = node:getcomponent('CloudLayer')\n",
             "  node.x = c.windX + c.coverageHi + c.coverageChannel\n",
+            "  if c.map ~= 'gpu:3' or c.geometry ~= 'sphere' or c.units ~= 'atmosphere' or c.body ~= '' then\n",
+            "    error('text fields read back as ' .. tostring(c.map) .. ' ' .. tostring(c.geometry) .. ' ' .. tostring(c.units) .. ' ' .. tostring(c.body))\n",
+            "  end\n",
+            "  c.map = 'gpu:5'\n",
+            "  weather.setCloudQuality{ steps = 32 }\n",
+            "  weather.setCloudQuality{ scale = 0.25 }\n",
+            "  local q = weather.cloudQuality()\n",
+            "  if q.steps ~= 32 or q.scale ~= 0.25 then error('cloudQuality read back ' .. q.steps .. ' ' .. q.scale) end\n",
+            "  if pcall(function() weather.setCloudQuality{ resolution = 1 } end) then error('an unknown quality key was accepted') end\n",
             "  c.coverage = 0.25\n",
             "  c.offsetX = 120\n",
             "  local ok, err = pcall(function() node:setCloudLayer{ geometry = 'cube' } end)\n",
@@ -1275,6 +1284,8 @@ fn a_script_makes_steers_and_removes_a_cloud_layer() {
     assert!((t.z - 40.0).abs() < 1e-4, "weather.cubeFace put +Z off its face's middle, or cubeDir did not lead back: {}", t.z);
     let c = world.get::<CloudLayer>(e).unwrap();
     assert!((c.coverage - 0.25).abs() < 1e-6 && c.offset[0] == 120.0, "the component writes did not land: {c:?}");
+    assert_eq!(c.map, "gpu:5", "a text field written through the component did not land");
+    assert_eq!(host.cloud_quality(), (0.25, 32), "weather.setCloudQuality did not reach the host");
     assert!(world.get::<CloudLayer>(other).is_none(), "removeCloudLayer left the layer on");
 }
 

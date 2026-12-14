@@ -1558,6 +1558,9 @@ pub struct Raster {
     /// [`Raster::draw_flsl_scene_readers`], so the main pass leaves the
     /// shaders that read `sceneColor` to it. See [`Raster::defer_scene_readers`].
     scene_readers_deferred: bool,
+    /// The next main pass leaves its blended surfaces to
+    /// [`Raster::draw_scene_blended`] — see [`Raster::defer_blended`].
+    blended_deferred: bool,
     /// Live material bindings (group(3) params + textures), indexed by [`FlslBindingId`].
     flsl_bindings: Vec<FlslBinding>,
     /// The group-0/1/2 layouts, kept so flsl pipelines can be built later.
@@ -2659,6 +2662,7 @@ impl Raster {
             mesh_textures: HashMap::new(),
             texture_drop: 0,
             scene_readers_deferred: false,
+            blended_deferred: false,
             shared_textures: HashMap::new(),
             textures: Vec::new(),
             flsl_shaders: Vec::new(),
@@ -3144,6 +3148,18 @@ impl Raster {
     /// held (or black), rather than not at all.
     pub fn defer_scene_readers(&mut self, deferred: bool) {
         self.scene_readers_deferred = deferred;
+    }
+
+    /// Will the host draw something between the opaque scene and its blended
+    /// surfaces — the clouds — and then call [`Self::draw_scene_blended`]?
+    /// Set before the main pass; it applies to that one pass only.
+    ///
+    /// Blended surfaces write no depth. Drawn in the main pass, a beam of
+    /// light or a glowing card was already in the colour when the clouds
+    /// marched, and the march, seeing only the ground far behind it, painted
+    /// cloud straight over it.
+    pub fn defer_blended(&mut self, deferred: bool) {
+        self.blended_deferred = deferred;
     }
 
     /// Does any of `draws` use a shader that reads the opaque depth prepass
@@ -5728,6 +5744,7 @@ impl Raster {
     ) {
         let bucket_t = floptle_core::profile::Span::new();
         self.begin_pass(gpu, globals);
+        let blended_here = !std::mem::take(&mut self.blended_deferred);
 
         // Clear when we own the frame; Load when a prior pass (raymarch) already
         // filled the color + depth targets, so the two compose in one depth buffer.
@@ -5866,31 +5883,108 @@ impl Raster {
                 }
             }
             self.draw_flsl_buckets(&mut rp, &mut b, &flsl_opaque);
-            if !transparent_buckets.is_empty() {
-                let mut bound: Option<bool> = None;
-                for t in transparent_buckets {
-                    let a = in_array(t);
-                    if bound != Some(a) {
-                        match (a, array_passes) {
-                            (true, Some(ap)) => b.pipeline(&mut rp, &ap.transparent),
-                            _ => b.pipeline(&mut rp, &self.transparent_pipeline),
-                        }
-                        bound = Some(a);
-                    }
-                    self.draw_buckets(&mut rp, &mut b, std::slice::from_ref(t));
-                }
+            if blended_here {
+                self.draw_blended_buckets(&mut rp, &mut b, transparent_buckets, skin_blended, &flsl_blended, array_passes, &in_array);
             }
-            if !skin_blended.is_empty() {
-                b.pipeline(&mut rp, &self.skin_transparent_pipeline);
-                self.draw_buckets(&mut rp, &mut b, skin_blended);
-            }
-            self.draw_flsl_buckets(&mut rp, &mut b, &flsl_blended);
             counts = b.n;
         }
         self.note_pass(counts, rec);
         self.submit(gpu, encoder);
         self.last_pass_equal_buckets = equal_buckets;
         self.last_pass_equal_terrain_buckets = equal_terrain;
+    }
+
+    /// The blended half of a plan: transparent buckets in their order, blended
+    /// skins, blended `.flsl` surfaces.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_blended_buckets<'a>(
+        &'a self,
+        rp: &mut wgpu::RenderPass<'_>,
+        b: &mut Bound<'a>,
+        transparent: &[view_plan::Bucket],
+        skin_blended: &[view_plan::Bucket],
+        flsl_blended: &[FlslBucket],
+        array_passes: Option<&'a ArrayPasses>,
+        in_array: &dyn Fn(&view_plan::Bucket) -> bool,
+    ) {
+        let mut bound: Option<bool> = None;
+        for t in transparent {
+            let a = in_array(t);
+            if bound != Some(a) {
+                match (a, array_passes) {
+                    (true, Some(ap)) => b.pipeline(rp, &ap.transparent),
+                    _ => b.pipeline(rp, &self.transparent_pipeline),
+                }
+                bound = Some(a);
+            }
+            self.draw_buckets(rp, b, std::slice::from_ref(t));
+        }
+        if !skin_blended.is_empty() {
+            b.pipeline(rp, &self.skin_transparent_pipeline);
+            self.draw_buckets(rp, b, skin_blended);
+        }
+        self.draw_flsl_buckets(rp, b, flsl_blended);
+    }
+
+    /// The blended surfaces a main pass left out under [`Self::defer_blended`],
+    /// from the same plan, over whatever the host drew in between. Depth is
+    /// tested against the scene and not written, as in the main pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_scene_blended(
+        &mut self,
+        gpu: &Gpu,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        globals: Globals,
+        plan: &mut ViewPlan,
+        field: Option<&wgpu::BindGroup>,
+    ) {
+        let bucket_t = floptle_core::profile::Span::new();
+        let deferred = self.scene_readers_deferred;
+        let here = |b: &&FlslBucket| !(deferred && plan.class.get(b.2 as usize).copied().flatten().is_some_and(|c| c.reads_scene));
+        let flsl_blended: Vec<FlslBucket> = plan.flsl_blended.iter().filter(here).copied().collect();
+        if plan.transparent.is_empty() && plan.skin_blended.is_empty() && flsl_blended.is_empty() {
+            return;
+        }
+        self.begin_pass(gpu, globals);
+        self.make_resident(gpu, plan, 0);
+        let arrays = self.pools.array_ids.clone();
+        let in_array = |b: &(usize, Option<u32>, u32, u32)| b.1.is_some_and(|t| arrays.contains(&t));
+        let want_arrays = plan.transparent.iter().any(in_array);
+        self.note_bucket(bucket_t);
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("raster-blended") });
+        let rec = floptle_core::profile::Span::new();
+        let counts;
+        {
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("raster-blended"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut b = Bound::new(self.elide_state);
+            b.group(&mut rp, 0, &self.globals_bind);
+            b.group(&mut rp, 2, field.unwrap_or(&self.empty_field_bind));
+            b.vertex(&mut rp, 1, &self.instance_buf);
+            let array_passes = want_arrays.then(|| self.array_passes(gpu));
+            self.draw_blended_buckets(&mut rp, &mut b, &plan.transparent, &plan.skin_blended, &flsl_blended, array_passes, &in_array);
+            counts = b.n;
+        }
+        self.note_pass(counts, rec);
+        self.submit(gpu, encoder);
     }
 
     /// Draw the `.flsl` surfaces that read `sceneColor`, once the scene behind

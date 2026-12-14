@@ -902,6 +902,9 @@ impl Editor {
                 // The surfaces that show the scene behind them wait for the
                 // capture the glass takes below, when there is one to take.
                 raster.defer_scene_readers(glass && scene_history.is_some());
+                // With clouds, the blended surfaces wait for them — see below.
+                let clouded = cloud_frame.is_some() && clouds.is_some();
+                raster.defer_blended(clouded);
                 let opaque_t = floptle_core::profile::Span::new();
                 raster.draw_scene_planned(
                     gpu, color, depth, globals, &mut view_plan, raster_clear, Some(raymarch.field_bind()),
@@ -916,6 +919,25 @@ impl Editor {
                     .size();
                     (d.width.max(1), d.height.max(1))
                 };
+                // ---- clouds -----------------------------------------------
+                // Over everything opaque and under the glass, so a pane or
+                // the water shows the clouds behind it and particles draw
+                // over them. Under the blended surfaces too: they write no
+                // depth for the march to stop at, so drawn before it a beam of
+                // light was painted over by the cloud far behind it. Both
+                // before the palette and the 2D light, which treat them as
+                // part of the picture.
+                if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), clouds) {
+                    gpu_mark!("clouds");
+                    if cf.march(gpu, raster, raymarch, clouds, depth, composited) {
+                        gpu_mark!("cloud upsample");
+                        clouds.composite(gpu, raymarch, color, depth);
+                    }
+                }
+                if clouded {
+                    gpu_mark!("blended over clouds");
+                    raster.draw_scene_blended(gpu, color, depth, globals, &mut view_plan, Some(raymarch.field_bind()));
+                }
                 // Posterize, here — over the art the raster and raymarch passes
                 // just drew and before a light touches it. The palette is what
                 // the setting quantizes; the light is a multiplier on top of it.
@@ -935,17 +957,6 @@ impl Editor {
                     &lights_2d,
                     &flat2d,
                 );
-                // ---- clouds -----------------------------------------------
-                // Over everything opaque and under the glass, so a pane or
-                // the water shows the clouds behind it and particles draw
-                // over them.
-                if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), clouds) {
-                    gpu_mark!("clouds");
-                    if cf.march(gpu, raster, raymarch, clouds, depth, composited) {
-                        gpu_mark!("cloud upsample");
-                        clouds.composite(gpu, raymarch, color, depth);
-                    }
-                }
                 // ---- glass ------------------------------------------------
                 // The scene is finished except for the things you can see
                 // through. Capture it, hand that capture to the shader as "what

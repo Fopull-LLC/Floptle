@@ -22,6 +22,23 @@ pub(crate) struct WeatherShared {
     /// Game time in seconds, set by the host before scripts run.
     pub time: Rc<Cell<f64>>,
     pub next_id: Rc<Cell<u32>>,
+    /// How the cloud layers are marched (`weather.setCloudQuality`).
+    pub cloud_quality: Rc<Cell<CloudQuality>>,
+}
+
+/// How the cloud layers are marched: the share of the view's size the march
+/// runs at, and its steps along a view ray. A graphics setting, so it stays
+/// when the scene changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CloudQuality {
+    pub scale: f32,
+    pub steps: u32,
+}
+
+impl Default for CloudQuality {
+    fn default() -> Self {
+        Self { scale: 0.5, steps: 64 }
+    }
 }
 
 /// Every key `weather.addWind` and `weather.setWind` read.
@@ -175,6 +192,39 @@ pub(crate) fn install_weather_api(lua: &Lua, shared: WeatherShared) {
         Ok(out)
     }) {
         let _ = t.set("bolt", f);
+    }
+
+    // weather.setCloudQuality{ scale = 0.5, steps = 64 } — how finely every
+    // cloud layer is marched; what it leaves out it keeps.
+    {
+        let s = shared.clone();
+        if let Ok(f) = lua.create_function(move |_, opts: Table| {
+            check_keys(&opts, &["scale", "steps"], "weather.setCloudQuality")?;
+            let mut q = s.cloud_quality.get();
+            if let Some(v) = num(&opts, "scale") {
+                q.scale = (v as f32).clamp(0.125, 1.0);
+            }
+            if let Some(v) = num(&opts, "steps") {
+                q.steps = (v.round() as i64).clamp(4, 512) as u32;
+            }
+            s.cloud_quality.set(q);
+            Ok(())
+        }) {
+            let _ = t.set("setCloudQuality", f);
+        }
+    }
+    // weather.cloudQuality() → { scale =, steps = }, what the march runs at.
+    {
+        let s = shared.clone();
+        if let Ok(f) = lua.create_function(move |lua, ()| {
+            let q = s.cloud_quality.get();
+            let out = lua.create_table()?;
+            out.set("scale", f64::from(q.scale))?;
+            out.set("steps", q.steps)?;
+            Ok(out)
+        }) {
+            let _ = t.set("cloudQuality", f);
+        }
     }
 
     // weather.cubeFace(dir) → face, u, v: where a body-frame direction falls

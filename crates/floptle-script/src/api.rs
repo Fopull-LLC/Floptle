@@ -4350,6 +4350,11 @@ pub fn apply_component_field_str(world: &mut World, ent: Entity, comp: &str, fie
     let comp_head =
         if comp.starts_with(OBJECT_MATERIAL_PREFIX) { OBJECT_MATERIAL_PREFIX } else { comp };
     match comp_head {
+        "CloudLayer" => {
+            if let Some(c) = world.get_mut::<floptle_core::CloudLayer>(ent) {
+                apply_cloud_layer_fields(c, &[(field.to_string(), crate::CompVal::Str(val.to_string()))]);
+            }
+        }
         "UiElement" => {
             if let Some(spec) = world.get_mut::<floptle_ui::ElementSpec>(ent) {
                 match field {
@@ -4491,6 +4496,18 @@ pub fn mirror_component_strings(
             fields.insert("text".to_string(), t.text.clone());
         }
         out.insert("UiElement".to_string(), fields);
+    }
+    // A cloud layer's names — which body, which map, which shape — read back
+    // in the spellings `node:setCloudLayer` takes. Its numbers are in
+    // `mirror_components`; without this half, `body` and `map` read as nil.
+    if let Some(c) = world.get::<floptle_core::CloudLayer>(e) {
+        out.insert(
+            "CloudLayer".to_string(),
+            floptle_core::cloud_layer::CLOUD_TEXT_KEYS
+                .iter()
+                .filter_map(|k| c.text(k).map(|v| (k.to_string(), v)))
+                .collect(),
+        );
     }
     // Which projection a camera draws with, in the names `setCamera` takes.
     if let Some(Matter::Camera { ortho, .. }) = world.get::<Matter>(e) {

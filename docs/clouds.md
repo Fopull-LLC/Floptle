@@ -142,7 +142,9 @@ c.windX = 12
 
 `node:getcomponent("CloudLayer")` reads and writes every number, a vector by
 its lanes (`windX`, `offsetZ`, `tintR`, `ambientTopG`) and a remap by its ends
-(`coverageLo`, `coverageHi`). `node:removeCloudLayer()` takes the layer off.
+(`coverageLo`, `coverageHi`). The text fields `geometry`, `body`, `units` and
+`map` read and write there too, spelled as `setCloudLayer` takes them.
+`node:removeCloudLayer()` takes the layer off.
 
 ## How it is drawn
 
@@ -151,5 +153,21 @@ at half the view's resolution, nearest first, from the camera to the scene's
 depth; then each pixel takes the texels around it that saw about its own
 distance, so a ridge in front of a cloudy sky keeps its edge, and the clouds
 are laid over the frame. Glass and water drawn after show the clouds behind
-them, and particles draw over them. With `FLOPTLE_GPU_TIMING=1` the two passes
-report as `clouds` and `cloud upsample`.
+them, and particles draw over them. So do blended surfaces — a material with
+`blend: Blend`, or a shader that blends — such as a beam of light or a glowing
+card: they write no depth for the march to stop at, so they are drawn after
+the clouds rather than painted over by the cloud behind them. A blended
+surface far beyond a deck is drawn over it too, as a particle is. With
+`FLOPTLE_GPU_TIMING=1` the two passes report as `clouds` and `cloud upsample`,
+and the blended surfaces after them as `blended over clouds`.
+
+How finely the march runs is a graphics setting a game can offer:
+`weather.setCloudQuality{ scale = 0.5, steps = 64 }`. `scale` is the share of
+the view's size the clouds are marched at (0.125 to 1) and `steps` the
+samples along each view ray (4 to 512); both together are most of the clouds'
+cost. `weather.cloudQuality()` reads them back. A layer whose weather `map` is
+not loaded yet draws nothing until it is.
+
+A sphere layer's rays stop at the body's ground: from outside, where they
+meet its nominal radius; from below it — a valley, a basin, a base dug in —
+where the scene's depth says the ground is.

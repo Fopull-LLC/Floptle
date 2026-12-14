@@ -98,8 +98,14 @@ pub(crate) fn gather(world: &World, cam: DVec3, mut map_size: impl FnMut(&str) -
         if !floptle_core::is_drawn(world, e) {
             continue;
         }
-        let place = place_of(world, e, layer);
         let size = (!layer.map.is_empty()).then(|| map_size(&layer.map)).flatten();
+        // A layer whose map is not loaded yet (or has been freed) draws
+        // nothing until it is. Drawn with the procedural weather instead, the
+        // whole sky flashed to the layer's own coverage for a frame.
+        if !layer.map.is_empty() && size.is_none() {
+            continue;
+        }
+        let place = place_of(world, e, layer);
         let reach = match layer.geometry {
             CloudGeometry::Sphere => ((cam - place.anchor).length() - place.ground - place.top).max(0.0),
             CloudGeometry::Plane => ((cam.y - place.anchor.y) - place.top).max(place.anchor.y + place.bottom - cam.y).max(0.0),
@@ -120,6 +126,8 @@ pub(crate) fn gather(world: &World, cam: DVec3, mut map_size: impl FnMut(&str) -
 pub(crate) struct CloudFrame {
     draws: Vec<CloudDraw>,
     maps: Vec<Option<floptle_render::TexId>>,
+    /// The march's resolution and steps (`weather.setCloudQuality`).
+    opts: floptle_render::CloudOptions,
 }
 
 impl CloudFrame {
@@ -138,7 +146,7 @@ impl CloudFrame {
         let layers: Vec<_> = self.draws.iter().map(|d| d.layer).collect();
         let maps: Vec<Option<wgpu::TextureView>> =
             self.maps.iter().map(|m| m.and_then(|id| raster.texture_binding_data(gpu, id, true)).map(|(v, _)| v)).collect();
-        clouds.march(gpu, raymarch, depth, size, &layers, &maps, floptle_render::CloudOptions::default())
+        clouds.march(gpu, raymarch, depth, size, &layers, &maps, self.opts)
     }
 }
 
@@ -174,7 +182,11 @@ impl crate::Editor {
             ids.get(m).and_then(|id| raster.texture_size(*id)).map(|s| (s[0] as u32, s[1] as u32))
         });
         let maps = draws.iter().map(|d| d.map.as_ref().and_then(|m| ids.get(m).copied())).collect();
-        Some(CloudFrame { draws, maps })
+        let (scale, steps) = self.script_host.cloud_quality();
+        // Frame 0: the step jitter stands still. With nothing to average
+        // frames together, a jitter that turned every frame would shimmer.
+        let opts = floptle_render::CloudOptions { steps, scale, frame: 0 };
+        Some(CloudFrame { draws, maps, opts })
     }
 }
 
@@ -252,6 +264,112 @@ mod tests {
         let diff = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| f32::from(x.abs_diff(*y))).sum::<f32>() / a.len() as f32;
         assert!(diff(&before, &bound) > 2.0, "the deck stayed under a layer bound to its planet ({})", diff(&before, &bound));
         assert!(diff(&before, &after) < 0.5, "a planet without a layer drew differently ({})", diff(&before, &after));
+    }
+
+    /// **A see-through surface in front of the clouds is drawn over them.**
+    /// Blended surfaces write no depth, and they were drawn in the main pass,
+    /// before the clouds: the march saw only the sky behind them and laid the
+    /// cloud straight over a glowing beam a few metres away (Solar's waypoint
+    /// beacons vanished into the overcast). They now draw after the clouds.
+    #[cfg(feature = "editor-ui")]
+    #[test]
+    fn a_blended_surface_in_front_of_the_clouds_is_not_painted_over() {
+        use floptle_core::Matter;
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        ed.project.retro = false;
+        let sky = ed.world.spawn();
+        ed.world.insert(sky, Matter::Skybox { color: [0.05, 0.07, 0.15], size: 250_000.0, texture: None, tint: [1.0; 3], shader: None, shader_params: Default::default() });
+        let deck = ed.world.spawn();
+        ed.world.insert(deck, floptle_core::Transform::default());
+        ed.world.insert(deck, CloudLayer { coverage: 1.0, ..CloudLayer::default() });
+        // A red card five metres up the line of sight, unlit and see-through.
+        let up = 1.1f64;
+        let eye = DVec3::new(0.0, 2.0, 0.0);
+        let at = eye + DVec3::new(0.0, up.sin(), -up.cos()) * 5.0;
+        let card = ed.world.spawn();
+        ed.world.insert(card, floptle_core::Transform {
+            translation: at,
+            rotation: floptle_core::math::Quat::from_rotation_x(up as f32),
+            scale: floptle_core::math::Vec3::new(6.0, 6.0, 0.2),
+        });
+        ed.world.insert(card, Matter::Primitive { shape: floptle_core::Shape::Cube, color: [1.0, 0.0, 0.0] });
+        ed.world.insert(card, floptle_core::Material {
+            color: [1.0, 0.0, 0.0],
+            unlit: true,
+            fog: false,
+            alpha: 0.8,
+            blend: floptle_core::BlendMode::Blend,
+            ..Default::default()
+        });
+        let px = shoot(&mut ed, eye, up);
+        let (w, h) = (64u32, 36u32);
+        let (mut red, mut green, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for y in h / 4..h * 3 / 4 {
+            for x in w / 4..w * 3 / 4 {
+                let i = ((y * w + x) * 4) as usize;
+                red += f32::from(px[i]);
+                green += f32::from(px[i + 1]);
+                n += 1.0;
+            }
+        }
+        let (red, green) = (red / n, green / n);
+        // Over the cloud the card stays clearly red; painted over, it reads
+        // as the cloud's grey.
+        assert!(red > green + 60.0, "the card was painted over by the cloud behind it: red {red:.0}, green {green:.0}");
+        // …and the clouds are really there, behind it: without the card the
+        // view is cloud, not the dark sky.
+        ed.world.despawn(card);
+        let bare = mid_mean(&shoot(&mut ed, eye, up), w, h);
+        assert!(bare > 40.0, "no cloud behind the card to paint it over ({bare:.0})");
+    }
+
+    /// **A sphere layer draws over a camera standing below the body's nominal
+    /// radius.** The ray's ground stop was the sphere at that radius: from
+    /// inside it every ray "began underground", stopped at 0, and the sky was
+    /// empty from any valley, basin or dug-in base (Solar's home base sits
+    /// 27 m down).
+    #[cfg(feature = "editor-ui")]
+    #[test]
+    fn a_sphere_layer_draws_over_a_camera_below_the_nominal_radius() {
+        use floptle_core::Matter;
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        ed.project.retro = false;
+        let sky = ed.world.spawn();
+        ed.world.insert(sky, Matter::Skybox { color: [0.05, 0.07, 0.15], size: 250_000.0, texture: None, tint: [1.0; 3], shader: None, shader_params: Default::default() });
+        let r = 900.0;
+        let planet = ed.world.spawn();
+        ed.world.insert(planet, floptle_core::Name("Planet".into()));
+        ed.world.insert(planet, floptle_core::Transform::default());
+        ed.world.insert(planet, floptle_core::CelestialBody { body_radius: r, atmo_height: 300.0, atmo_color: [0.35, 0.55, 1.0], ..Default::default() });
+        let up = 1.45;
+        for (depth, tag) in [(-5.0, "above"), (27.0, "below")] {
+            let eye = DVec3::new(0.0, r - depth, 0.0);
+            ed.world.insert(planet, CloudLayer { coverage: 0.0, ..CloudLayer::sphere() });
+            let clear = mid_mean(&shoot(&mut ed, eye, up), 64, 36);
+            ed.world.insert(planet, CloudLayer { coverage: 1.0, ..CloudLayer::sphere() });
+            let cloudy = mid_mean(&shoot(&mut ed, eye, up), 64, 36);
+            // Under an atmosphere the clear sky is the bright one, so it is
+            // the change that counts, not its sign.
+            assert!((cloudy - clear).abs() > 15.0, "{tag} the radius the layer drew nothing: {clear:.0} clear, {cloudy:.0} under cloud");
+        }
+    }
+
+    /// **A layer whose weather map is not loaded draws nothing**, rather than
+    /// the procedural weather at its own coverage for the frames until the
+    /// map arrives (a flash of cloud over the whole sky).
+    #[test]
+    fn a_layer_waits_for_its_map() {
+        let mut w = World::default();
+        let a = w.spawn();
+        w.insert(a, floptle_core::Transform::default());
+        w.insert(a, CloudLayer { map: "weather.png".into(), ..CloudLayer::default() });
+        let b = w.spawn();
+        w.insert(b, floptle_core::Transform::default());
+        w.insert(b, CloudLayer::default());
+        assert_eq!(gather(&w, DVec3::ZERO, |_| None).len(), 1, "a layer drew before its map was loaded");
+        let loaded = gather(&w, DVec3::ZERO, |_| Some((64, 64)));
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.iter().filter(|d| d.map.is_some()).count(), 1);
     }
 
     /// A sphere layer on a planet binds to it and replaces its deck; one

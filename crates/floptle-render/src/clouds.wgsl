@@ -318,14 +318,18 @@ fn cl_spans(L: CloudLayerU, ro: vec3<f32>, rd: vec3<f32>, tmax_in: f32, terr: f3
     var tmax = min(tmax_in, L.geo_b.z);
     if (L.kind.x < 0.5) {
         let c = L.geo_a.xyz;
-        // The ground stops the ray even where nothing drew it.
+        // The ground stops the ray even where nothing drew it — seen from
+        // outside the ground sphere. A camera inside it (a valley, a basin, a
+        // base dug in below the body's nominal radius) is on real ground the
+        // depth buffer already holds: stopping its rays where they entered the
+        // sphere, behind the camera, stopped every one of them at 0 and the
+        // whole layer vanished.
         let g = cl_sphere_span(ro, rd, c, L.geo_a.w);
-        if (g.x <= g.y && g.y > 0.0) {
+        if (g.x <= g.y && g.x > 0.0) {
             // A depth the buffer cannot tell from the ground is the ground,
             // and the sphere knows exactly where that is.
-            let gx = max(g.x, 0.0);
-            if (tmax_in + terr >= gx) {
-                tmax = min(L.geo_b.z, gx);
+            if (tmax_in + terr >= g.x) {
+                tmax = min(L.geo_b.z, g.x);
             }
         }
         let top = cl_sphere_span(ro, rd, c, L.geo_b.y);

@@ -1619,11 +1619,29 @@ impl Editor {
             };
             headless_mark!("opaque + lighting");
             raster.defer_scene_readers(glass);
+            // With clouds, the blended surfaces wait for them — see below.
+            let clouded = cloud_frame.is_some() && self.clouds.is_some();
+            raster.defer_blended(clouded);
             let opaque_t = floptle_core::profile::Span::new();
             raster.draw_scene_planned(
                 gpu, color, depth, globals, &mut view_plan, raster_clear, Some(raymarch.field_bind()),
             );
             let opaque_ms = opaque_t.ms();
+            // The clouds, over everything opaque and under the glass, as on
+            // the window path — and under the blended surfaces, which write no
+            // depth for the march to stop at: drawn first, a beam of light was
+            // painted over by the cloud far behind it.
+            if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), self.clouds.as_mut()) {
+                headless_mark!("clouds");
+                if cf.march(gpu, raster, raymarch, clouds, depth, (size.0.max(1), size.1.max(1))) {
+                    headless_mark!("cloud upsample");
+                    clouds.composite(gpu, raymarch, color, depth);
+                }
+            }
+            if clouded {
+                headless_mark!("blended over clouds");
+                raster.draw_scene_blended(gpu, color, depth, globals, &mut view_plan, Some(raymarch.field_bind()));
+            }
             let mut glass_ms = 0.0;
             // The palette quantize, before the light — the same order the surface
             // path uses, and it has to be the same or a docked Game view would
@@ -1644,15 +1662,6 @@ impl Editor {
                 &lights_2d,
                 &flat2d,
             );
-            // The clouds, over everything opaque and under the glass, as on
-            // the window path.
-            if let (Some(cf), Some(clouds)) = (cloud_frame.as_ref(), self.clouds.as_mut()) {
-                headless_mark!("clouds");
-                if cf.march(gpu, raster, raymarch, clouds, depth, (size.0.max(1), size.1.max(1))) {
-                    headless_mark!("cloud upsample");
-                    clouds.composite(gpu, raymarch, color, depth);
-                }
-            }
             // Glass, on the same terms and in the same place as the window
             // path: capture what is behind, then draw the things you can see
             // through. `self.game_scene_history` is a different field from the

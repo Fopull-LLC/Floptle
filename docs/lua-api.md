@@ -31,7 +31,7 @@ each group, and meant to be searched.
 - [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 45
 - [pathfinding — nav.*](#pathfinding--nav) — 26
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
-- [weather — wind](#weather--wind) — 8
+- [weather — wind](#weather--wind) — 10
 - [scatter — instanced props](#scatter--instanced-props) — 13
 - [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 38
 - [vessels — assembly.*](#vessels--assembly) — 17
@@ -1383,7 +1383,7 @@ node:setCelestial{mu=…, bodyRadius=…, soi=0, parent="Sun", a=…, e=…, i=�
 
 ### `node:setCloudLayer`
 
-node:setCloudLayer{ coverage = 0.6, typeBias = 0.5, wind = {8, 0, 2} } — give the node a volumetric cloud layer, or change the one it has: real clouds with volume, lit by the scene's sun, raymarched at reduced resolution and laid over the scene by depth. A node may carry one; put layers on several nodes for several decks (low cumulus, high cirrus). Made on a CelestialBody it is a shell round that body (geometry = "sphere", altitudes as shares of its atmosphere, and it replaces the body's flat cloud deck); anywhere else a slab over a flat world (geometry = "plane", heights in metres over the node). Keys: geometry ("sphere" | "plane"), body (the CelestialBody node a sphere wraps, by name), radius (a sphere with no body), bottom, top, units ("metres" | "atmosphere"), size {x, z} and edgeFade (a bounded slab; 0 = endless), map (a weather texture: a path or a gpu.texture's name; R coverage, G type, B density, A free; a sphere reads a cube3x2 atlas, a plane an XZ image), mapOrigin {x, z}, mapSize {x, z}, mapTile, coverageChannel ("r" | "g" | "b" | "a": which channel is this layer's coverage, so a second layer can read A), coverageRemap / typeRemap / densityRemap {lo, hi}, coverage and typeBias (the layer's own weather with no map: 0 stratus, 0.5 cumulus, 1 cumulonimbus), weatherScale, wind {x, y, z} (m/s, the layer's frame), evolution, offset {x, y, z} and phase (how far the wind has carried it and the boil clock; the same values draw the same clouds), autoAdvance (false: the engine leaves offset and phase to the script), shapeScale, shapeOctaves, detailScale, detailStrength, curl, density, edgeSharpness, bottomFlatness, forwardG, backG, lobeMix, silverLining, silverSpread, absorption, scattering, powder, multiScatter, ambientTop / ambientBottom {r, g, b} (multipliers on the sky's and ground's light), tint {r, g, b}, darkness, lightSteps, lightDistance, maxDistance. A scale left at 0 is worked out from the layer's thickness. Refuses an unknown key, a geometry, units or channel it does not know, and a value of the wrong kind. Its numbers read and write through node:getcomponent("CloudLayer") too, a vector by its lanes (windX, offsetZ, tintR) and a remap by its ends (coverageLo, coverageHi). See docs/clouds.md.
+node:setCloudLayer{ coverage = 0.6, typeBias = 0.5, wind = {8, 0, 2} } — give the node a volumetric cloud layer, or change the one it has: real clouds with volume, lit by the scene's sun, raymarched at reduced resolution and laid over the scene by depth. A node may carry one; put layers on several nodes for several decks (low cumulus, high cirrus). Made on a CelestialBody it is a shell round that body (geometry = "sphere", altitudes as shares of its atmosphere, and it replaces the body's flat cloud deck); anywhere else a slab over a flat world (geometry = "plane", heights in metres over the node). Keys: geometry ("sphere" | "plane"), body (the CelestialBody node a sphere wraps, by name), radius (a sphere with no body), bottom, top, units ("metres" | "atmosphere"), size {x, z} and edgeFade (a bounded slab; 0 = endless), map (a weather texture: a path or a gpu.texture's name; R coverage, G type, B density, A free; a sphere reads a cube3x2 atlas, a plane an XZ image), mapOrigin {x, z}, mapSize {x, z}, mapTile, coverageChannel ("r" | "g" | "b" | "a": which channel is this layer's coverage, so a second layer can read A), coverageRemap / typeRemap / densityRemap {lo, hi}, coverage and typeBias (the layer's own weather with no map: 0 stratus, 0.5 cumulus, 1 cumulonimbus), weatherScale, wind {x, y, z} (m/s, the layer's frame), evolution, offset {x, y, z} and phase (how far the wind has carried it and the boil clock; the same values draw the same clouds), autoAdvance (false: the engine leaves offset and phase to the script), shapeScale, shapeOctaves, detailScale, detailStrength, curl, density, edgeSharpness, bottomFlatness, forwardG, backG, lobeMix, silverLining, silverSpread, absorption, scattering, powder, multiScatter, ambientTop / ambientBottom {r, g, b} (multipliers on the sky's and ground's light), tint {r, g, b}, darkness, lightSteps, lightDistance, maxDistance. A scale left at 0 is worked out from the layer's thickness. Refuses an unknown key, a geometry, units or channel it does not know, and a value of the wrong kind. Its numbers read and write through node:getcomponent("CloudLayer") too, a vector by its lanes (windX, offsetZ, tintR) and a remap by its ends (coverageLo, coverageHi), and so do geometry, body, units and map, by the names setCloudLayer takes. See docs/clouds.md.
 
 ### `node:setGlyphOffsets`
 
@@ -3478,6 +3478,10 @@ weather.addWind{ velocity = vec3(4, 0, 0), gust = 0.4, gustPeriod = 6, turbulenc
 
 weather.bolt(from, to [, { seed = 1, branches = 3, jag = 0.15 }]) → the strands of a lightning bolt to draw: { {points={x1,y1,z1, x2,y2,z2, ...}, width=, parent=}, ... }. The main channel runs from `from` to `to` and comes first; each fork leaves from a point on it and names it as `parent`, with a `width` under 1 to draw it thinner. `jag` is how far the channel wanders sideways for its length (0 is straight). The same seed is the same bolt on every machine, so a strike a host announces looks the same to every player. Draw it with draw.line or as beams, for the frames the flash lasts.
 
+### `weather.cloudQuality`
+
+weather.cloudQuality() → { scale =, steps = }, what the cloud layers are marched at now (weather.setCloudQuality).
+
 ### `weather.cubeDir`
 
 weather.cubeDir(face, u, v) → vec3, the unit direction (in the planet's frame) that a point on a cube3x2 weather map stands for: the way back from weather.cubeFace. Walk a map's texels with it to fill one from a script.
@@ -3489,6 +3493,10 @@ weather.cubeFace(dir) → face, u, v: where a direction from a planet's centre, 
 ### `weather.removeWind`
 
 weather.removeWind(id) — the wind stops. Returns true if there was one. Every wind is dropped when the scene changes.
+
+### `weather.setCloudQuality`
+
+weather.setCloudQuality{ scale = 0.5, steps = 64 } — how finely every cloud layer is marched, for a graphics setting: scale is the share of the view's size the march runs at (0.125 to 1; 0.5 is half, the default) and steps the samples along each view ray (4 to 512; 64 by default). A key left out keeps its value; an unknown key is refused. It stays when the scene changes. See docs/clouds.md.
 
 ### `weather.setWind`
 

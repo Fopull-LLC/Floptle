@@ -4343,6 +4343,13 @@ impl ScriptHost {
         }
     }
 
+    /// How scripts asked the cloud layers to be marched
+    /// (`weather.setCloudQuality`): the share of the view's size, and the steps.
+    pub fn cloud_quality(&self) -> (f32, u32) {
+        let q = self.weather.cloud_quality.get();
+        (q.scale, q.steps)
+    }
+
     /// Drop every wind — a scene switch, like [`Self::clear_scatter`].
     pub fn clear_weather(&mut self) {
         self.weather.field.borrow_mut().winds.clear();

@@ -285,6 +285,24 @@ impl CloudLayer {
     }
 }
 
+/// Every text field a script reads back on a layer by name (the other half of
+/// the `node:getcomponent("CloudLayer")` mirror), in the spellings
+/// `node:setCloudLayer` takes. `coverageChannel` is a number there (0–3).
+pub const CLOUD_TEXT_KEYS: &[&str] = &["geometry", "body", "units", "map"];
+
+impl CloudLayer {
+    /// A text field by its script name — see [`CLOUD_TEXT_KEYS`].
+    pub fn text(&self, key: &str) -> Option<String> {
+        Some(match key {
+            "geometry" => self.geometry.name().to_string(),
+            "body" => self.body.clone(),
+            "units" => self.units.name().to_string(),
+            "map" => self.map.clone(),
+            _ => return None,
+        })
+    }
+}
+
 /// Every number a script reads and writes on a layer by name (the
 /// `node:getcomponent("CloudLayer")` mirror): camelCase, a vector as its
 /// lanes (`windX`), a remap as its ends (`coverageLo`), a switch as 0 or 1.
