@@ -23,7 +23,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest,  target: linux-x86_64,  rust: x86_64-unknown-linux-gnu }
+          # Pinned, never ubuntu-latest: a Linux binary runs only on a glibc at
+          # least as new as the one it was built against. ubuntu-latest moved
+          # to 26.04 (glibc 2.43) and the bundles stopped starting on every
+          # LTS in use. 22.04 (glibc 2.35) covers Ubuntu 22.04+ and Debian 12;
+          # the check after the build holds the line.
+          - { os: ubuntu-22.04,   target: linux-x86_64,  rust: x86_64-unknown-linux-gnu }
           - { os: macos-15,       target: macos-aarch64, rust: aarch64-apple-darwin }
           # Intel macOS cross-compiles on the ARM runner; Intel runners are retired.
           - { os: macos-15,       target: macos-x86_64,  rust: x86_64-apple-darwin }
@@ -64,6 +69,25 @@ jobs:
           cargo build --release -p floptle-player --target ${{ matrix.rust }}
           cargo build --release -p floptle-player --features steam --bin floptle-player-steam --target ${{ matrix.rust }}
           cargo build --release -p floptle-hub --target ${{ matrix.rust }}
+
+      # A binary that needs a newer glibc than the oldest system we support
+      # does not start there at all ("GLIBC_2.43 not found"). Fail the bundle
+      # instead of shipping one.
+      - name: glibc ceiling (linux-x86_64)
+        if: matrix.target == 'linux-x86_64'
+        run: |
+          CEIL=2.35
+          bad=0
+          for b in floptle floptle-player floptle-player-steam floptle-hub; do
+            f="target/${{ matrix.rust }}/release/$b"
+            need=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
+            echo "$b needs glibc $need"
+            if [ "$(printf '%s\n%s\n' "$need" "$CEIL" | sort -V | tail -1)" != "$CEIL" ]; then
+              echo "::error::$b needs glibc $need, newer than the $CEIL every supported Linux has"
+              bad=1
+            fi
+          done
+          exit $bad
 
       # The managed relay, x86_64 Linux only, shipped as a bare binary beside
       # its checksum: the install is a few lines on a minimal image.
