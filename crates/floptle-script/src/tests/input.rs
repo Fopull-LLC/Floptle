@@ -47,6 +47,54 @@ end
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An action's name handed to a raw key poller says so, once. `input.key("jump")`
+/// reads false forever, which is also what nobody pressing jump looks like.
+/// A name that is a key as well as an action ("Space") stays a key and is
+/// silent: that poll works.
+#[test]
+fn polling_an_action_as_a_key_warns_once_and_names_the_action_reader() {
+    let dir = std::env::temp_dir().join(format!("floptle_action_as_key_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    write_script(
+        &dir,
+        "jumper",
+        "\
+function update(node, dt)
+  if input.key('jump') then end
+  if input.pressed('Jump') then end  -- same action, different spelling
+  if input.key('space') then end     -- an action named Space is still a key
+  if input.key('w') then end
+end
+",
+    );
+    let (mut world, _e) = world_with_script("jumper");
+    let mut host = ScriptHost::new();
+    {
+        let sys = host.input_system();
+        let mut sys = sys.borrow_mut();
+        let mut map = sys.map().clone();
+        map.actions.push(floptle_input::Action::new("Jump"));
+        map.actions.push(floptle_input::Action::new("Space"));
+        sys.set_map(map);
+    }
+    host.run(&mut world, &dir, 1.0 / 60.0, 0.0);
+    let warns: Vec<String> = host
+        .drain_logs()
+        .into_iter()
+        .filter(|l| l.level == LogLevel::Warn)
+        .map(|l| l.msg)
+        .collect();
+    assert_eq!(warns.len(), 1, "one line for Jump, none for Space or w: {warns:?}");
+    assert!(warns[0].contains("\"Jump\""), "names the action: {}", warns[0]);
+    assert!(warns[0].contains("input.action(\"Jump\")"), "names the reader: {}", warns[0]);
+    host.run(&mut world, &dir, 1.0 / 60.0, 1.0 / 60.0);
+    assert!(
+        host.drain_logs().iter().all(|l| l.level != LogLevel::Warn),
+        "the same action warned twice"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// With nothing reserved — a headless harness, or a build that keeps no keys
 /// — the check is silent. The default must not invent warnings.
 #[test]

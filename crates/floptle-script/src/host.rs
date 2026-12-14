@@ -425,7 +425,35 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
             let list = reserved_keys.clone();
             let warned = reserved_warned.clone();
             let sink = logs.clone();
+            let actions = input_sys.clone();
             move |lua: &Lua, name: &str| {
+                // An action's name handed to a raw key poller reads false
+                // forever: no key is called "jump". Say so once, and name
+                // the pollers that read actions.
+                if floptle_input::Key::from_script_name(name).is_none() {
+                    let action = actions
+                        .borrow()
+                        .map()
+                        .actions
+                        .iter()
+                        .find(|a| a.name.eq_ignore_ascii_case(name))
+                        .map(|a| a.name.clone());
+                    if let Some(action) = action {
+                        if warned.borrow_mut().insert(name.to_string()) {
+                            sink.borrow_mut().push(ScriptLog {
+                                level: LogLevel::Warn,
+                                msg: format!(
+                                    "input: \"{action}\" is an action, not a key, so the \
+                                     raw key pollers never see it held — read it with \
+                                     input.action(\"{action}\"), input.justPressed or \
+                                     input.justReleased."
+                                ),
+                                source: caller(lua),
+                            });
+                        }
+                        return;
+                    }
+                }
                 let Some(why) = list
                     .borrow()
                     .iter()
