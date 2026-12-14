@@ -1,5 +1,11 @@
 ## Just shipped
 
+**v0.121.0-rc1 — "Cloud Cover"** (beta). Planets and flat worlds can wear
+real clouds you can fly through. 2D games gain a ready-made platformer
+character, camera sections with transitions between rooms, sharp SVG
+sprites at any zoom, and shadows that respect painted ground and
+translucent things. Opening a project shows its progress.
+
 **v0.120.1 — "Open Sky"**. Reflections look right on flat worlds as well as
 round ones: open ground keeps its bright horizon, creases and the underside
 of a truck stay dark, and bumpy surfaces stop showing sky from behind
