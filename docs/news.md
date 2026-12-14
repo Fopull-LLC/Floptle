@@ -1,5 +1,10 @@
 ## Just shipped
 
+**v0.121.0-rc3 — "Cloud Cover"** (beta). Vector drawings in the Image tab
+stay sharp at any zoom and save as SVG, render targets can start
+transparent, script quads and triangles can glow and tile, and headless
+runs press keys for one frame, as a player does.
+
 **v0.121.0-rc2 — "Cloud Cover"** (beta). The Linux build starts again on
 Ubuntu 24.04, 22.04 and Debian 12, and an input context a script pushed ends
 with the scene that pushed it.
