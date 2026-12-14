@@ -557,7 +557,9 @@ fn occluded(i: u32, origin_px: vec2<f32>, light_px: vec2<f32>, steps: f32, self_
     // spread over the whole length sampled a far light's segment every dozen
     // pixels, so neighbouring pixels disagreed about a thin wall and the floor
     // streaked in lines fanning out from the lamp.
-    let n = i32(min(ceil(length(seg)), steps));
+    // `viewport.z` spaces the samples that many pixels apart: the Lighting
+    // node's 2D shadow quality, 1 (every pixel) unless it was turned down.
+    let n = i32(min(ceil(length(seg) / max(L.viewport.z, 1.0)), steps));
     let per = 1.0 / f32(n + 1);
     let frame = vec2<i32>(L.viewport.xy);
     let translucent = L.count.w > 0.5;

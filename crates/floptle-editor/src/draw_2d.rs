@@ -269,7 +269,7 @@ pub(crate) fn light2d_uniform(
     translucent_shadows: bool,
     area_lights: bool,
 ) -> floptle_render::Light2dUniform {
-    let (n, pos, color, mask, falloff) = (two_d.count, two_d.pos, two_d.color, two_d.mask, two_d.falloff);
+    let (n, pos, color, mask, mut falloff) = (two_d.count, two_d.pos, two_d.color, two_d.mask, two_d.falloff);
     // The scene's 2D base light, always — not the 3D ambient, and not a
     // special case for "no lights placed". Adding a light must only ever add
     // light: switching to the 3D ambient the moment one exists would put a
@@ -277,12 +277,17 @@ pub(crate) fn light2d_uniform(
     // level to 12% brightness. So the base is its own field, it defaults to
     // white, and turning it down is the act that makes a dark room for a torch
     // to carve a circle out of.
-    let a = world
-        .query::<floptle_core::Light>()
-        .next()
-        .map(|(_, l)| l.ambient_2d)
-        .unwrap_or(floptle_core::Light::default().ambient_2d);
+    let scene = world.query::<floptle_core::Light>().next().map(|(_, l)| *l).unwrap_or_default();
+    let a = scene.ambient_2d;
     let ambient = [a[0], a[1], a[2], 0.0];
+    // The Lighting node's 2D shadows switch: off, no light's shadow is
+    // marched, whatever the light itself says (its strength lane is what
+    // the march reads to decide).
+    if !scene.shadows_2d {
+        for f in falloff.iter_mut() {
+            f[2] = 0.0;
+        }
+    }
     // In the plane a lamp aims, and a sun shines, the way the node's own down
     // arrow (−Y) points: rotate it about Z to turn it. A 3D lamp's −Z would
     // point into the screen, where a flat scene has nothing to light.
@@ -315,6 +320,9 @@ pub(crate) fn light2d_uniform(
         count: [n as f32, 0.0, 0.0, if translucent_shadows { 1.0 } else { 0.0 }],
         ambient,
         inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+        // z = pixels between shadow samples, the Lighting node's 2D shadow
+        // quality. The pass keeps it when it stamps the frame's size.
+        viewport: [0.0, 0.0, scene.shadow_step_2d.clamp(1.0, 8.0), 0.0],
         // `view_proj`, `viewport` and the shadow budget are stamped by
         // `light2d_pass` from what it is actually drawing — they are facts about
         // the frame rather than about the scene's lights, and putting them here

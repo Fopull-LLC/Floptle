@@ -179,6 +179,8 @@
 ---@field ambient2dR number The 2D BASE LIGHT, red 0..1 — the whole light a flat scene has before any 2D light is placed. White by default; turn it down for a dark room a torch can carve a circle out of, and read it back first so you can put it where it was.
 ---@field ambient2dG number The 2D base light, green 0..1. See ambient2dR.
 ---@field ambient2dB number The 2D base light, blue 0..1. See ambient2dR.
+---@field shadows2d boolean Whether 2D lights cast shadows at all. Off, none does, whatever each light's own shadows says; on, each light decides. The switch for a game's 2D shadows setting.
+---@field shadowStep2d number Screen pixels between 2D shadow samples, 1..8. 1 is exact; 2 and 4 cost about a half and a quarter, and a caster thinner than the step can let light through.
 ---@field intensity number Brightness multiplier on the key (directional) light.
 ---@field colorR number Key light colour red.
 ---@field colorG number Key light colour green.

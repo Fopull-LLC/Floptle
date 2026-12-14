@@ -332,3 +332,23 @@ fn snapshot_fullscreen_hint() {
     h.render().expect("no GPU?").save(&out).unwrap();
     floptle_say::say!("wrote {}", out.display());
 }
+
+/// The Lighting node's 2D section: the shadows switch, the step, the
+/// project's translucent casters and the 2D suns, linked.
+#[test]
+#[ignore]
+fn snapshot_lighting_2d_section() {
+    let mut cmd = crate::EditorCmd::default();
+    let mut light = floptle_core::Light { shadow_step_2d: 2.0, ..Default::default() };
+    let mut project = floptle_scene::ProjectConfigDoc::default();
+    let mut selection = Vec::new();
+    let mut world = floptle_core::World::default();
+    let suns = vec![(world.spawn(), "Sun".to_string()), (world.spawn(), "Moon".to_string())];
+    let mut h = harness(egui::vec2(360.0, 150.0), move |ui| {
+        crate::inspector::lighting_2d_ui(ui, &mut cmd, &mut light, &mut project, &mut selection, &suns);
+    });
+    let out = out_path("lighting-2d-section");
+    h.run();
+    h.render().expect("no GPU?").save(&out).unwrap();
+    floptle_say::say!("wrote {}", out.display());
+}

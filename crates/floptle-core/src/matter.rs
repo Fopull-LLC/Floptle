@@ -1277,6 +1277,14 @@ pub struct Light {
     /// the level would read as the feature being broken, which is exactly how it
     /// was reported.
     pub ambient_2d: [f32; 3],
+    /// Whether 2D lights cast shadows at all. Off, no 2D light marches a
+    /// shadow whatever its own `shadows` says; on, each light decides. The
+    /// one switch for a game's "2D shadows" setting.
+    pub shadows_2d: bool,
+    /// Screen pixels between the samples a 2D shadow is traced with: 1 is
+    /// every pixel, the most exact; 2 and 4 cost about a half and a quarter,
+    /// and a caster thinner than the step can let light through.
+    pub shadow_step_2d: f32,
     /// Brightness multiplier on the key (directional) light color.
     pub intensity: f32,
     /// Sun shadows: the field is marched from each shaded point toward the light
@@ -1595,6 +1603,8 @@ impl Default for Light {
             color: [1.0, 0.98, 0.92],
             ambient: [0.12, 0.12, 0.16],
             ambient_2d: [1.0, 1.0, 1.0],
+            shadows_2d: true,
+            shadow_step_2d: 1.0,
             intensity: 1.0,
             shadows: true,
             shadow_softness: 0.35,

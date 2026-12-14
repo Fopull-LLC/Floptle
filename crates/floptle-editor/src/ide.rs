@@ -5604,6 +5604,8 @@ ApiEntry { label: "net.notice", insert: "net.notice()", doc: "net.notice() — w
     ApiEntry { label: "env.ambient2dR", insert: "env.ambient2dR", doc: "The 2D BASE LIGHT, red 0..1 — the whole light a flat scene has before any 2D light is placed. White by default; turn it down for a dark room a torch can carve a circle out of, and read it back first so you can put it where it was." },
     ApiEntry { label: "env.ambient2dG", insert: "env.ambient2dG", doc: "The 2D base light, green 0..1. See ambient2dR." },
     ApiEntry { label: "env.ambient2dB", insert: "env.ambient2dB", doc: "The 2D base light, blue 0..1. See ambient2dR." },
+    ApiEntry { label: "env.shadows2d", insert: "env.shadows2d", doc: "Whether 2D lights cast shadows at all (true/false). Off, no 2D light casts one, whatever its own shadows setting says; on, each light decides. The switch a game's \"2D shadows\" option sets. The 3D sun's shadows are env.shadows." },
+    ApiEntry { label: "env.shadowStep2d", insert: "env.shadowStep2d", doc: "Screen pixels between the samples a 2D shadow is traced with, 1..8. 1 is every pixel and exact; 2 and 4 cost about a half and a quarter of the march, and a caster thinner than the step can let light through. For a quality setting." },
     ApiEntry { label: "env.intensity", insert: "env.intensity", doc: "Brightness multiplier on the key (directional) light." },
     ApiEntry { label: "env.colorR", insert: "env.colorR", doc: "Key light colour red." },
     ApiEntry { label: "env.colorG", insert: "env.colorG", doc: "Key light colour green." },

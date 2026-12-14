@@ -6345,7 +6345,7 @@ impl Raster {
         // walked.
         let mut lights = *lights;
         lights.view_proj = view_proj;
-        lights.viewport = [size.0.max(1) as f32, size.1.max(1) as f32, 0.0, 0.0];
+        lights.viewport = [size.0.max(1) as f32, size.1.max(1) as f32, lights.viewport[2].max(1.0), 0.0];
         // An occluder casts by definition, so a frame whose only casters are a
         // tilemap's solid squares still marches.
         lights.count[2] = if flat.iter().any(|(_, _, i)| i.casts()) {

@@ -230,3 +230,59 @@ fn a_window_lets_the_sun_in_as_a_shaft() {
     floptle_say::say!("closed: where the shaft was {c:?}, beside {cb:?}");
     assert!((luma(c) - luma(cb)).abs() < 3.0, "a wall with no opening lets nothing in: {c:?} vs {cb:?}");
 }
+
+impl Room {
+    /// The Lighting node's 2D shadow settings.
+    fn lighting_2d(&mut self, shadows: bool, step: f32) {
+        let e = self.ed.world.query::<floptle_core::Light>().next().map(|(e, _)| e).expect("a Lighting node");
+        if let Some(l) = self.ed.world.get_mut::<floptle_core::Light>(e) {
+            l.shadows_2d = shadows;
+            l.shadow_step_2d = step;
+        }
+    }
+
+    /// Make every caster `thick` units wide.
+    fn walls(&mut self, thick: f32) {
+        let casters: Vec<_> = self.ed.world.query::<floptle_core::Shadow2D>().map(|(e, _)| e).collect();
+        for e in casters {
+            if let Some(t) = self.ed.world.get_mut::<Transform>(e) {
+                t.scale.x = thick;
+            }
+        }
+    }
+}
+
+/// **The Lighting node's 2D shadows switch and step reach every 2D light.**
+/// Behind a wall with no opening, the window light is stopped by the wall's
+/// shadow; with the Lighting node's 2D shadows off, no light marches a
+/// shadow, so the same light comes through the brick. The step spaces the
+/// march's samples: a wall thinner than it is stepped over and leaks, and
+/// the same wall at one pixel a sample holds.
+#[test]
+fn the_lighting_nodes_2d_shadow_settings_reach_every_light() {
+    let Some(mut r) = room(false) else { return };
+    r.sun([1.0, 0.55, 0.25], 1.0, 45.0);
+    let on = r.shot("shadows_on");
+    let (c, cb) = (rgb(&on, -1.0, 0.0), rgb(&on, -1.0, -3.0));
+    assert!((luma(c) - luma(cb)).abs() < 3.0, "with 2D shadows on the wall stops the light: {c:?} vs {cb:?}");
+
+    r.lighting_2d(false, 1.0);
+    let off = r.shot("shadows_off");
+    let (o, ob) = (rgb(&off, -1.0, 0.0), rgb(&off, -1.0, -3.0));
+    floptle_say::say!("2D shadows off: behind the wall {o:?}, beside {ob:?}");
+    assert!(luma(o) > luma(ob) + 40.0, "with 2D shadows off nothing is stopped: {o:?} vs {ob:?}");
+
+    // A wall a pixel and a half thick: held at one pixel a sample, stepped
+    // over at eight.
+    r.walls(0.1);
+    r.lighting_2d(true, 1.0);
+    let fine = r.shot("step_1");
+    let floor = luma(rgb(&fine, -1.0, -3.0));
+    let held = lit_run(&fine, 0.0, floor);
+    r.lighting_2d(true, 8.0);
+    let coarse = r.shot("step_8");
+    let leaked = lit_run(&coarse, 0.0, floor);
+    floptle_say::say!("thin wall: {held} px lit at a 1 px step, {leaked} px at an 8 px step");
+    assert!(held <= 2, "a thin wall holds at one pixel a sample: {held} px lit");
+    assert!(leaked >= 10, "the step spaces the samples, so a thin wall leaks at eight: {leaked} px lit");
+}

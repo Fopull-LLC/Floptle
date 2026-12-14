@@ -676,6 +676,7 @@ pub fn is_bool_field(comp: &str, field: &str) -> bool {
                     | "keyOverride"
                     | "keyOverrideColor"
                     | "shadows"
+                    | "shadows2d"
                     | "shadowDither"
                     | "contactShadows"
                     | "reflections"
@@ -973,6 +974,8 @@ pub fn mirror_components(world: &World, e: Entity) -> HashMap<String, HashMap<St
                 ("ambient2dR".to_string(), l.ambient_2d[0] as f64),
                 ("ambient2dG".to_string(), l.ambient_2d[1] as f64),
                 ("ambient2dB".to_string(), l.ambient_2d[2] as f64),
+                ("shadows2d".to_string(), f64::from(l.shadows_2d)),
+                ("shadowStep2d".to_string(), l.shadow_step_2d as f64),
                 ("shadows".to_string(), f64::from(l.shadows)),
                 ("shadowSoftness".to_string(), l.shadow_softness as f64),
                 ("shadowStrength".to_string(), l.shadow_strength as f64),
@@ -2324,6 +2327,8 @@ pub fn apply_component_field(world: &mut World, ent: Entity, comp: &str, field: 
                     "ambient2dR" => l.ambient_2d[0] = v.max(0.0),
                     "ambient2dG" => l.ambient_2d[1] = v.max(0.0),
                     "ambient2dB" => l.ambient_2d[2] = v.max(0.0),
+                    "shadows2d" => l.shadows_2d = val != 0.0,
+                    "shadowStep2d" => l.shadow_step_2d = v.clamp(1.0, 8.0),
                     "shadows" => l.shadows = val != 0.0,
                     "shadowSoftness" => l.shadow_softness = v.clamp(0.0, 1.0),
                     "shadowStrength" => l.shadow_strength = v.clamp(0.0, 1.0),

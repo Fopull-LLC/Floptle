@@ -42,7 +42,7 @@ each group, and meant to be searched.
 - [persistence — save.*](#persistence--save) — 11
 - [timers — after, every, tween](#timers--after-every-tween) — 4
 - [space — orbits & time-warp](#space--orbits--time-warp) — 21
-- [components — getcomponent](#components--getcomponent) — 132
+- [components — getcomponent](#components--getcomponent) — 134
 - [animation — node:animator](#animation--nodeanimator) — 34
 - [particles — effects from script](#particles--effects-from-script) — 16
 - [audio — sounds & the mixer](#audio--sounds--the-mixer) — 42
@@ -4431,6 +4431,10 @@ How far a lit point is moved along its normal before it looks the shadow map up,
 
 0 = razor-hard edge … 1 = dreamy-soft penumbra.
 
+### `env.shadowStep2d`
+
+Screen pixels between the samples a 2D shadow is traced with, 1..8. 1 is every pixel and exact; 2 and 4 cost about a half and a quarter of the march, and a caster thinner than the step can let light through. For a quality setting.
+
 ### `env.shadowSteps`
 
 Most steps a sun-shadow ray takes, 8..64 (default 64). The march is most of what sun shadows cost on the GPU, so this and shadowDistance are the levers a low quality setting turns while keeping shadows on: fewer steps end each ray sooner, and a shadow behind a long or intricate caster thins out.
@@ -4458,6 +4462,10 @@ Shadows darken toward this colour instead of black — red.
 ### `env.shadows`
 
 Sun shadows on (1/0; assign true/false). Every shadow field below only applies when this is on.
+
+### `env.shadows2d`
+
+Whether 2D lights cast shadows at all (true/false). Off, no 2D light casts one, whatever its own shadows setting says; on, each light decides. The switch a game's "2D shadows" option sets. The 3D sun's shadows are env.shadows.
 
 ### `env.skyCacheReach`
 

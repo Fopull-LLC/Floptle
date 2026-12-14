@@ -4422,6 +4422,72 @@ if *motion_blur > 0.0 {
 }
 }
 
+/// The Lighting node's 2D section: everything that applies to every 2D light
+/// at once, kept together so nobody unticks the 3D sun's shadows to stop a 2D
+/// sun's and sees nothing change. The base light sits just above it.
+pub(crate) fn lighting_2d_ui(
+    ui: &mut egui::Ui,
+    cmd: &mut crate::EditorCmd,
+    l: &mut Light,
+    project: &mut floptle_scene::ProjectConfigDoc,
+    selection: &mut Vec<floptle_core::Entity>,
+    suns: &[(floptle_core::Entity, String)],
+) {
+    cmd.inspector_changed |= crate::responsive::check(ui, &mut l.shadows_2d, "2D shadows")
+        .on_hover_text(
+            "whether 2D lights cast shadows at all. Off, no 2D light casts one, \
+             whatever its own shadows setting says; on, each light decides. A \
+             game's \"2D shadows\" option sets this (env.shadows2d).",
+        )
+        .changed();
+    ui.add_enabled_ui(l.shadows_2d, |ui| {
+        let mut step = l.shadow_step_2d.clamp(1.0, 8.0);
+        let changed = crate::responsive::slider(
+            ui,
+            egui::Slider::new(&mut step, 1.0..=8.0).step_by(1.0).fixed_decimals(0).suffix(" px"),
+            "2D shadow step",
+        )
+        .on_hover_text(
+            "screen pixels between the samples a 2D shadow is traced with. 1 is \
+             every pixel and exact; 2 and 4 cost about a half and a quarter of the \
+             shadow pass, and a caster thinner than the step can let light \
+             through. For a quality setting (env.shadowStep2d).",
+        )
+        .changed();
+        if changed {
+            l.shadow_step_2d = step;
+            cmd.inspector_changed = true;
+        }
+        let mut translucent = project.translucent_shadows_2d_resolved();
+        if crate::responsive::check(ui, &mut translucent, "translucent casters let light through")
+            .on_hover_text(
+                "a project setting (also in Project Settings ▸ Rendering): a \
+                 caster stops light by its alpha, so a 30%-opaque curtain lets 70% \
+                 through. Off, every caster stops light fully wherever it is drawn.",
+            )
+            .changed()
+        {
+            project.translucent_shadows_2d = Some(translucent);
+            cmd.save_project = true;
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("2D suns");
+        if suns.is_empty() {
+            ui.small("none — a 2D light with sun ticked lights the whole scene from one way");
+        }
+        for (sun, name) in suns {
+            if ui
+                .link(name)
+                .on_hover_text("select this sun: its own shadows, strength and direction are on it")
+                .clicked()
+            {
+                *selection = vec![*sun];
+            }
+        }
+    });
+}
+
 impl EditorTabViewer<'_> {
     /// The Inspector for a selected armature bone: shows which mesh it belongs to and
     /// edits its local transform. Editing auto-keys the bone into the open animator clip
@@ -4902,6 +4968,15 @@ impl EditorTabViewer<'_> {
             .query::<Material>()
             .filter(|(_, m)| m.emissive != [0.0; 3] && m.emissive_strength > 0.0)
             .count();
+        // The scene's 2D suns, for the 2D section to name and link to: a 2D
+        // sun's own shadows are a setting on that light, not on this node.
+        let suns_2d: Vec<(floptle_core::Entity, String)> = world
+            .query::<floptle_core::Lighting2D>()
+            .filter(|(_, l2)| l2.sun)
+            .map(|(se, _)| (se, world.get::<Name>(se).map(|n| n.0.clone()).unwrap_or_else(|| "unnamed".into())))
+            .collect();
+        let project = &mut *self.project;
+        let selection = &mut *self.selection;
         if let Some(l) = world.get_mut::<Light>(e) {
             ui.label("Lighting node");
             cmd.inspector_changed |= crate::responsive::check(ui, &mut l.stars, "stars mode ☀")
@@ -4966,6 +5041,7 @@ impl EditorTabViewer<'_> {
                  of.\n\nThis is the 2D one; `ambient` above is the 3D fill under \
                  the key light.",
             );
+            lighting_2d_ui(ui, cmd, l, project, selection, &suns_2d);
             cmd.inspector_changed |=
                 crate::responsive::slider(ui, egui::Slider::new(&mut l.intensity, 0.0..=8.0), "intensity")
                     .on_hover_text(
@@ -5029,11 +5105,12 @@ impl EditorTabViewer<'_> {
             }
 
             ui.separator();
-            cmd.inspector_changed |= crate::responsive::check(ui, &mut l.shadows, "sun shadows")
+            cmd.inspector_changed |= crate::responsive::check(ui, &mut l.shadows, "3D sun shadows")
                 .on_hover_text(
                     "march the SDF field toward the sun — analytically soft shadows, \
                      no shadow maps. Terrain and blobs cast on everything; meshes cast \
-                     via their collider shapes and receive like everything else.",
+                     via their collider shapes and receive like everything else.\n\n\
+                     The 3D sun's only: 2D shadows are the 2D shadows switch above.",
                 )
                 .changed();
             ui.add_enabled_ui(l.shadows, |ui| {

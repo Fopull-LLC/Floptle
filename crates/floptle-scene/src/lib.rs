@@ -3260,6 +3260,12 @@ pub struct LightDoc {
     /// never turns it down looks as if 2D lighting were off.
     #[serde(default = "white3", skip_serializing_if = "is_white3")]
     pub ambient_2d: [f32; 3],
+    /// Every 2D light's shadows, on or off. Written only when off.
+    #[serde(default = "true_bool", skip_serializing_if = "is_true")]
+    pub shadows_2d: bool,
+    /// Pixels between 2D shadow samples. Written only when not 1.
+    #[serde(default = "one_f32", skip_serializing_if = "is_one_f32")]
+    pub shadow_step_2d: f32,
     #[serde(default = "one_f32")]
     pub intensity: f32,
     // Sun shadows (SDF field march). Pre-shadow scenes deserialize to the defaults.
@@ -3545,6 +3551,8 @@ impl From<&Light> for LightDoc {
             color: l.color,
             ambient: l.ambient,
             ambient_2d: l.ambient_2d,
+            shadows_2d: l.shadows_2d,
+            shadow_step_2d: l.shadow_step_2d,
             intensity: l.intensity,
             shadows: l.shadows,
             shadow_softness: l.shadow_softness,
@@ -3610,6 +3618,8 @@ impl LightDoc {
             color: self.color,
             ambient: self.ambient,
             ambient_2d: self.ambient_2d,
+            shadows_2d: self.shadows_2d,
+            shadow_step_2d: self.shadow_step_2d.clamp(1.0, 8.0),
             intensity: self.intensity,
             shadows: self.shadows,
             shadow_softness: self.shadow_softness,
@@ -8426,6 +8436,31 @@ mod surface_depth_doc_tests {
         assert!(text.contains("surface_depth:false"), "the setting was not written: {text}");
         let back: MaterialDoc = ron::from_str(&text).unwrap();
         assert!(!back.to_material().surface_depth, "the setting did not survive a save and a load");
+    }
+}
+
+#[cfg(test)]
+mod lighting_2d_shadow_tests {
+    use super::LightDoc;
+
+    /// **A scene's Lighting node keeps its 2D shadows unless they were
+    /// changed.** A scene written before the switch reads as shadows on at
+    /// one pixel a sample and is written back without either field; a scene
+    /// that turned them off, or coarsened them, keeps that through a save.
+    #[test]
+    fn the_2d_shadow_settings_default_on_and_survive_a_save() {
+        let old: LightDoc = ron::from_str("()").expect("an empty Lighting node reads");
+        let l = old.to_light();
+        assert!(l.shadows_2d, "an old scene's 2D lights keep their shadows");
+        assert_eq!(l.shadow_step_2d, 1.0, "at every pixel");
+        let text = ron::to_string(&old).unwrap();
+        assert!(!text.contains("shadows_2d") && !text.contains("shadow_step_2d"), "nothing new is written: {text}");
+
+        let chosen = floptle_core::Light { shadows_2d: false, shadow_step_2d: 4.0, ..Default::default() };
+        let text = ron::to_string(&LightDoc::from(&chosen)).unwrap();
+        let back = ron::from_str::<LightDoc>(&text).unwrap().to_light();
+        assert!(!back.shadows_2d, "off survives a save: {text}");
+        assert_eq!(back.shadow_step_2d, 4.0, "and so does the step: {text}");
     }
 }
 
