@@ -4,7 +4,7 @@
 //! PostProcess node. Pure read-the-World functions — no GPU types in here
 //! beyond the plain uniform arrays they return.
 
-use floptle_core::math::{DVec3, Mat3, Vec3};
+use floptle_core::math::{DVec3, Mat3, Vec2, Vec3};
 use floptle_core::{Entity, Light, Material, Matter, World};
 use floptle_render::MaterialParams;
 
@@ -125,6 +125,10 @@ pub(crate) struct LightSlots {
     /// dot product; converting here costs two `cos` per light per frame instead
     /// of an `acos` per lit pixel per light.
     pub cone: [[f32; 4]; 16],
+    /// 2D only, a light that follows the sun: `[travel x, travel y, 1, 0]`,
+    /// the way the sun's light travels in the plane (or the lamp's own −Y
+    /// when the scene has no 2D sun). All zero for every other light.
+    pub sky: [[f32; 4]; 16],
 }
 
 impl Default for LightSlots {
@@ -140,6 +144,7 @@ impl Default for LightSlots {
             // -1 is "no cone": every direction is inside it, so an unset slot
             // and a slot holding an omnidirectional lamp are the same value.
             cone: [[-1.0, -1.0, 0.0, 0.0]; 16],
+            sky: [[0.0; 4]; 16],
         }
     }
 }
@@ -187,6 +192,7 @@ pub(crate) fn split_point_lights(
     flat_camera: bool,
 ) -> SplitLights {
     let facts = floptle_core::Lit2DFacts { emits: true, flat_matter: false, flat_camera };
+    let sun = sun_2d(world, facts);
     let mut three: Vec<Candidate> = Vec::new();
     let mut two: Vec<Candidate> = Vec::new();
     for (e, m) in world.query::<Matter>() {
@@ -215,25 +221,91 @@ pub(crate) fn split_point_lights(
         let (is_2d, _) = floptle_core::resolve_2d(lit.mode, facts);
         let wt = floptle_core::world_transform(world, e);
         let c = (wt.translation - cam_world).as_vec3();
-        let side = if is_2d { &mut two } else { &mut three };
         let q = wt.rotation;
+        // Sky light through a window: the sun's colour and strength times the
+        // lamp's own, travelling the sun's way. A sun that is off or set
+        // leaves it dark, and it gives its slot back like any parked light.
+        let mut rgb = [color[0] * intensity, color[1] * intensity, color[2] * intensity];
+        let mut sky = [0.0; 4];
+        if is_2d && lit.follow_sun && !lit.sun {
+            let travel = match sun {
+                Some(s) => {
+                    for (k, v) in rgb.iter_mut().enumerate() {
+                        *v *= s.color[k];
+                    }
+                    s.travel
+                }
+                None => flat_down(q),
+            };
+            if rgb.iter().all(|v| *v <= 0.0) {
+                continue;
+            }
+            sky = [travel.x, travel.y, 1.0, 0.0];
+        }
+        let side = if is_2d { &mut two } else { &mut three };
         side.push(Candidate {
             order: e.index(),
-            score: contribution(c.length(), *range, *color, *intensity),
+            score: contribution(c.length(), *range, rgb, 1.0),
             // A 2D sun has a direction and no position: a negative range says so.
             pos: [c.x, c.y, c.z, if is_2d && lit.sun { -1.0 } else { range.max(0.0001) }],
             // w: the lamp's share of the fog, stored as one minus it so a
             // zero there (any colour written without it) is "as before".
-            color: [color[0] * intensity, color[1] * intensity, color[2] * intensity, 1.0 - fog.max(0.0)],
+            color: [rgb[0], rgb[1], rgb[2], 1.0 - fog.max(0.0)],
             mask: layer_mask(&lit, sorting_names),
             falloff: lit.falloff_lane(*range),
             shape: emitter_lane(*shape, wt.scale, *shadows),
             rot: [q.x, q.y, q.z, q.w],
             cone: cone_lane(*spot_angle, *spot_softness),
+            sky,
         });
     }
     let dropped = three.len().saturating_sub(16) + two.len().saturating_sub(16);
     SplitLights { three_d: fill(three), two_d: fill(two), dropped }
+}
+
+/// The scene's 2D sun, as a light that follows it sees it.
+#[derive(Clone, Copy)]
+struct Sun2d {
+    /// Colour × intensity — zero when the sun is off, which is night.
+    color: [f32; 3],
+    /// The way its light travels in the plane.
+    travel: Vec2,
+}
+
+/// The 2D sun a window light follows: the brightest sun on the 2D path.
+///
+/// A sun that is switched off still counts — it is the sun, set — so a window
+/// goes dark with it rather than falling back to shining on its own. `None`
+/// only when the scene has no 2D sun at all.
+fn sun_2d(world: &World, facts: floptle_core::Lit2DFacts) -> Option<Sun2d> {
+    let mut best: Option<(f32, u32, Sun2d)> = None;
+    for (e, m) in world.query::<Matter>() {
+        let Matter::PointLight { color, intensity, .. } = m else { continue };
+        let Some(lit) = world.get::<floptle_core::Lighting2D>(e) else { continue };
+        if !lit.sun || !floptle_core::resolve_2d(lit.mode, facts).0 {
+            continue;
+        }
+        let on = !floptle_core::is_disabled(world, e);
+        let k = if on { intensity.max(0.0) } else { 0.0 };
+        let rgb = [color[0] * k, color[1] * k, color[2] * k];
+        let bright = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        let travel = flat_down(floptle_core::world_transform(world, e).rotation);
+        let better = match &best {
+            None => true,
+            Some((b, order, _)) => bright > *b || (bright == *b && e.index() < *order),
+        };
+        if better {
+            best = Some((bright, e.index(), Sun2d { color: rgb, travel }));
+        }
+    }
+    best.map(|b| b.2)
+}
+
+/// The node's down arrow (−Y) flattened into the plane: the way a 2D sun
+/// shines and a 2D spot aims.
+fn flat_down(q: floptle_core::math::Quat) -> Vec2 {
+    let d = q * Vec3::NEG_Y;
+    Vec2::new(d.x, d.y).try_normalize().unwrap_or(Vec2::NEG_Y)
 }
 
 /// A light's emitter packed for the shader: `[kind, a, b, flags]`.
@@ -312,6 +384,7 @@ struct Candidate {
     shape: [f32; 4],
     rot: [f32; 4],
     cone: [f32; 4],
+    sky: [f32; 4],
 }
 
 /// How much a light can matter to this frame: how bright it is, against how far
@@ -376,6 +449,7 @@ fn fill(mut lights: Vec<Candidate>) -> LightSlots {
         out.shape[i] = l.shape;
         out.rot[i] = l.rot;
         out.cone[i] = l.cone;
+        out.sky[i] = l.sky;
     }
     out
 }
@@ -1931,6 +2005,43 @@ mod light_split_tests {
 
     fn layers() -> Vec<String> {
         vec!["Default".into(), "Terrain".into(), "Characters".into()]
+    }
+
+    /// **A window follows the sun.** Its slot carries the sun's colour ×
+    /// strength times its own and the sun's travel; with the sun off it takes
+    /// no slot at all, and with no 2D sun in the scene it shines as itself,
+    /// down its own −Y arrow.
+    #[test]
+    fn a_window_light_takes_the_suns_colour_and_way() {
+        let window = |world: &mut World| {
+            light_at(world, 0.0, Some(Lighting2D { mode: Lit2D::Yes, follow_sun: true, ..Default::default() }))
+        };
+        let mut alone = World::default();
+        window(&mut alone);
+        let s = split_point_lights(&alone, DVec3::ZERO, &layers(), true);
+        assert_eq!(s.two_d.count, 1);
+        assert_eq!(&s.two_d.color[0][..3], &[2.0, 1.0, 0.5], "no sun: its own colour × intensity");
+        assert_eq!(s.two_d.sky[0], [0.0, -1.0, 1.0, 0.0], "no sun: down its own arrow");
+
+        let mut world = World::default();
+        window(&mut world);
+        let sun = light_at(&mut world, 5.0, Some(Lighting2D { mode: Lit2D::Yes, sun: true, ..Default::default() }));
+        world.insert(sun, floptle_core::transform::Transform {
+            rotation: floptle_core::math::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        });
+        let s = split_point_lights(&world, DVec3::ZERO, &layers(), true);
+        let w = (0..s.two_d.count).find(|&i| s.two_d.sky[i][2] > 0.5).expect("the window's slot");
+        // The sun is (1, 0.5, 0.25) × 2; the window the same again.
+        assert_eq!(&s.two_d.color[w][..3], &[4.0, 1.0, 0.25], "the sun's colour times its own");
+        // Turned a quarter about Z, the sun's −Y points along +X.
+        assert!((s.two_d.sky[w][0] - 1.0).abs() < 1e-5 && s.two_d.sky[w][1].abs() < 1e-5, "the sun's way: {:?}", s.two_d.sky[w]);
+
+        if let Some(Matter::PointLight { intensity, .. }) = world.get_mut::<Matter>(sun) {
+            *intensity = 0.0;
+        }
+        let s = split_point_lights(&world, DVec3::ZERO, &layers(), true);
+        assert_eq!(s.two_d.count, 0, "night: the window is dark and gives its slot back");
     }
 
     /// A light belongs to exactly one system. A 2D torch that also lit meshes

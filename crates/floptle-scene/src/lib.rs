@@ -292,6 +292,10 @@ pub struct NodeDoc {
     /// a third of its range.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_height: Option<f32>,
+    /// **Lights only.** Sky light through a window: colour and direction
+    /// from the scene's 2D sun. `None` = no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_follow_sun: Option<bool>,
 }
 
 /// Serializable replication settings, mirroring [`floptle_core::Replicated`].
@@ -4022,6 +4026,13 @@ pub struct ProjectConfigDoc {
     /// [`ProjectConfigDoc::translucent_shadows_2d_resolved`] keeps it so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translucent_shadows_2d: Option<bool>,
+    /// Whether a 2D light shines from its shape: a rect, disk, sphere or tube
+    /// lights from its whole area rather than from its centre. `None` means
+    /// the file predates the setting: every 2D light shone from a point, and
+    /// [`ProjectConfigDoc::area_lights_2d_resolved`] keeps it so. A light set
+    /// to follow the sun always uses its shape, since it is newer than either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_lights_2d: Option<bool>,
     /// How glass bends the view through it, for every material that leaves it
     /// to the project; see [`floptle_core::Refraction`]. `None` means the file
     /// predates the setting: its glass bent the view once, as a solid, and
@@ -4168,6 +4179,7 @@ impl ProjectConfigDoc {
             // fields is an old one's, and reads `None` (field-level defaults).
             model_texture_filter: Some(ModelTextureFilterDoc::AsFile),
             translucent_shadows_2d: Some(true),
+            area_lights_2d: Some(true),
             // A new project's glass reads its own shape: panes clear, balls lenses.
             glass_refraction: Some(RefractionDoc::Auto),
             imported_materials: Some(ImportedMaterialsDoc::AsFile),
@@ -4246,6 +4258,13 @@ impl ProjectConfigDoc {
     /// still does.
     pub fn translucent_shadows_2d_resolved(&self) -> bool {
         self.translucent_shadows_2d.unwrap_or(false)
+    }
+
+    /// Whether this project's 2D lights shine from their shape. A project
+    /// file from before the setting lit every 2D light from a point, and
+    /// still does.
+    pub fn area_lights_2d_resolved(&self) -> bool {
+        self.area_lights_2d.unwrap_or(false)
     }
 
     /// How this project's wheels take their friction. A project file from
@@ -5580,6 +5599,7 @@ pub fn spawn_node(node: &NodeDoc, world: &mut World) -> floptle_core::Entity {
         || node.light_sun.is_some()
         || node.light_shadow_strength.is_some()
         || node.light_height.is_some()
+        || node.light_follow_sun.is_some()
     {
         let d = floptle_core::Lighting2D::default();
         world.insert(
@@ -5597,6 +5617,7 @@ pub fn spawn_node(node: &NodeDoc, world: &mut World) -> floptle_core::Entity {
                 sun: node.light_sun.unwrap_or(d.sun),
                 shadow_strength: node.light_shadow_strength.unwrap_or(d.shadow_strength),
                 height: node.light_height.unwrap_or(d.height),
+                follow_sun: node.light_follow_sun.unwrap_or(d.follow_sun),
             },
         );
     }
@@ -5887,6 +5908,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
         let light_sun = lit.map(|l| l.sun).filter(|v| *v != d2.sun);
         let light_shadow_strength = lit.map(|l| l.shadow_strength).filter(|v| *v != d2.shadow_strength);
         let light_height = lit.map(|l| l.height).filter(|v| *v != d2.height);
+        let light_follow_sun = lit.map(|l| l.follow_sun).filter(|v| *v != d2.follow_sun);
         let shadow_2d = world
             .get::<floptle_core::Shadow2D>(e)
             .map(|s| s.0)
@@ -5945,6 +5967,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             light_sun,
             light_shadow_strength,
             light_height,
+            light_follow_sun,
         });
     }
     let lighting =
@@ -6837,6 +6860,7 @@ mod tests {
                     light_sun: None,
                     light_shadow_strength: None,
                     light_height: None,
+                    light_follow_sun: None,
                 },
                 NodeDoc {
                     spring_bones: None,
@@ -6894,6 +6918,7 @@ mod tests {
                     light_sun: None,
                     light_shadow_strength: None,
                     light_height: None,
+                    light_follow_sun: None,
                 },
                 NodeDoc {
                     spring_bones: None,
@@ -6948,6 +6973,7 @@ mod tests {
                     light_sun: None,
                     light_shadow_strength: None,
                     light_height: None,
+                    light_follow_sun: None,
                 },
                 NodeDoc {
                     spring_bones: None,
@@ -7002,6 +7028,7 @@ mod tests {
                     light_sun: None,
                     light_shadow_strength: None,
                     light_height: None,
+                    light_follow_sun: None,
                 },
             ],
         }
@@ -7033,6 +7060,7 @@ mod tests {
                 shadows: false,
                 shadow_strength: 0.4,
                 height: 2.5,
+                follow_sun: true,
                 ..Default::default()
             },
         );
@@ -7048,6 +7076,7 @@ mod tests {
             .expect("the light's 2D component");
         assert_eq!((got.inner, got.falloff, got.shadows), (6.4, 3.5, false));
         assert_eq!((got.shadow_strength, got.height), (0.4, 2.5));
+        assert!(got.follow_sun, "following the sun did not survive the file");
 
         // …and the light nobody shaped.
         let mut plain = World::new();
@@ -7056,7 +7085,7 @@ mod tests {
         plain.insert(p, Matter::PointLight { color: [1.0; 3], intensity: 1.0, range: 10.0, shape: Default::default(), shadows: false, spot_angle: floptle_core::OMNI_ANGLE, spot_softness: 0.25, fog: 1.0 });
         plain.insert(p, floptle_core::Lighting2D { mode: floptle_core::Lit2D::Yes, ..Default::default() });
         let text = to_ron(&to_doc("plain", &plain)).unwrap();
-        for key in ["light_inner", "light_falloff", "light_shadows", "light_shadow_strength", "light_height"] {
+        for key in ["light_inner", "light_falloff", "light_shadows", "light_shadow_strength", "light_height", "light_follow_sun"] {
             assert!(!text.contains(key), "an unshaped light wrote `{key}`: {text}");
         }
     }
@@ -8415,6 +8444,12 @@ mod translucent_shadows_2d_tests {
         let text = ron::to_string(&old).unwrap();
         assert!(!text.contains("translucent_shadows_2d"), "and nothing is written into its file: {text}");
         assert!(ProjectConfigDoc::for_new_project().translucent_shadows_2d_resolved(), "a new project starts translucent");
+        // The same promise for 2D light shapes: an old project's rect lights
+        // keep shining from a point.
+        assert_eq!(old.area_lights_2d, None);
+        assert!(!old.area_lights_2d_resolved(), "an old project's 2D lights stay points");
+        assert!(!text.contains("area_lights_2d"), "and nothing is written into its file: {text}");
+        assert!(ProjectConfigDoc::for_new_project().area_lights_2d_resolved(), "a new project's lights use their shape");
         let chosen = ProjectConfigDoc { translucent_shadows_2d: Some(true), ..old };
         let back: ProjectConfigDoc = ron::from_str(&ron::to_string(&chosen).unwrap()).unwrap();
         assert!(back.translucent_shadows_2d_resolved(), "a choice survives a save");

@@ -498,6 +498,7 @@ mod tests {
             light_sun: None,
             light_shadow_strength: None,
             light_height: None,
+            light_follow_sun: None,
         };
         let arrow = server.spawn_subtree(&mut sw, std::slice::from_ref(&node), Some(1))[0];
         // Tick the empty-peers server a few times.

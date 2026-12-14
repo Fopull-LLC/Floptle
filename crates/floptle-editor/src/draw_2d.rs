@@ -267,6 +267,7 @@ pub(crate) fn light2d_uniform(
     two_d: &crate::shading::LightSlots,
     view_proj: floptle_core::math::Mat4,
     translucent_shadows: bool,
+    area_lights: bool,
 ) -> floptle_render::Light2dUniform {
     let (n, pos, color, mask, falloff) = (two_d.count, two_d.pos, two_d.color, two_d.mask, two_d.falloff);
     // The scene's 2D base light, always — not the 3D ambient, and not a
@@ -286,12 +287,28 @@ pub(crate) fn light2d_uniform(
     // arrow (−Y) points: rotate it about Z to turn it. A 3D lamp's −Z would
     // point into the screen, where a flat scene has nothing to light.
     let mut aim = [[0.0, -1.0, -1.0, -1.0]; 16];
-    for (i, slot) in aim.iter_mut().enumerate().take(n.min(16)) {
+    let mut shape = [[0.0; 4]; 16];
+    let mut axis = [[1.0, 0.0, 0.0, 0.0]; 16];
+    for i in 0..n.min(16) {
         let r = two_d.rot[i];
         let q = floptle_core::math::Quat::from_xyzw(r[0], r[1], r[2], r[3]);
         let d = q * floptle_core::math::Vec3::NEG_Y;
         let flat = floptle_core::math::Vec2::new(d.x, d.y).try_normalize().unwrap_or(floptle_core::math::Vec2::NEG_Y);
-        *slot = [flat.x, flat.y, two_d.cone[i][0], two_d.cone[i][1]];
+        aim[i] = [flat.x, flat.y, two_d.cone[i][0], two_d.cone[i][1]];
+        let x = q * floptle_core::math::Vec3::X;
+        let ax = floptle_core::math::Vec2::new(x.x, x.y).try_normalize().unwrap_or(floptle_core::math::Vec2::X);
+        axis[i] = [ax.x, ax.y, 0.0, 0.0];
+        let follows = two_d.sky[i][2] > 0.5;
+        if follows || area_lights {
+            shape[i] = shape_lane_2d(two_d.shape[i]);
+        }
+        // A window: a shaft through its shape along the sun's travel, no
+        // cone. A point lamp that follows the sun keeps its own aim and only
+        // took the sun's colour.
+        if follows && shape[i][3] > 0.5 {
+            shape[i][3] = 2.0;
+            aim[i] = [two_d.sky[i][0], two_d.sky[i][1], -1.0, -1.0];
+        }
     }
     floptle_render::Light2dUniform {
         // w = casters stop light by their alpha (the project's setting).
@@ -307,7 +324,24 @@ pub(crate) fn light2d_uniform(
         falloff,
         mask,
         aim,
+        shape,
+        axis,
         ..Default::default()
+    }
+}
+
+/// A light's emitter as the 2D pass reads it: `[half x, half y, radius, mode]`
+/// in the plane, mode 0 a point and 1 an area — every shape a rounded box
+/// along the node's local X and Y. From the 3D emitter lane `[kind, a, b,
+/// flags]` (see `shading::emitter_lane`), which has the node's scale folded in.
+fn shape_lane_2d(e: [f32; 4]) -> [f32; 4] {
+    match e[0].round() as i32 {
+        // A sphere and a disk are the same thing seen flat: a round lamp.
+        1 | 3 => [0.0, 0.0, e[1], 1.0],
+        2 => [e[1], e[2], 0.0, 1.0],
+        // A tube: a segment along X, swollen by its thickness.
+        4 => [e[1], 0.0, e[2], 1.0],
+        _ => [0.0; 4],
     }
 }
 

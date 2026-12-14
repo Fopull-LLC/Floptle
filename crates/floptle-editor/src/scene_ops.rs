@@ -209,6 +209,7 @@ impl Editor {
         let light_sun = lit.map(|l| l.sun);
         let light_shadow_strength = lit.map(|l| l.shadow_strength);
         let light_height = lit.map(|l| l.height);
+        let light_follow_sun = lit.map(|l| l.follow_sun);
         let shadow_2d =
             self.world.get::<floptle_core::Shadow2D>(e).map(|s| s.0.name().to_string());
         Some(NodeDoc {
@@ -276,6 +277,7 @@ impl Editor {
             light_sun,
             light_shadow_strength,
             light_height,
+            light_follow_sun,
         })
     }
 
@@ -448,6 +450,7 @@ impl Editor {
             || node.light_sun.is_some()
             || node.light_shadow_strength.is_some()
             || node.light_height.is_some()
+            || node.light_follow_sun.is_some()
         {
             let d = floptle_core::Lighting2D::default();
             self.world.insert(
@@ -465,6 +468,7 @@ impl Editor {
                     sun: node.light_sun.unwrap_or(d.sun),
                     shadow_strength: node.light_shadow_strength.unwrap_or(d.shadow_strength),
                     height: node.light_height.unwrap_or(d.height),
+                    follow_sun: node.light_follow_sun.unwrap_or(d.follow_sun),
                 },
             );
         }
@@ -531,6 +535,7 @@ impl Editor {
             light_sun,
             light_shadow_strength,
             light_height,
+            light_follow_sun,
             camera_2d,
             camera_room,
             joint,
@@ -694,6 +699,7 @@ impl Editor {
             light_sun: None,
             light_shadow_strength: None,
             light_height: None,
+            light_follow_sun: None,
         };
         let e = self.spawn_node(&node);
         self.select_single(e);
@@ -951,6 +957,7 @@ impl Editor {
             light_sun: None,
             light_shadow_strength: None,
             light_height: None,
+            light_follow_sun: None,
             };
             let e = self.spawn_node(&node);
             self.select_single(e);

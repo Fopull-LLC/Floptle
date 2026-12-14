@@ -8810,6 +8810,24 @@ fn lighting_2d_row(
             next.sun = sun;
             changed = true;
         }
+        if !cur.sun {
+            let mut follow = cur.follow_sun;
+            if crate::responsive::check(ui, &mut follow, "follows the sun (window)")
+                .on_hover_text(
+                    "sky light through a window: this light takes the scene's 2D sun's colour \
+                     and strength (times its own), so it dims at dusk and goes dark when the \
+                     sun is off. Give it a rect shape (\"emits from\" above) over the opening \
+                     and it falls as a shaft along the sun's direction, as far as its range \
+                     past the window; the wall around the opening stops it like any caster. \
+                     A point lamp takes the colour only. With no 2D sun in the scene it shines \
+                     with its own colour, down its own −Y arrow",
+                )
+                .changed()
+            {
+                next.follow_sun = follow;
+                changed = true;
+            }
+        }
         if changed {
             cmd.set_lighting_2d = Some((e, next));
         }

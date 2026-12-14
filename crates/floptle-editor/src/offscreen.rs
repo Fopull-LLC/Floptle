@@ -718,7 +718,7 @@ impl Editor {
         // The same one value the pass is handed below, from the same split — and
         // the same helper the Scene view uses, so this view cannot decide a
         // different set of lit surfaces from that one.
-        let lights_2d = light2d_uniform(&self.world, &off_split.two_d, view_proj, self.project.translucent_shadows_2d_resolved());
+        let lights_2d = light2d_uniform(&self.world, &off_split.two_d, view_proj, self.project.translucent_shadows_2d_resolved(), self.project.area_lights_2d_resolved());
         let reach_2d = lights_2d.reach();
         // Which flat nodes take part in 2D lighting, and at which sorting rank —
         // resolved here for the same reason `sort_z` is: the draw loop below

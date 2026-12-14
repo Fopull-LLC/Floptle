@@ -16,6 +16,9 @@
 //! * **spot** — a lamp above the floor aimed straight down with a narrow cone:
 //!   the floor under it is lit, the floor beside it, inside its range but
 //!   outside the cone, is not.
+//! * **area** — a long thin rect lamp over the floor: a point of floor beyond
+//!   the lamp's range from its centre but within it of the rect's end is lit,
+//!   and the same lamp packed as a point leaves it at ambient.
 //!
 //! Run: cargo run -p floptle-render --example light2d_sun_probe -- <outdir>
 
@@ -177,6 +180,27 @@ fn main() {
     println!("spot: under {under:.3}, beside {side:.3}, ambient {ambient:.3}");
     assert!(under > ambient + 0.15, "the floor under the lamp is lit: {under:.3} vs ambient {ambient:.3}");
     assert!((side - ambient).abs() < 0.01, "outside the cone is ambient, inside the range or not: {side:.3} vs {ambient:.3}");
+
+    // ---- area ----
+    // A 6 × 0.2 strip light at y = 4, reach 3.5, full out to 2. The floor at
+    // (2.8, 1.5) is 3.75 from its centre and 2.4 from its nearest part.
+    let mut area = base;
+    area.pos[0] = [0.0, 4.0, 0.0, 3.5];
+    area.falloff[0] = [2.0, 2.0, 0.0, 0.0];
+    area.color[0] = [1.4, 1.2, 0.9, 0.0];
+    area.mask[0] = [1 << RANK, 0, 0, 0];
+    area.shape[0] = [3.0, 0.1, 0.0, 1.0];
+    let px = shot(&gpu, &mut raster, S, view_proj, floor, tex, &raw, &flat, Some(&area));
+    save_png(&px, S, &format!("{dir}/light2d_area.png"));
+    let (ex, ey) = px_of(2.8, 1.5);
+    let strip = luma(&px, S, ex, ey);
+    let mut as_point = area;
+    as_point.shape[0] = [0.0; 4];
+    let px = shot(&gpu, &mut raster, S, view_proj, floor, tex, &raw, &flat, Some(&as_point));
+    let point = luma(&px, S, ex, ey);
+    println!("area: past the strip's end {strip:.3}, the same lamp as a point {point:.3}, ambient {ambient:.3}");
+    assert!(strip > ambient + 0.1, "a strip light lights from its whole length: {strip:.3} vs ambient {ambient:.3}");
+    assert!((point - ambient).abs() < 0.01, "a point there is out of reach: {point:.3} vs {ambient:.3}");
 }
 
 #[allow(clippy::too_many_arguments)]

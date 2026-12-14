@@ -1046,6 +1046,7 @@ fn bare_map_node(
         light_sun: None,
         light_shadow_strength: None,
         light_height: None,
+        light_follow_sun: None,
     }
 }
 
@@ -3789,6 +3790,7 @@ mod tests {
         light_sun: None,
         light_shadow_strength: None,
         light_height: None,
+        light_follow_sun: None,
         }
     }
 

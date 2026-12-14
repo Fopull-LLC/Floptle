@@ -1930,7 +1930,7 @@ impl Editor {
         // This frame's 2D lights, built once. The pass below is handed this very
         // value, so what the gather filtered by and what the shader accumulates
         // cannot be two different answers.
-        let lights_2d = light2d_uniform(&self.world, &lights_split.two_d, view_proj, self.project.translucent_shadows_2d_resolved());
+        let lights_2d = light2d_uniform(&self.world, &lights_split.two_d, view_proj, self.project.translucent_shadows_2d_resolved(), self.project.area_lights_2d_resolved());
         let reach_2d = lights_2d.reach();
         // Which flat nodes take part in 2D lighting, and at which sorting rank —
         // resolved here for the same reason `sort_z` is: the draw loop below

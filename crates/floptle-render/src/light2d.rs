@@ -199,6 +199,15 @@ pub struct Light2dUniform {
     /// outer half-angle, `w` = of its inner one. `z = -1` is no cone, so a lamp
     /// shines all round by arithmetic rather than by a branch.
     pub aim: [[f32; 4]; 16],
+    /// What each light shines from, in the plane: `[half x, half y, radius,
+    /// mode]` — a box along [`axis`](Self::axis) and its perpendicular, swollen
+    /// by `radius`, which covers a rect, a disk and a tube alike. Mode 0 is a
+    /// point and runs exactly the arithmetic it always did; 1 lights from the
+    /// nearest part of the shape; 2 is a **window**: a shaft through the
+    /// shape along `aim.xy` (the sun's travel), `range` past its far side.
+    pub shape: [[f32; 4]; 16],
+    /// xy = the shape's own x axis in the plane (the node's local X).
+    pub axis: [[f32; 4]; 16],
 }
 
 impl Light2dUniform {
@@ -249,6 +258,9 @@ impl Default for Light2dUniform {
             falloff: [[0.0, 2.0, 0.0, 0.0]; 16],
             mask: [[0; 4]; 16],
             aim: [[0.0, -1.0, -1.0, -1.0]; 16],
+            // Points, every one: what every 2D light was before shapes.
+            shape: [[0.0; 4]; 16],
+            axis: [[1.0, 0.0, 0.0, 0.0]; 16],
         }
     }
 }
@@ -714,9 +726,9 @@ mod tests {
     fn the_light_uniform_is_std140_shaped() {
         assert_eq!(std::mem::align_of::<Light2dUniform>() % 4, 0);
         assert_eq!(std::mem::size_of::<Light2dUniform>() % 16, 0);
-        // count + ambient + viewport, two 4x4 matrices, five 16-element vec4
-        // arrays (pos, colour, falloff, mask, aim).
-        assert_eq!(std::mem::size_of::<Light2dUniform>(), 16 * 3 + 64 * 2 + 16 * 16 * 5);
+        // count + ambient + viewport, two 4x4 matrices, seven 16-element vec4
+        // arrays (pos, colour, falloff, mask, aim, shape, axis).
+        assert_eq!(std::mem::size_of::<Light2dUniform>(), 16 * 3 + 64 * 2 + 16 * 16 * 7);
     }
 
     /// The defaults are what a light did before any of this was authorable: a

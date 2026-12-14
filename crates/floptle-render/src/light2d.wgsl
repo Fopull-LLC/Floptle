@@ -240,6 +240,12 @@ struct Lights {
     // lamp's aim); z/w = cos of the cone's outer/inner half-angle, z = -1 for
     // no cone.
     aim: array<vec4<f32>, 16>,
+    // What the light shines from: xy = half size along its own axes, z = a
+    // radius it is swollen by (a disk, a tube), w = 0 a point, 1 an area,
+    // 2 a window shaft along aim.xy.
+    shape: array<vec4<f32>, 16>,
+    // xy = the shape's own x axis in the plane.
+    axis: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> L: Lights;
@@ -307,6 +313,67 @@ fn falloff_at(i: u32, d: f32) -> f32 {
         return x * x;
     }
     return pow(x, e);
+}
+
+/// The point of light `i`'s shape nearest `p`, in the plane: `p` itself when
+/// it is inside. The shape is a box along the light's own axes, swollen by a
+/// radius — a rect, a disk and a tube are all this one thing.
+fn nearest_on_shape(i: u32, p: vec2<f32>) -> vec2<f32> {
+    let ax = L.axis[i].xy;
+    let ay = vec2<f32>(-ax.y, ax.x);
+    let rel = p - L.pos[i].xy;
+    let o = vec2<f32>(dot(rel, ax), dot(rel, ay));
+    var q = clamp(o, -L.shape[i].xy, L.shape[i].xy);
+    let off = o - q;
+    let len = length(off);
+    let r = L.shape[i].z;
+    if (len > r) {
+        q = q + off * (r / len);
+    } else {
+        q = o;
+    }
+    return L.pos[i].xy + ax * q.x + ay * q.y;
+}
+
+/// A window's shaft at `p`: `x` = how far past the window `p` is along the
+/// light's travel (0 inside it), `y` = how far back towards the sun the far
+/// side of the window is, and `z` = 1 when `p` is in the shaft at all.
+///
+/// The shaft is every point whose line back towards the sun crosses the
+/// shape. Its width is exact for the swollen box (the box's shadow on the
+/// perpendicular, plus the radius); the distances treat the radius as part of
+/// the box, which only moves where a round window's falloff starts.
+fn window_shaft(i: u32, p: vec2<f32>, travel: vec2<f32>) -> vec3<f32> {
+    let ax = L.axis[i].xy;
+    let ay = vec2<f32>(-ax.y, ax.x);
+    let rel = p - L.pos[i].xy;
+    let h = L.shape[i].xy;
+    let r = L.shape[i].z;
+    let n = vec2<f32>(-travel.y, travel.x);
+    let half_width = h.x * abs(dot(n, ax)) + h.y * abs(dot(n, ay)) + r;
+    // Back along the ray, in the shape's own frame: a slab test against the
+    // box, swollen by the radius.
+    let o = vec2<f32>(dot(rel, ax), dot(rel, ay));
+    var dir = -vec2<f32>(dot(travel, ax), dot(travel, ay));
+    dir = select(dir, vec2<f32>(1e-6), abs(dir) < vec2<f32>(1e-6));
+    let hb = h + vec2<f32>(r);
+    let t1 = (-hb - o) / dir;
+    let t2 = (hb - o) / dir;
+    let near = max(min(t1.x, t2.x), min(t1.y, t2.y));
+    let far = min(max(t1.x, t2.x), max(t1.y, t2.y));
+    let inside = abs(dot(rel, n)) <= half_width && far >= max(near, 0.0);
+    return vec3<f32>(max(near, 0.0), max(far, 0.0), select(0.0, 1.0, inside));
+}
+
+/// Where a camera-relative point lands on screen, in pixels, and whether it
+/// is in front of the eye at all (`z` = 1).
+fn to_screen(at: vec3<f32>) -> vec3<f32> {
+    let lc = L.view_proj * vec4<f32>(at, 1.0);
+    if (lc.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let lndc = lc.xy / lc.w;
+    return vec3<f32>((lndc.x * 0.5 + 0.5) * L.viewport.x, (0.5 - lndc.y * 0.5) * L.viewport.y, 1.0);
 }
 
 /// Is light `i` stopped by something between it and this pixel?
@@ -437,14 +504,45 @@ fn shade(in: FullOut) -> Delta {
         var light_px = in.clip.xy;
         var steps = L.count.z;
         let travel = L.aim[i].xy / max(length(L.aim[i].xy), 1e-6);
+        let mode = L.shape[i].w;
         if (L.pos[i].w < 0.0) {
             // A sun: everywhere at full strength, from one direction, at 45°
             // above the plane for normal maps. Its shadows run a quarter of the
             // screen away from it, one sample a pixel like a lamp's.
             to_light = normalize(vec3<f32>(-travel, 1.0));
             light_px = in.clip.xy + vec2<f32>(-travel.x, travel.y) * length(L.viewport.xy) * 0.25;
+        } else if (mode > 1.5) {
+            // A window: sky light falling through the shape along the sun's
+            // travel, fading over the range past it. The march runs back
+            // through the window and on towards the sun as far as a sun's
+            // shadow reaches, so the wall around the opening shapes the shaft
+            // (even a ray that only grazes the wall's corner inside the
+            // window's rect) and a tree outside shades it, as either would
+            // stop the sun.
+            let shaft = window_shaft(i, world.xy, travel);
+            if (shaft.z < 0.5) {
+                continue;
+            }
+            x = falloff_at(i, shaft.x);
+            if (x <= 0.0) {
+                continue;
+            }
+            let s = to_screen(vec3<f32>(world.xy - travel * shaft.y, L.pos[i].z));
+            if (s.z < 0.5) {
+                steps = 0.0;
+            } else {
+                light_px = s.xy + vec2<f32>(-travel.x, travel.y) * length(L.viewport.xy) * 0.25;
+            }
+            to_light = normalize(vec3<f32>(-travel, 1.0));
         } else {
-            let d = distance(L.pos[i].xyz, world);
+            // Where the light comes from: its position, or — for a lamp
+            // with a shape — the nearest part of that shape. A point skips
+            // the search, so its arithmetic is exactly what it always was.
+            var src = L.pos[i].xyz;
+            if (mode > 0.5) {
+                src = vec3<f32>(nearest_on_shape(i, world.xy), L.pos[i].z);
+            }
+            let d = distance(src, world);
             x = falloff_at(i, d);
             // A cone, when the lamp has one: full inside the inner angle,
             // nothing outside the outer, a smooth edge between.
@@ -462,14 +560,14 @@ fn shade(in: FullOut) -> Delta {
             }
             // Where the light is on screen. `w <= 0` puts it behind the eye,
             // which for a flat scene means there is no segment to walk.
-            let lc = L.view_proj * vec4<f32>(L.pos[i].xyz, 1.0);
+            let lc = L.view_proj * vec4<f32>(src, 1.0);
             if (lc.w <= 0.0) {
                 steps = 0.0;
             } else {
                 let lndc = lc.xy / lc.w;
                 light_px = vec2<f32>((lndc.x * 0.5 + 0.5) * L.viewport.x, (0.5 - lndc.y * 0.5) * L.viewport.y);
             }
-            to_light = normalize(vec3<f32>(L.pos[i].xy - world.xy, max(L.falloff[i].w, 1e-3)));
+            to_light = normalize(vec3<f32>(src.xy - world.xy, max(L.falloff[i].w, 1e-3)));
         }
         // In shadow: what the light's shadow strength lets through, which is
         // nothing at the default of 1.

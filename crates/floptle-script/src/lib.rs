@@ -2685,6 +2685,9 @@ pub enum RichSet {
         shadow_strength: Option<f32>,
         /// Its height above the plane, for normal maps (0 = a third of its range).
         height: Option<f32>,
+        /// `followSun = true`: sky light through a window, its colour and
+        /// direction from the scene's 2D sun.
+        follow_sun: Option<bool>,
     },
     /// `node:setPointLight{ color =, intensity =, range = }`.
     ///

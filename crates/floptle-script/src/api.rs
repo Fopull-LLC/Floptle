@@ -3391,6 +3391,7 @@ pub(crate) fn apply_rich_sets(
                 sun,
                 shadow_strength,
                 height,
+                follow_sun,
             } => {
                 if mode.is_some()
                     || layers.is_some()
@@ -3400,6 +3401,7 @@ pub(crate) fn apply_rich_sets(
                     || sun.is_some()
                     || shadow_strength.is_some()
                     || height.is_some()
+                    || follow_sun.is_some()
                 {
                     let cur =
                         world.get::<floptle_core::Lighting2D>(e).cloned().unwrap_or_default();
@@ -3416,6 +3418,7 @@ pub(crate) fn apply_rich_sets(
                         sun: sun.unwrap_or(cur.sun),
                         shadow_strength: shadow_strength.unwrap_or(cur.shadow_strength).clamp(0.0, 1.0),
                         height: height.unwrap_or(cur.height).max(0.0),
+                        follow_sun: follow_sun.unwrap_or(cur.follow_sun),
                     };
                     if next == floptle_core::Lighting2D::default() {
                         world.remove::<floptle_core::Lighting2D>(e);
@@ -3838,7 +3841,7 @@ pub(crate) const SPRITE_KEYS: &[&str] =
 
 /// Every key `node:setLighting2D{...}` reads.
 pub(crate) const LIGHTING_2D_KEYS: &[&str] =
-    &["mode", "layers", "blocks", "inner", "falloff", "shadows", "sun", "shadowStrength", "height"];
+    &["mode", "layers", "blocks", "inner", "falloff", "shadows", "sun", "shadowStrength", "height", "followSun"];
 
 /// Every key `node:setPointLight{...}` reads.
 pub(crate) const POINT_LIGHT_KEYS: &[&str] = &["color", "intensity", "range"];
@@ -7618,6 +7621,7 @@ fn node_construction_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlu
                         sun: t.get::<Option<bool>>("sun")?,
                         shadow_strength: t.get::<Option<f32>>("shadowStrength")?,
                         height: t.get::<Option<f32>>("height")?,
+                        follow_sun: t.get::<Option<bool>>("followSun")?,
                     },
                 ));
                 Ok(())

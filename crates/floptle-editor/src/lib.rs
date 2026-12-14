@@ -230,6 +230,8 @@ mod imported_maps_tests;
 #[cfg(all(test, feature = "editor-ui"))]
 mod antitile_material_tests;
 #[cfg(all(test, feature = "editor-ui"))]
+mod window_light_tests;
+#[cfg(all(test, feature = "editor-ui"))]
 mod batching_tests;
 #[cfg(all(test, feature = "editor-ui"))]
 mod warm_tests;

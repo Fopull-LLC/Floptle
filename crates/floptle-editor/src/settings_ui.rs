@@ -1377,6 +1377,21 @@ impl<'a> SettingsCtx<'a> {
                 }
             },
         );
+        row(
+            ui,
+            "2D light shapes",
+            Some("whether a 2D light shines from its shape: a rect, disk, sphere or tube lights from \
+                  its whole area, and a caster shades from the nearest part of it. Off, every 2D \
+                  light shines from its centre, as 2D lights did before this setting. A light \
+                  that follows the sun always uses its shape. New projects start with it on"),
+            |ui| {
+                let mut on = project.area_lights_2d_resolved();
+                if check(ui, &mut on, "2D lights shine from their shape").changed() {
+                    project.area_lights_2d = Some(on);
+                    out.save_project = true;
+                }
+            },
+        );
         row(ui, "Retro", Some("render at a low resolution and upscale"), |ui| {
             out.save_project |= check(ui, &mut project.retro, "pixelization").changed();
         });

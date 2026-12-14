@@ -183,7 +183,8 @@ field_diff!(floptle_core::Lighting2D {
     shadows,
     sun,
     shadow_strength,
-    height
+    height,
+    follow_sun
 });
 
 field_diff!(CelestialBody {

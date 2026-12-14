@@ -373,6 +373,15 @@ pub struct Lighting2D {
     /// for normal-mapped surfaces: low skims a bump and throws long relief, high
     /// lights it from above. `0` — the default — is a third of the range.
     pub height: f32,
+    /// **Lights only.** Sky light through a window: the light takes its
+    /// colour and strength from the scene's 2D sun (times its own), so it
+    /// dims as the sun sets and goes dark when the sun is off. With an area
+    /// shape (a rect, disk, sphere or tube) it shines as a shaft through that
+    /// shape along the sun's direction, and its range is how far the shaft
+    /// reaches past it. A point or spot lamp takes the sun's colour only.
+    /// With no 2D sun in the scene it shines with its own colour, down its
+    /// own −Y arrow.
+    pub follow_sun: bool,
 }
 
 impl Default for Lighting2D {
@@ -388,6 +397,7 @@ impl Default for Lighting2D {
             sun: false,
             shadow_strength: 1.0,
             height: 0.0,
+            follow_sun: false,
         }
     }
 }
