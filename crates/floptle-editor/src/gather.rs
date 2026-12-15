@@ -2499,6 +2499,15 @@ impl Editor {
         if !self.anim_ui.record {
             self.anim.restore_preview(&mut self.world);
         }
+        // A vector sheet's cell shown past the cap draws from a texture of
+        // its own, drawn at the size it is shown.
+        self.svg_textures.draw_cells(
+            self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),
+            view_proj,
+            svg_viewport,
+            &mut instances,
+            &mut flat2d,
+        );
         // How big each vector texture is on screen, for next frame's pump.
         self.svg_textures.note_draws(
             self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),

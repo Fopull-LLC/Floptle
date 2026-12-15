@@ -83,12 +83,27 @@ pub fn size_for_long_edge(natural: (u32, u32), long: u32) -> (u32, u32) {
 /// Draw `tree` to exactly `w`×`h` straight-alpha RGBA8, the picture stretched
 /// to fill it. A transparent picture when `w` or `h` is zero.
 pub fn rasterize(tree: &usvg::Tree, w: u32, h: u32) -> TextureData {
+    rasterize_region(tree, [0.0, 0.0, 1.0, 1.0], w, h)
+}
+
+/// Draw one rectangle of `tree` to exactly `w`×`h` straight-alpha RGBA8: the
+/// window `[x0, y0, x1, y1]`, in fractions of the whole picture (0 to 1,
+/// down from the top left), stretched to fill it.
+///
+/// This is how one cell of a vector spritesheet is drawn at the size it is
+/// shown: the long-side cap ([`MAX_SIDE`]) then applies to the cell rather
+/// than to the whole sheet, so a 4 × 4 sheet's cell is not drawn at a
+/// quarter of the cap and magnified.
+pub fn rasterize_region(tree: &usvg::Tree, window: [f32; 4], w: u32, h: u32) -> TextureData {
     let (w, h) = (w.max(1), h.max(1));
     let Some(mut pixmap) = tiny_skia::Pixmap::new(w, h) else {
         return TextureData { pixels: vec![0; (w * h * 4) as usize], width: w, height: h };
     };
     let s = tree.size();
-    let ts = tiny_skia::Transform::from_scale(w as f32 / s.width().max(1e-6), h as f32 / s.height().max(1e-6));
+    let [x0, y0, x1, y1] = window;
+    let (rw, rh) = (((x1 - x0) * s.width()).max(1e-6), ((y1 - y0) * s.height()).max(1e-6));
+    let (sx, sy) = (w as f32 / rw, h as f32 / rh);
+    let ts = tiny_skia::Transform::from_row(sx, 0.0, 0.0, sy, -x0 * s.width() * sx, -y0 * s.height() * sy);
     resvg::render(tree, ts, &mut pixmap.as_mut());
     // tiny-skia holds premultiplied colour; a texture is straight alpha.
     let mut pixels = Vec::with_capacity((w * h * 4) as usize);
