@@ -17,7 +17,7 @@ use crate::clip::ClipRef;
 use crate::mixer::MixerDesc;
 use crate::source::PlayParams;
 use crate::spatial::Listener;
-use crate::voice::{AudioCore, VoiceId, VoiceStatus, MAX_GROUPS};
+use crate::voice::{AudioCore, FadeCurve, VoiceId, VoiceStatus, MAX_GROUPS};
 
 /// Internal mixing block size (frames). Small enough for snappy control
 /// response, big enough to amortize per-block spatialization.
@@ -31,6 +31,13 @@ enum Cmd {
         emitter: Option<DVec3>,
         params: Box<PlayParams>,
     },
+    PlayStreamed {
+        id: VoiceId,
+        stream: Arc<crate::clip_stream::ClipStream>,
+        emitter: Option<DVec3>,
+        params: Box<PlayParams>,
+    },
+    Fade { id: VoiceId, from: Option<f32>, to: f32, secs: f32, curve: FadeCurve, stop: bool },
     Stop(VoiceId),
     StopAll,
     Pause(VoiceId, bool),
@@ -342,6 +349,39 @@ impl AudioEngine {
         id
     }
 
+    /// Start a voice on a clip decoded as it plays: a stream from
+    /// [`crate::decode::open_stream`]. Everything else about it is
+    /// [`Self::play`]'s.
+    pub fn play_streamed(
+        &mut self,
+        stream: Arc<crate::clip_stream::ClipStream>,
+        emitter: Option<DVec3>,
+        params: PlayParams,
+    ) -> VoiceId {
+        let id = self.next_id;
+        self.next_id += 1;
+        if let Ok(mut v) = self.status.voices.lock() {
+            v.insert(
+                id,
+                VoiceEntry {
+                    st: VoiceStatus { playing: true, paused: false, position_secs: 0.0, audible: 0.0 },
+                    seen: false,
+                },
+            );
+        }
+        self.group(&params.group);
+        self.send(Cmd::PlayStreamed { id, stream, emitter, params: Box::new(params) });
+        id
+    }
+
+    /// Fade a voice to `to` over `secs` on the mix's own clock, from `from`
+    /// or from wherever it is. With `stop` it ends when the fade does: a fade
+    /// out. Sent right after [`Self::play`] with `from: Some(0.0)` it is a
+    /// fade in that starts on the voice's first sample.
+    pub fn fade(&self, id: VoiceId, from: Option<f32>, to: f32, secs: f32, curve: FadeCurve, stop: bool) {
+        self.send(Cmd::Fade { id, from, to, secs, curve, stop });
+    }
+
     pub fn stop(&self, id: VoiceId) {
         self.send(Cmd::Stop(id));
     }
@@ -466,6 +506,10 @@ fn drain_commands(rx: &Receiver<Cmd>, core: &mut AudioCore) {
             Cmd::PlayStream { id, ring, emitter, params } => {
                 core.play_stream(id, ring, emitter, *params)
             }
+            Cmd::PlayStreamed { id, stream, emitter, params } => {
+                core.play_streamed(id, stream, emitter, *params)
+            }
+            Cmd::Fade { id, from, to, secs, curve, stop } => core.fade(id, from, to, secs, curve, stop),
             Cmd::Stop(id) => core.stop(id),
             Cmd::StopAll => core.stop_all(),
             Cmd::Pause(id, p) => core.set_paused(id, p),

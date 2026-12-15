@@ -1720,6 +1720,7 @@ version = "0.121.0"
 dependencies = [
  "cpal",
  "env_logger",
+ "floptle-say",
  "floptle-vfs",
  "glam",
  "log",

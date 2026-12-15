@@ -45,7 +45,7 @@ each group, and meant to be searched.
 - [components — getcomponent](#components--getcomponent) — 134
 - [animation — node:animator](#animation--nodeanimator) — 34
 - [particles — effects from script](#particles--effects-from-script) — 16
-- [audio — sounds & the mixer](#audio--sounds--the-mixer) — 42
+- [audio — sounds & the mixer](#audio--sounds--the-mixer) — 43
 - [assets](#assets) — 20
 - [debug gizmos](#debug-gizmos) — 5
 - [lua stdlib](#lua-stdlib) — 43
@@ -4954,6 +4954,10 @@ spawnEffect(key, pos [, opts]) or spawnEffect(key, x, y, z [, vx, vy, vz]) — f
 
 Sounds and the mixer: audio.play for one-shots, audio.track for a mixer bus, node:sound() for a node's Audio Source.
 
+### `audio.crossfade`
+
+audio.crossfade(from, clip, seconds [, opts]) → the new sound: play clip flat, fading in over seconds while from (a sound audio.play or audio.crossfade returned, or nil) fades out over the same seconds and then stops. Both fades start on the same sample, the moment the new clip can play, so one still being read never leaves a gap: the old sound plays on at full until then. The default equal-power curves keep the loudness steady across the change; fadeCurve = "linear" keeps the amplitude steady instead (right for two takes of the same music). Runs on the mix's own clock, so it finishes under a paused game. opts are audio.play's, less the ones about place (a crossfade is music: flat) and fadeIn (seconds is the fade in): volume, pitch, pan, track, endBehavior, loop, sends, lowpass, group, priority, stream, fadeCurve. e.g. music = audio.crossfade(music, "music/cave.ogg", 3, { loop = true, track = "Music" })
+
 ### `audio.duration`
 
 audio.duration(clip) → the clip's length in seconds, or nil until it has been read. Spell the clip as audio.play takes it. Asking about a clip nothing has played or preloaded starts reading it in the background, so it answers a frame or so later; once known, the length stays known for the play session, even after the clip itself is dropped to make room. nil on a host with no audio output, which reads no sound. e.g. local secs = audio.duration("audio/line_04.ogg"); if secs then after(secs, nextLine) end
@@ -4968,7 +4972,7 @@ audio.limit(group, maxVoices) — cap how many sounds a voice group plays at onc
 
 ### `audio.play`
 
-audio.play(clip [, node | x, y, z] [, opts]) — play a clip with no setup: audio.play("audio/ding.ogg") is flat 2D; pass x,y,z for a world point; pass a node to follow it. Local to this machine: in a session, play it from state that replicates, or a sound the server's code plays is heard by nobody. opts: {volume, pitch, pan, mode="Spatial|Distance|Flat", falloff="Inverse|Linear|Exponential", minDistance, maxDistance, track, endBehavior="Stop|Destroy|Loop", loop=true, sends={["Verb Large"]=0.4}, lowpass=hz, group="water", priority=n, airAbsorption=k, lowpassFalloff={near=hz, far=hz}, listenerSpace=true}. sends taps the sound into other mixer tracks beside its own, at those levels, after its volume and distance (a reverb bus heard partly); lowpass muffles it alone (a sound behind a wall), 0 = off; group counts it against that voice group's audio.limit, and priority (default 0, higher matters more) decides which sound gives way when the group is full; airAbsorption and lowpassFalloff dull a sound with its distance from the listener, set by the mixer as the sound or the listener moves (airAbsorption: past minDistance the cutoff falls as 20 kHz / (1 + k × metres), 0.02 across a field, 0.2 through fog; lowpassFalloff: near Hz at minDistance to far Hz at maxDistance, even in pitch between; with lowpass as well, the lowest cutoff wins; a flat sound has no distance and is not dulled); listenerSpace marks a sound heard inside the listener's own space (a helmet, a cockpit), which audio.setWorldLowpass passes by. Returns a sound handle: :stop/:pause/:resume/:setVolume/:setPitch/:setPan/:setTrack/:setSend/:setLowpass/:setPosition/:seek/:isPlaying/:isLoading/:position/:audible. A clip's first play reads the file in the background, so the sound starts a frame or more after the call (a long music file takes longest); audio.preload removes the wait. e.g. audio.play("audio/hit.ogg", h.x, h.y, h.z, { maxDistance = 35, track = "SFX" })
+audio.play(clip [, node | x, y, z] [, opts]) — play a clip with no setup: audio.play("audio/ding.ogg") is flat 2D; pass x,y,z for a world point; pass a node to follow it. Local to this machine: in a session, play it from state that replicates, or a sound the server's code plays is heard by nobody. opts: {volume, pitch, pan, mode="Spatial|Distance|Flat", falloff="Inverse|Linear|Exponential", minDistance, maxDistance, track, endBehavior="Stop|Destroy|Loop", loop=true, sends={["Verb Large"]=0.4}, lowpass=hz, group="water", priority=n, airAbsorption=k, lowpassFalloff={near=hz, far=hz}, listenerSpace=true, stream=true|false, fadeIn=seconds, fadeCurve="equalPower|linear"}. stream: a clip longer than a minute is decoded as it plays, from the file, in about half a megabyte rather than all of it up front (a 14-minute track decoded whole is 300 MB); a shorter one is decoded whole as before. stream = true streams any clip, false never does; it sounds the same either way, loop point included, and a streamed sound resumed with :seek on the frame it is played starts there. The browser decodes every clip whole. fadeIn rises from silence over that many seconds on the mix's own clock, so it keeps going while the game is paused; fadeCurve shapes it (equalPower, the default, or linear). sends taps the sound into other mixer tracks beside its own, at those levels, after its volume and distance (a reverb bus heard partly); lowpass muffles it alone (a sound behind a wall), 0 = off; group counts it against that voice group's audio.limit, and priority (default 0, higher matters more) decides which sound gives way when the group is full; airAbsorption and lowpassFalloff dull a sound with its distance from the listener, set by the mixer as the sound or the listener moves (airAbsorption: past minDistance the cutoff falls as 20 kHz / (1 + k × metres), 0.02 across a field, 0.2 through fog; lowpassFalloff: near Hz at minDistance to far Hz at maxDistance, even in pitch between; with lowpass as well, the lowest cutoff wins; a flat sound has no distance and is not dulled); listenerSpace marks a sound heard inside the listener's own space (a helmet, a cockpit), which audio.setWorldLowpass passes by. Returns a sound handle: :stop([{fade=s}])/:pause/:resume/:setVolume/:setPitch/:setPan/:setTrack/:setSend/:setLowpass/:setPosition/:seek/:isPlaying/:isLoading/:position/:audible. A clip's first play reads the file in the background, so the sound starts a frame or more after the call (a long music file takes longest); audio.preload removes the wait. e.g. audio.play("audio/hit.ogg", h.x, h.y, h.z, { maxDistance = 35, track = "SFX" })
 
 ```lua
 audio.play("audio/footstep", node, { track = "SFX", volume = 0.6, minDistance = 4 })
@@ -5052,7 +5056,7 @@ Linear volume (1 = as authored).
 
 ### `sound:stop`
 
-Fade the sound out and end it.
+sound:stop([{ fade = seconds, curve = "equalPower" | "linear" }]) — end the sound. With no fade it fades out in a few milliseconds, so it never clicks; with one it fades out over that many seconds on the mix's own clock (so it carries on under a paused game) and then ends, and reads as playing until it has. e.g. music:stop{ fade = 2 }
 
 ### `source:audible`
 

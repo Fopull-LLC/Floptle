@@ -159,6 +159,11 @@ What is still yours:
   decoded, whatever size its PNG is. For a web build, 1024 or 2048 is usually
   enough.
 - **Preload what the next minute needs**, not the whole game from the menu.
+- **Long music is decoded whole in a page.** On the desktop a clip over a
+  minute streams from its file as it plays, in about half a megabyte; a page
+  has no thread to decode on while it plays, so there every clip is decoded
+  up front, at about 21 MB a minute of 44.1 kHz stereo. Two long tracks
+  crossfading hold both. Shorter or mono music is the lever here.
 - The page's transcript says how much memory the engine holds at each loading
   step, and `models: N loaded … MB on the GPU` once a scene's models are in.
 

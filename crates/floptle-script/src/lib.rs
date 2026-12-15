@@ -1969,13 +1969,38 @@ pub enum AudioAt {
     Node(u32),
 }
 
+/// How a script sound starts and what it takes over from: the options of
+/// `audio.play` and `audio.crossfade` that are about the start rather than
+/// the sound. The default is a plain `audio.play`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlayStart {
+    /// `stream = true / false`; `None` streams by length.
+    pub stream: Option<bool>,
+    /// `fadeIn = seconds`: rise from silence over this long.
+    pub fade_in: Option<f32>,
+    /// `fadeCurve`: the shape of this sound's fades.
+    pub fade_curve: floptle_audio::FadeCurve,
+    /// `audio.crossfade`: the sound this one takes over from, faded out over
+    /// `fade_in` from the moment this one starts.
+    pub replaces: Option<u32>,
+}
+
+/// A fade asked for by `sound:stop{ fade = s }`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StopFade {
+    pub secs: f32,
+    pub curve: floptle_audio::FadeCurve,
+}
+
 /// One queued `audio` command, drained by the editor after `run` and applied
 /// to the audio engine (`handle` = script-side sound id; `ent` = entity index
 /// of a node's AudioSource).
 #[derive(Clone, Debug)]
 pub enum AudioCmd {
-    Play { handle: u32, clip: String, at: AudioAt, params: Box<floptle_audio::PlayParams> },
-    Stop { handle: u32 },
+    Play { handle: u32, clip: String, at: AudioAt, params: Box<floptle_audio::PlayParams>, start: Box<PlayStart> },
+    /// `fade`: fade out over that long, then stop; `None` is the usual
+    /// few-millisecond declick.
+    Stop { handle: u32, fade: Option<StopFade> },
     Pause { handle: u32, paused: bool },
     /// Set a numeric knob on a playing sound ("volume" | "pitch" | "pan" | "lowpass").
     SetParam { handle: u32, field: String, value: f64 },

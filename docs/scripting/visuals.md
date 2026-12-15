@@ -214,6 +214,7 @@ local s = audio.play("audio/roar.ogg", bossNode, {
 | Call | What it does |
 |---|---|
 | `s:stop()` | fade out (a few ms — never clicks) and end |
+| `s:stop{ fade = 2 }` | fade out over 2 s, then end (see streaming and fades below) |
 | `s:pause()` / `s:resume()` | freeze / continue playback |
 | `s:setVolume(v)` / `s:setPitch(v)` / `s:setPan(v)` | live tweaks |
 | `s:setTrack("Music")` | re-route through another mixer track |
@@ -253,6 +254,58 @@ local line = audio.play("audio/vo/line_04.ogg")
 local secs = audio.duration("audio/vo/line_04.ogg")   -- nil on the first frame of a cold clip
 if secs then after(secs + 0.3, nextLine) end
 ```
+
+### Long music: streaming, fades and crossfades
+
+A clip longer than a minute is **streamed**: decoded from its file a piece at
+a time as it plays, in about half a megabyte, instead of all of it up front. A
+14-minute track decoded whole is about 300 MB, and a crossfade holds two. A
+shorter clip is decoded whole as before, so a sound effect played twenty times
+at once still costs one copy. You do not have to do anything for this; it
+sounds the same either way, loop point included. To decide yourself:
+
+```lua
+audio.play("music/area1.ogg", { stream = true })   -- stream any clip
+audio.play("audio/alarm_long.ogg", { stream = false }) -- always decode whole
+```
+
+A streamed sound seeks like any other. Played and sought on the same frame, it
+starts at that place rather than at the top — which is how to bring a track
+back where the player left it:
+
+```lua
+local track = audio.play("music/area1.ogg", { loop = true, fadeIn = 1 })
+track:seek(savedPosition)     -- read from s:position() when it was stopped
+```
+
+Every sound can **fade**. The fades run on the mixer's own clock, not the
+game's, so music keeps fading under a pause menu and through a slow frame:
+
+```lua
+local s = audio.play("music/boss.ogg", { loop = true, fadeIn = 2 })  -- rise over 2 s
+s:stop{ fade = 3 }                                                    -- fall over 3 s, then end
+```
+
+`audio.crossfade(from, clip, seconds [, opts])` changes music in one call: the
+new clip fades in over `seconds` while `from` fades out over the same time and
+stops. Both fades start on the same sample, the moment the new clip can play,
+so a clip still being read never leaves a gap — the old one plays on at full
+until then. `from` can be nil (just a fade in). It takes `audio.play`'s
+options apart from placement (a crossfade plays flat) and `fadeIn`:
+
+```lua
+music = audio.crossfade(music, "music/cave.ogg", 3, { loop = true, track = "Music" })
+```
+
+Fades are equal-power by default (a quarter sine up, a quarter cosine down),
+which keeps the loudness steady while two different pieces overlap.
+`fadeCurve = "linear"` on `audio.play` / `audio.crossfade`, or
+`curve = "linear"` on `stop{}`, draws a straight line instead: right for two
+takes of the same music, whose amplitudes then sum to exactly one.
+
+In a browser build every clip is decoded whole: the page has no thread to
+decode on while it plays. `stream = true` is accepted there and decodes
+whole.
 
 `s:audible()` (and `node:sound():audible()`) is the gain the listener gets
 from a sound, the same number the mixer plays it at before its track's fader:

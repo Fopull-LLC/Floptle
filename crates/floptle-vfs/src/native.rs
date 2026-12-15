@@ -9,6 +9,15 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// A file to read a piece at a time, for something too big to want in memory
+/// whole: a long music track a voice streams as it plays.
+pub type Reader = std::fs::File;
+
+/// Open a file for reading as it is needed rather than all at once.
+pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Reader> {
+    std::fs::File::open(path)
+}
+
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     std::fs::write(path, contents)
 }

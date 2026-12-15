@@ -2,6 +2,8 @@
 //!
 //! Layers, bottom up:
 //! - [`clip`]: decoded PCM, shared by `Arc`.
+//! - [`clip_stream`]: a long clip decoded as it plays instead — a ring a
+//!   decoder thread fills and a voice drains.
 //! - [`effects`]: serializable effect descriptors + real-time DSP (EQ, delay,
 //!   reverb, chorus/flanger/phaser, pitch shift, dynamics, distortion…).
 //! - [`mixer`]: named tracks with gain/pan/mute/solo + effect chains, routing
@@ -24,6 +26,7 @@
 //! contention rather than stall the mix.
 
 pub mod clip;
+pub mod clip_stream;
 pub mod effects;
 pub mod mixer;
 pub mod source;
@@ -49,20 +52,21 @@ pub mod engine;
 mod web_out;
 
 pub use clip::{Clip, ClipRef};
+pub use clip_stream::ClipStream;
 pub use level::VoiceLeveler;
 pub use effects::{EffectDesc, EqBand, EqBandKind};
 pub use mixer::{EffectSlot, MixerDesc, TrackDesc, MASTER};
 pub use source::{AudioSource, AuxSend, EndBehavior, Falloff, LowpassFalloff, PlayParams, SpatialMode};
 pub use spatial::Listener;
 pub use stream::{StreamRef, StreamRing, STREAM_RATE};
-pub use voice::{VoiceId, VoiceStatus};
+pub use voice::{FadeCurve, VoiceId, VoiceStatus};
 
 #[cfg(feature = "backend")]
 pub use capture::Capture;
 #[cfg(feature = "backend")]
 pub use chat::{VoiceDecoder, VoiceEncoder, VoiceJitter, FRAME_MS, FRAME_SAMPLES};
 #[cfg(feature = "backend")]
-pub use decode::load_clip;
+pub use decode::{load, load_clip, open_stream, LoadMode, Loaded, StreamInfo, STREAM_ABOVE_SECS};
 
 /// The audio containers this engine can open.
 ///

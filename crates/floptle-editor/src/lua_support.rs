@@ -448,7 +448,7 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---A playing sound returned by `audio.play(...)`. Handles stay valid until the
 ---sound finishes; calls on a finished sound are ignored.
 ---@class SoundHandle
----@field stop fun(self: SoundHandle) Fade the sound out and end it.
+---@field stop fun(self: SoundHandle, opts?: SoundStopOpts) End the sound: a few-millisecond fade, or `{ fade = seconds }` to fade out over that long first.
 ---@field pause fun(self: SoundHandle) Freeze playback.
 ---@field resume fun(self: SoundHandle) Continue a paused sound.
 ---@field setVolume fun(self: SoundHandle, volume: number) Linear volume (1 = as authored).
@@ -463,6 +463,11 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---@field isLoading fun(self: SoundHandle): boolean True from audio.play until its clip has been read in the background; it reads as playing meanwhile, and what you do to it (seek, pause, volume, stop) applies when it starts.
 ---@field position fun(self: SoundHandle): number Playhead in seconds.
 ---@field audible fun(self: SoundHandle): number The gain the listener gets from it (volume × distance falloff, 0..1 at volume 1), 0 while loading, paused or ended.
+
+---Options for `sound:stop`.
+---@class SoundStopOpts
+---@field fade number? Fade out over this many seconds, on the mix's own clock, then end.
+---@field curve string? \"equalPower\" (default) | \"linear\".
 
 ---A mixer track handle from `audio.track(name)` — live control of the
 ---project mixer. Changes hold for the whole play session, across
@@ -506,12 +511,16 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---@field airAbsorption number? How fast distance dulls it: past minDistance its cutoff falls as 20 kHz / (1 + k × metres); 0 = off.
 ---@field lowpassFalloff {near: number, far: number}? A low-pass that closes with distance: `near` Hz at minDistance to `far` Hz at maxDistance.
 ---@field listenerSpace boolean? Heard inside the listener's own space (helmet, cockpit): `audio.setWorldLowpass` passes it by.
+---@field stream boolean? Decode as it plays (true) or whole up front (false); by default a clip over a minute streams.
+---@field fadeIn number? Rise from silence over this many seconds, on the mix's own clock.
+---@field fadeCurve string? The shape of its fades: \"equalPower\" (default) | \"linear\".
 
 ---The sound system: fire-and-forget playback + mixer control. Positions and
 ---following make it spatial; pass no position for flat 2D (UI, music).
 ---@class audio
 ---@field play fun(clip: string, a?: Node|number, b?: number|AudioPlayOpts, c?: number, opts?: AudioPlayOpts): SoundHandle Play a clip: `audio.play(\"audio/ding.ogg\")` (flat) · `audio.play(\"audio/hit.ogg\", x, y, z, opts)` (at a point) · `audio.play(\"audio/engine.ogg\", carNode, {loop=true})` (follows the node).
 ---@field stopAll fun() Stop every playing sound (sources and one-shots).
+---@field crossfade fun(from: SoundHandle?, clip: string, seconds: number, opts?: AudioPlayOpts): SoundHandle Play `clip` flat, fading in over `seconds` while `from` fades out over the same time and stops; both start the moment the new clip can play.
 ---@field limit fun(group: string, maxVoices: integer?) Cap how many sounds a voice group plays at once; nil lifts the cap. At the cap a new sound replaces the lowest-priority voice, then the quietest at the listener, or is dropped if it ranks below them all.
 ---@field groupCount fun(group: string): integer How many voices a voice group is playing, as the mixer last counted them.
 ---@field duration fun(clip: string): number? The clip's length in seconds, or nil until it has been read (asking starts the read).

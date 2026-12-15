@@ -9,19 +9,23 @@
 //! for before its clip is in is held as [`Waiting`] and started by
 //! [`AudioSystem::pump`] once it is. Until then it reads as playing, from
 //! position zero, with `sound:isLoading()` true.
+//!
+//! A long clip streams instead ([`Playable::Stream`]): every voice on it gets
+//! its own decoder thread, opened at the place the sound starts from, so a
+//! track resumed at 3:20 is read from 3:20 rather than decoded from the top.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use floptle_audio::{
-    AudioEngine, AudioSource, ClipRef, EndBehavior, Listener, MixerDesc, PlayParams, SpatialMode,
+    AudioEngine, AudioSource, EndBehavior, LoadMode, Listener, MixerDesc, PlayParams, SpatialMode,
     VoiceId,
 };
 use floptle_core::math::DVec3;
 use floptle_core::{Entity, World};
-use floptle_script::{AudioAt, AudioCmd, AudioInfo, AudioPlayState};
+use floptle_script::{AudioAt, AudioCmd, AudioInfo, AudioPlayState, PlayStart, StopFade};
 
-use crate::audio_clips::{ClipCache, ClipState};
+use crate::audio_clips::{ClipCache, ClipState, Playable};
 
 /// A sound that has been asked for and whose clip is still decoding. What a
 /// script does to it in the meantime is kept here and applied when it
@@ -29,6 +33,8 @@ use crate::audio_clips::{ClipCache, ClipState};
 #[derive(Clone, Debug, Default)]
 struct Waiting {
     clip: String,
+    /// Decoded whole, streamed, or by its length.
+    mode: LoadMode,
     /// Where it plays, for a sound placed at a point (`audio.play(clip, x, y, z)`).
     emitter: Option<DVec3>,
     paused: bool,
@@ -55,6 +61,8 @@ struct ScriptSound {
     follow: Option<Entity>,
     /// Live copy of the voice's params (updated by `sound:setVolume` etc.).
     params: PlayParams,
+    /// How it starts: its fade in, and the sound a crossfade takes over from.
+    start: PlayStart,
 }
 
 impl ScriptSound {
@@ -247,20 +255,92 @@ impl AudioSystem {
         }
     }
 
-    fn source_start(&mut self, world: &World, e: Entity, clip: ClipRef, w: Waiting) {
+    fn source_start(&mut self, world: &World, e: Entity, clip: Playable, w: Waiting) {
         let Some(src) = world.get::<AudioSource>(e).cloned() else { return };
         self.note_track(&src.params.track);
         let pos = Self::world_pos(world, e);
-        let Some(eng) = self.engine() else { return };
-        let id = eng.play(clip, Some(pos), src.params.clone());
-        if let Some(secs) = w.seek {
-            eng.seek(id, secs);
-        }
+        let Some(id) = self.start_voice(clip, Some(pos), src.params.clone(), &w) else { return };
+        self.source_voices.insert(e, id);
+        self.source_cache.insert(e, src);
+    }
+
+    /// Start a voice on a clip, decoded or streamed, from where a waiting
+    /// sound was left: its seek and its pause. A stream is opened at its
+    /// seek, so it starts there instead of starting and then seeking.
+    fn start_voice(&mut self, clip: Playable, emitter: Option<DVec3>, params: PlayParams, w: &Waiting) -> Option<VoiceId> {
+        let eng = self.engine()?;
+        let id = match clip {
+            Playable::Clip(clip) => {
+                let id = eng.play(clip, emitter, params);
+                if let Some(secs) = w.seek {
+                    eng.seek(id, secs);
+                }
+                id
+            }
+            Playable::Stream(info) => {
+                let looping = params.end == EndBehavior::Loop;
+                match floptle_audio::open_stream(&info, w.seek.unwrap_or(0.0), looping) {
+                    Ok(stream) => eng.play_streamed(stream, emitter, params),
+                    Err(e) => {
+                        log::warn!("audio: {e}");
+                        return None;
+                    }
+                }
+            }
+        };
         if w.paused {
             eng.set_paused(id, true);
         }
-        self.source_voices.insert(e, id);
-        self.source_cache.insert(e, src);
+        Some(id)
+    }
+
+    /// Start a script sound whose clip is in, and the fades its start asked
+    /// for: its own fade in, and the fade out of the sound a crossfade takes
+    /// over from, begun on the same block so the two meet.
+    fn begin_sound(&mut self, h: u32, clip: Playable, emitter: Option<DVec3>, w: Waiting) {
+        let Some((params, start)) = self.sounds.get(&h).map(|s| (s.params.clone(), s.start.clone())) else { return };
+        let Some(id) = self.start_voice(clip, emitter, params, &w) else {
+            self.sounds.remove(&h);
+            self.hand_over(&start);
+            return;
+        };
+        if let Some(s) = self.sounds.get_mut(&h) {
+            s.voice = Ok(id);
+        }
+        if let Some(secs) = start.fade_in.filter(|s| *s > 0.0)
+            && let Some(eng) = self.engine()
+        {
+            eng.fade(id, Some(0.0), 1.0, secs, start.fade_curve, false);
+        }
+        self.hand_over(&start);
+    }
+
+    /// The sound a crossfade takes over from fades out now. Also when the
+    /// new one could not start: the script asked for the old one to go.
+    fn hand_over(&mut self, start: &PlayStart) {
+        if let Some(old) = start.replaces {
+            let fade = start.fade_in.map(|secs| StopFade { secs, curve: start.fade_curve });
+            self.stop_sound(old, fade);
+        }
+    }
+
+    /// `sound:stop`: a declick, or a fade out that ends it. A sound still
+    /// waiting for its clip never started, so it is simply let go.
+    fn stop_sound(&mut self, handle: u32, fade: Option<StopFade>) {
+        match self.sounds.get(&handle).map(|s| s.live()) {
+            Some(Some(v)) => {
+                if let Some(eng) = self.engine() {
+                    match fade {
+                        Some(f) if f.secs > 0.0 => eng.fade(v, None, 0.0, f.secs, f.curve, true),
+                        _ => eng.stop(v),
+                    }
+                }
+            }
+            Some(None) => {
+                self.sounds.remove(&handle);
+            }
+            None => {}
+        }
     }
 
     /// Start every sound whose clip has come in since the last frame, let go
@@ -285,31 +365,20 @@ impl AudioSystem {
             self.sounds.iter().filter(|(_, s)| s.voice.is_err()).map(|(h, _)| *h).collect();
         for h in handles {
             let Some(Err(w)) = self.sounds.get(&h).map(|s| s.voice.clone()) else { continue };
-            match self.clips.peek(&w.clip) {
+            match self.clips.peek(&w.clip, w.mode) {
                 ClipState::Loading => {}
                 ClipState::Failed => {
-                    self.sounds.remove(&h);
+                    if let Some(s) = self.sounds.remove(&h) {
+                        self.hand_over(&s.start);
+                    }
                 }
                 ClipState::Ready(clip) => {
-                    let (follow, params) = {
-                        let s = &self.sounds[&h];
-                        (s.follow, s.params.clone())
-                    };
+                    let follow = self.sounds[&h].follow;
                     let emitter = match follow {
                         Some(f) => Some(Self::world_pos(world, f)),
                         None => w.emitter,
                     };
-                    let Some(eng) = self.engine() else { continue };
-                    let id = eng.play(clip, emitter, params);
-                    if let Some(secs) = w.seek {
-                        eng.seek(id, secs);
-                    }
-                    if w.paused {
-                        eng.set_paused(id, true);
-                    }
-                    if let Some(s) = self.sounds.get_mut(&h) {
-                        s.voice = Ok(id);
-                    }
+                    self.begin_sound(h, clip, emitter, w);
                 }
             }
         }
@@ -337,7 +406,7 @@ impl AudioSystem {
                 }
                 continue;
             }
-            match self.clips.peek(&w.clip) {
+            match self.clips.peek(&w.clip, LoadMode::Auto) {
                 ClipState::Loading => {}
                 ClipState::Failed => {
                     self.source_waiting.remove(&e);
@@ -351,7 +420,7 @@ impl AudioSystem {
 
         // ---- the Assets browser's audition -----------------------------------
         if let Some(key) = self.preview_waiting.clone() {
-            match self.clips.peek(&key) {
+            match self.clips.peek(&key, LoadMode::Auto) {
                 ClipState::Loading => {}
                 ClipState::Failed => self.preview_waiting = None,
                 ClipState::Ready(clip) => {
@@ -573,7 +642,7 @@ impl AudioSystem {
         let mut mixer_dirty = false;
         for cmd in cmds {
             match cmd {
-                AudioCmd::Play { handle, clip, at, params } => {
+                AudioCmd::Play { handle, clip, at, params, start } => {
                     self.note_track(&params.track);
                     // Checked before the clip: a host with no output (a
                     // dedicated server) has no reason to decode a thing.
@@ -594,27 +663,26 @@ impl AudioSystem {
                             }
                         }
                     };
-                    let voice = match self.clips.get(root, &clip) {
-                        ClipState::Failed => continue,
-                        ClipState::Loading => Err(Waiting { clip, emitter, ..Default::default() }),
-                        ClipState::Ready(clip) => match self.engine() {
-                            Some(eng) => Ok(eng.play(clip, emitter, params.clone())),
-                            None => continue,
-                        },
+                    let mode = match start.stream {
+                        None => LoadMode::Auto,
+                        Some(true) => LoadMode::Stream,
+                        Some(false) => LoadMode::Full,
                     };
-                    self.sounds.insert(handle, ScriptSound { voice, follow, params });
-                }
-                AudioCmd::Stop { handle } => match self.sounds.get(&handle).map(|s| s.live()) {
-                    Some(Some(v)) => {
-                        if let Some(eng) = self.engine() {
-                            eng.stop(v);
+                    let state = self.clips.get_as(root, &clip, mode);
+                    let waiting = Waiting { clip, mode, emitter, ..Default::default() };
+                    let start = *start;
+                    match state {
+                        ClipState::Failed => self.hand_over(&start),
+                        ClipState::Loading => {
+                            self.sounds.insert(handle, ScriptSound { voice: Err(waiting), follow, params, start });
+                        }
+                        ClipState::Ready(clip) => {
+                            self.sounds.insert(handle, ScriptSound { voice: Err(waiting.clone()), follow, params, start });
+                            self.begin_sound(handle, clip, emitter, waiting);
                         }
                     }
-                    Some(None) => {
-                        self.sounds.remove(&handle);
-                    }
-                    None => {}
-                },
+                }
+                AudioCmd::Stop { handle, fade } => self.stop_sound(handle, fade),
                 AudioCmd::Pause { handle, paused } => {
                     let Some(s) = self.sounds.get_mut(&handle) else { continue };
                     match &mut s.voice {
@@ -902,12 +970,9 @@ impl AudioSystem {
         }
     }
 
-    fn preview_start(&mut self, clip: ClipRef) {
-        if let Some(eng) = self.engine() {
-            let params =
-                PlayParams { mode: SpatialMode::Flat, ..Default::default() };
-            self.preview = Some(eng.play(clip, None, params));
-        }
+    fn preview_start(&mut self, clip: Playable) {
+        let params = PlayParams { mode: SpatialMode::Flat, ..Default::default() };
+        self.preview = self.start_voice(clip, None, params, &Waiting::default());
     }
 
     pub fn stop_preview(&mut self) {
@@ -941,7 +1006,7 @@ mod tests {
     }
 
     fn play(handle: u32, clip: &str) -> AudioCmd {
-        AudioCmd::Play { handle, clip: clip.into(), at: AudioAt::Flat, params: Box::default() }
+        AudioCmd::Play { handle, clip: clip.into(), at: AudioAt::Flat, params: Box::default(), start: Box::default() }
     }
 
     /// Pump until the sound has a voice, or give up.
@@ -1028,7 +1093,7 @@ mod tests {
     }
 
     fn play_with(handle: u32, clip: &str, params: PlayParams) -> AudioCmd {
-        AudioCmd::Play { handle, clip: clip.into(), at: AudioAt::Flat, params: Box::new(params) }
+        AudioCmd::Play { handle, clip: clip.into(), at: AudioAt::Flat, params: Box::new(params), start: Box::default() }
     }
 
     /// **`audio.limit` caps a group in the real mixer, and the count comes
@@ -1078,7 +1143,7 @@ mod tests {
     fn the_world_lowpass_reaches_the_mixer_and_spares_listener_space() {
         let root = project("medium", &["tone.ogg"]);
         let world = World::default();
-        let sine: crate::audio_clips::Decoder = std::sync::Arc::new(|_: &Path| {
+        let sine: crate::audio_clips::Decoder = crate::audio_clips::whole(|_: &Path| {
             Ok(floptle_audio::Clip {
                 sample_rate: 48_000,
                 channels: 1,
@@ -1098,7 +1163,7 @@ mod tests {
                 &root,
                 vec![
                     AudioCmd::WorldLowpass { hz: medium },
-                    AudioCmd::Play { handle: 1, clip: "audio/tone.ogg".into(), at: AudioAt::Pos([0.0, 0.0, -1.0]), params: Box::new(params) },
+                    AudioCmd::Play { handle: 1, clip: "audio/tone.ogg".into(), at: AudioAt::Pos([0.0, 0.0, -1.0]), params: Box::new(params), start: Box::default() },
                 ],
             );
             until_live(&mut a, &world, &root, 1);
@@ -1156,7 +1221,7 @@ mod tests {
         a.apply_script_commands(
             &world,
             &root,
-            vec![AudioCmd::Play { handle: 4, clip: "audio/hit.ogg".into(), at: AudioAt::Pos([0.0, 0.0, -51.0]), params: Box::new(params) }],
+            vec![AudioCmd::Play { handle: 4, clip: "audio/hit.ogg".into(), at: AudioAt::Pos([0.0, 0.0, -51.0]), params: Box::new(params), start: Box::default() }],
         );
         until_live(&mut a, &world, &root, 4);
         a.advance(&world, &root, Listener::default());
@@ -1204,7 +1269,7 @@ mod tests {
         let mut a = system(decode);
 
         a.apply_script_commands(&world, &root, vec![play(1, "audio/track.mp3"), play(2, "audio/other.mp3")]);
-        a.apply_script_commands(&world, &root, vec![AudioCmd::Stop { handle: 1 }]);
+        a.apply_script_commands(&world, &root, vec![AudioCmd::Stop { handle: 1, fade: None }]);
         assert!(!a.script_info().sounds.contains_key(&1), "a stopped sound still reads as playing");
 
         open.send(()).unwrap();
@@ -1237,9 +1302,9 @@ mod tests {
         let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let inner = fixed(16);
-        let decode: crate::audio_clips::Decoder = std::sync::Arc::new(move |p: &Path| {
+        let decode: crate::audio_clips::Decoder = std::sync::Arc::new(move |p: &Path, m| {
             seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            inner(p)
+            inner(p, m)
         });
         let mut a = AudioSystem {
             engine_failed: true,
@@ -1251,5 +1316,153 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "decoded with nothing to play it on");
         assert_eq!(a.clip_status("audio/track.mp3"), Some(true), "a preload must not wait forever on a server");
+    }
+
+    // ---- streaming, fades, crossfades ----------------------------------------
+
+    /// A 16-bit mono WAV of `secs` of a constant `level`: what is heard is
+    /// exactly the gain on it.
+    fn constant_wav(path: &Path, secs: f32, level: f32) {
+        let rate = 8_000u32;
+        let n = (rate as f32 * secs) as usize;
+        let mut b = Vec::with_capacity(44 + n * 2);
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + n as u32 * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        for v in [1u16, 1] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(&rate.to_le_bytes());
+        b.extend_from_slice(&(rate * 2).to_le_bytes());
+        for v in [2u16, 16] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(n as u32 * 2).to_le_bytes());
+        let s = (level * 32_767.0) as i16;
+        for _ in 0..n {
+            b.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    /// An `AudioSystem` mixed by hand with the real decoder, and a renderer
+    /// that hands back the left channel.
+    fn offline_real() -> (AudioSystem, impl FnMut(usize) -> Vec<f32>) {
+        let (engine, mut render) = AudioEngine::offline(48_000);
+        let a = AudioSystem { engine: Some(engine), ..Default::default() };
+        (a, move |frames: usize| {
+            let mut buf = vec![0.0f32; frames * 2];
+            render(&mut buf);
+            buf.iter().step_by(2).copied().collect()
+        })
+    }
+
+    fn play_start(handle: u32, clip: &str, looped: bool, start: PlayStart) -> AudioCmd {
+        let params = PlayParams { end: if looped { EndBehavior::Loop } else { EndBehavior::Stop }, ..Default::default() };
+        AudioCmd::Play { handle, clip: clip.into(), at: AudioAt::Flat, params: Box::new(params), start: Box::new(start) }
+    }
+
+    /// Render until `handle`'s voice has passed its stream's prime, so what
+    /// is measured next is the sound and not its start.
+    fn until_heard(a: &mut AudioSystem, render: &mut impl FnMut(usize) -> Vec<f32>, world: &World, root: &Path, handle: u32) {
+        until_live(a, world, root, handle);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(5) {
+            if render(256).iter().any(|s| s.abs() > 1e-3) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the sound never became audible");
+    }
+
+    /// **A long clip streams through the editor; a short one is decoded as
+    /// before.** The 70-second file is past the threshold, so the cache keeps
+    /// only its header, holds no decoded audio for it, and the sound plays.
+    /// A resume — play, then seek, on the same frame — starts the stream at
+    /// the place asked for.
+    #[test]
+    fn a_long_clip_streams_and_resumes_where_it_was_asked_to() {
+        let root = project("stream-long", &[]);
+        constant_wav(&root.join("audio/area.wav"), 70.0, 0.5);
+        constant_wav(&root.join("audio/hit.wav"), 0.5, 0.5);
+        let world = World::default();
+        let (mut a, mut render) = offline_real();
+        a.apply_script_commands(
+            &world,
+            &root,
+            vec![play(1, "audio/area.wav"), AudioCmd::Seek { handle: 1, secs: 42.0 }, play(2, "audio/hit.wav")],
+        );
+        until_heard(&mut a, &mut render, &world, &root, 1);
+        until_live(&mut a, &world, &root, 2);
+        assert_eq!(a.clips.resident_bytes(), 4 * 4_000, "only the short clip is held decoded");
+        assert!(matches!(a.clips.peek("audio/area.wav", LoadMode::Auto), ClipState::Ready(Playable::Stream(_))));
+        assert!(matches!(a.clips.peek("audio/hit.wav", LoadMode::Auto), ClipState::Ready(Playable::Clip(_))));
+        render(4_800);
+        let info = a.script_info();
+        let at = info.sounds[&1].position;
+        assert!((42.0..42.5).contains(&at), "resumed at {at} s, not 42");
+        assert_eq!(info.durations.get("audio/area.wav"), Some(&70.0), "audio.duration knows a streamed clip's length");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **A fade out runs on the mix's clock, not the game's.** With no game
+    /// frame at all after `stop{ fade = 0.5 }` — a game paused, or hitched —
+    /// the sound falls on its curve and is gone half a second later.
+    #[test]
+    fn a_fade_out_runs_with_no_game_frames() {
+        let root = project("fade-paused", &[]);
+        constant_wav(&root.join("audio/music.wav"), 5.0, 0.5);
+        let world = World::default();
+        let (mut a, mut render) = offline_real();
+        a.apply_script_commands(&world, &root, vec![play_start(1, "audio/music.wav", true, PlayStart::default())]);
+        until_heard(&mut a, &mut render, &world, &root, 1);
+        let full = render(2_400)[2_000];
+        let fade = StopFade { secs: 0.5, curve: floptle_audio::FadeCurve::EqualPower };
+        a.apply_script_commands(&world, &root, vec![AudioCmd::Stop { handle: 1, fade: Some(fade) }]);
+        // From here on nothing ticks the game: only the mix runs.
+        let out = render(12_000);
+        let want = full * (12_000.0f32 / 24_000.0 * std::f32::consts::FRAC_PI_2).cos();
+        assert!((out[11_999] - want).abs() < full * 0.02, "a quarter second in: {} vs {want}", out[11_999]);
+        let out = render(12_288 + 1_024);
+        assert!(out[11_990] > 0.0, "the fade ended early");
+        assert!(out[12_000..].iter().all(|s| s.abs() < 1e-6), "still heard after its fade: {:?}", &out[11_995..12_005]);
+        let eng = a.engine.as_ref().unwrap();
+        assert!(eng.drain_finished().len() == 1, "the voice did not end with its fade");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **A crossfade hands over without a dip or a gap, and frees the old
+    /// sound.** The new clip is still being read when the crossfade is asked
+    /// for, and the old one plays on at full until it can start. Linear on
+    /// two equal signals sums to exactly the level of one, through the whole
+    /// fade; afterwards the old sound has ended and only the new one is
+    /// left.
+    #[test]
+    fn a_crossfade_holds_the_level_and_frees_the_old_sound() {
+        let root = project("crossfade", &[]);
+        constant_wav(&root.join("audio/a.wav"), 3.0, 0.5);
+        constant_wav(&root.join("audio/b.wav"), 3.0, 0.5);
+        let world = World::default();
+        let (mut a, mut render) = offline_real();
+        a.apply_script_commands(&world, &root, vec![play_start(1, "audio/a.wav", true, PlayStart::default())]);
+        until_heard(&mut a, &mut render, &world, &root, 1);
+        let full = render(2_400)[2_000];
+        let start = PlayStart { fade_in: Some(0.5), fade_curve: floptle_audio::FadeCurve::Linear, replaces: Some(1), ..Default::default() };
+        a.apply_script_commands(&world, &root, vec![play_start(2, "audio/b.wav", true, start)]);
+        assert!(a.sounds[&2].voice.is_err(), "the fixture: b is still being read");
+        let waiting = render(4_800);
+        assert!(waiting.iter().all(|s| (s - full).abs() < 1e-4), "the old sound dipped before the new one could start");
+        until_live(&mut a, &world, &root, 2);
+        let out = render(36_000);
+        let worst = out.iter().map(|s| (s - full).abs()).fold(0.0f32, f32::max);
+        assert!(worst < full * 0.01, "the crossfade moved the level by {worst} (of {full})");
+        a.advance(&world, &root, Listener::default());
+        assert!(!a.sounds.contains_key(&1), "the old sound is still held after its fade out");
+        assert_eq!(a.live_voices(), 1);
+        assert_eq!(a.engine.as_ref().unwrap().active_voices(), 1, "the mixer still has the old voice");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

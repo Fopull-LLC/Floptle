@@ -9,10 +9,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use floptle_audio::{EndBehavior, Falloff, PlayParams, SpatialMode};
+use floptle_audio::{EndBehavior, FadeCurve, Falloff, PlayParams, SpatialMode};
 use mlua::{Lua, Table, Value};
 
-use crate::{AudioAt, AudioCmd, AudioInfo};
+use crate::{AudioAt, AudioCmd, AudioInfo, PlayStart, StopFade};
 
 /// The shared bridges the `audio` closures capture.
 pub(crate) struct AudioBridges {
@@ -26,8 +26,40 @@ pub(crate) struct AudioBridges {
 pub(crate) const PLAY_KEYS: &[&str] = &[
     "volume", "pitch", "pan", "minDistance", "maxDistance", "mode", "falloff", "track",
     "endBehavior", "loop", "sends", "lowpass", "group", "priority", "airAbsorption",
-    "lowpassFalloff", "listenerSpace",
+    "lowpassFalloff", "listenerSpace", "stream", "fadeIn", "fadeCurve",
 ];
+
+/// `audio.crossfade` reads `audio.play`'s options, except `fadeIn`: its
+/// seconds are the fade in.
+pub(crate) const CROSSFADE_KEYS: &[&str] = &[
+    "volume", "pitch", "pan", "track", "endBehavior", "loop", "sends", "lowpass", "group",
+    "priority", "stream", "fadeCurve",
+];
+
+/// What `sound:stop{...}` reads.
+pub(crate) const STOP_KEYS: &[&str] = &["fade", "curve"];
+
+/// The longest fade the engine takes, in seconds: an hour. Past it a number
+/// is a unit mistake (milliseconds), and saying so beats a fade nobody hears.
+const MAX_FADE_SECS: f64 = 3600.0;
+
+fn fade_curve(t: &Table, call: &str, key: &str) -> mlua::Result<FadeCurve> {
+    match crate::opts::opt_str(t, call, key)? {
+        Some(s) => crate::opts::parse_enum(call, key, &s, FadeCurve::ACCEPTS, FadeCurve::parse),
+        None => Ok(FadeCurve::default()),
+    }
+}
+
+/// The options of a play that are about how it starts: `stream`, `fadeIn`,
+/// `fadeCurve`. The keys were checked by [`parse_params`].
+fn parse_start(opts: Option<&Table>, call: &str) -> mlua::Result<PlayStart> {
+    let mut start = PlayStart::default();
+    let Some(t) = opts else { return Ok(start) };
+    start.stream = crate::opts::opt_bool(t, call, "stream")?;
+    start.fade_in = crate::opts::opt_num(t, call, "fadeIn", 0.0, MAX_FADE_SECS)?.map(|v| v as f32);
+    start.fade_curve = fade_curve(t, call, "fadeCurve")?;
+    Ok(start)
+}
 
 /// Read a play-options table into `PlayParams`, refusing anything it does not
 /// understand.
@@ -38,11 +70,14 @@ pub(crate) const PLAY_KEYS: &[&str] = &[
 /// positional sound played flat at full volume everywhere is a mix that merely
 /// sounds wrong.
 fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
+    parse_params_for(opts, "audio.play", PLAY_KEYS)
+}
+
+fn parse_params_for(opts: Option<&Table>, call: &str, keys: &[&str]) -> mlua::Result<PlayParams> {
     use crate::opts::{check_keys, parse_enum};
-    const CALL: &str = "audio.play";
     let mut p = PlayParams::default();
     let Some(t) = opts else { return Ok(p) };
-    check_keys(t, PLAY_KEYS, CALL)?;
+    check_keys(t, keys, call)?;
     let num = |key: &str| t.raw_get::<f64>(key).ok();
     if let Some(v) = num("volume") {
         p.volume = v as f32;
@@ -63,17 +98,17 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
     // parser's own `ACCEPTS` list — so the message cannot describe a behaviour the
     // code does not have.
     if let Ok(s) = t.raw_get::<String>("mode") {
-        p.mode = parse_enum(CALL, "mode", &s, SpatialMode::ACCEPTS, SpatialMode::parse)?;
+        p.mode = parse_enum(call, "mode", &s, SpatialMode::ACCEPTS, SpatialMode::parse)?;
     }
     if let Ok(s) = t.raw_get::<String>("falloff") {
-        p.falloff = parse_enum(CALL, "falloff", &s, Falloff::ACCEPTS, Falloff::parse)?;
+        p.falloff = parse_enum(call, "falloff", &s, Falloff::ACCEPTS, Falloff::parse)?;
     }
     if let Ok(s) = t.raw_get::<String>("track") {
         p.track = s;
     }
     if let Ok(s) = t.raw_get::<String>("endBehavior") {
         p.end =
-            parse_enum(CALL, "endBehavior", &s, EndBehavior::ACCEPTS, EndBehavior::parse)?;
+            parse_enum(call, "endBehavior", &s, EndBehavior::ACCEPTS, EndBehavior::parse)?;
     }
     // `loop = true` is the friendlier spelling of endBehavior = "Loop".
     if let Ok(true) = t.raw_get::<bool>("loop") {
@@ -82,7 +117,7 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
     match t.raw_get::<Value>("sends")? {
         Value::Nil => {}
         v => {
-            for (track, level) in crate::voice_api::read_sends(v, CALL)? {
+            for (track, level) in crate::voice_api::read_sends(v, call)? {
                 p.set_send(&track, level);
             }
         }
@@ -95,7 +130,7 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
         Value::String(s) => p.group = s.to_str()?.to_string(),
         v => {
             return Err(mlua::Error::runtime(format!(
-                "{CALL}: `group` takes a group name (a string), got {}",
+                "{call}: `group` takes a group name (a string), got {}",
                 v.type_name()
             )));
         }
@@ -103,7 +138,7 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
     if let Some(v) = num("priority") {
         p.priority = v.round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
     }
-    if let Some(v) = crate::opts::opt_num(t, CALL, "airAbsorption", 0.0, 1.0e6)? {
+    if let Some(v) = crate::opts::opt_num(t, call, "airAbsorption", 0.0, 1.0e6)? {
         p.air_absorption = v as f32;
     }
     match t.raw_get::<Value>("listenerSpace")? {
@@ -111,7 +146,7 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
         Value::Boolean(b) => p.listener_space = b,
         v => {
             return Err(mlua::Error::runtime(format!(
-                "{CALL}: `listenerSpace` is true or false, got {}",
+                "{call}: `listenerSpace` is true or false, got {}",
                 v.type_name()
             )));
         }
@@ -121,10 +156,10 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
         Value::Table(c) => {
             check_keys(&c, &["near", "far"], "audio.play lowpassFalloff")?;
             let hz = |k: &str| -> mlua::Result<f32> {
-                match crate::opts::opt_num(&c, CALL, k, 1.0, 1.0e6)? {
+                match crate::opts::opt_num(&c, call, k, 1.0, 1.0e6)? {
                     Some(v) => Ok(v as f32),
                     None => Err(mlua::Error::runtime(format!(
-                        "{CALL}: `lowpassFalloff` is {{near = Hz, far = Hz}}, and `{k}` is missing"
+                        "{call}: `lowpassFalloff` is {{near = Hz, far = Hz}}, and `{k}` is missing"
                     ))),
                 }
             };
@@ -132,7 +167,7 @@ fn parse_params(opts: Option<&Table>) -> mlua::Result<PlayParams> {
         }
         v => {
             return Err(mlua::Error::runtime(format!(
-                "{CALL}: `lowpassFalloff` is {{near = Hz, far = Hz}}, got {}",
+                "{call}: `lowpassFalloff` is {{near = Hz, far = Hz}}, got {}",
                 v.type_name()
             )));
         }
@@ -164,24 +199,56 @@ fn as_f64(v: &Value) -> Option<f64> {
     }
 }
 
+/// The table a script holds for a sound it started.
+fn sound_handle(lua: &Lua, handle: u32) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("__sound", handle)?;
+    if let Ok(mt) = lua.named_registry_value::<Table>("floptle_sound_mt") {
+        t.set_metatable(Some(mt));
+    }
+    Ok(t)
+}
+
 pub(crate) fn install_audio_api(lua: &Lua, b: &AudioBridges) -> mlua::Result<()> {
     // ---- the sound handle (returned by audio.play) --------------------------
     let methods = lua.create_table()?;
-    for (name, make) in [
-        ("stop", 0u8),
-        ("pause", 1),
-        ("resume", 2),
-    ] {
+    for (name, paused) in [("pause", true), ("resume", false)] {
         let cmds = b.commands.clone();
         methods.set(
             name,
             lua.create_function(move |_, this: Table| {
                 let id: u32 = this.raw_get("__sound")?;
-                cmds.borrow_mut().push(match make {
-                    0 => AudioCmd::Stop { handle: id },
-                    1 => AudioCmd::Pause { handle: id, paused: true },
-                    _ => AudioCmd::Pause { handle: id, paused: false },
-                });
+                cmds.borrow_mut().push(AudioCmd::Pause { handle: id, paused });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        // s:stop([{ fade = seconds, curve = "equalPower" | "linear" }]) —
+        // with a fade, it fades out over that long on the mix's own clock
+        // (so it carries on under a paused game) and then stops.
+        let cmds = b.commands.clone();
+        methods.set(
+            "stop",
+            lua.create_function(move |_, (this, opts): (Table, Value)| {
+                const CALL: &str = "sound:stop";
+                let id: u32 = this.raw_get("__sound")?;
+                let fade = match opts {
+                    Value::Nil => None,
+                    Value::Table(t) => {
+                        crate::opts::check_keys(&t, STOP_KEYS, CALL)?;
+                        let secs = crate::opts::opt_num(&t, CALL, "fade", 0.0, MAX_FADE_SECS)?;
+                        let curve = fade_curve(&t, CALL, "curve")?;
+                        secs.map(|s| StopFade { secs: s as f32, curve })
+                    }
+                    v => {
+                        return Err(mlua::Error::runtime(format!(
+                            "{CALL}: takes nothing, or options by name as in sound:stop{{ fade = 2 }}; got {}",
+                            v.type_name()
+                        )));
+                    }
+                };
+                cmds.borrow_mut().push(AudioCmd::Stop { handle: id, fade });
                 Ok(())
             })?,
         )?;
@@ -432,6 +499,7 @@ pub(crate) fn install_audio_api(lua: &Lua, b: &AudioBridges) -> mlua::Result<()>
                         _ => (AudioAt::Flat, None),
                     };
                     let params = parse_params(opts.as_ref())?;
+                    let start = parse_start(opts.as_ref(), "audio.play")?;
                     let handle = {
                         let mut n = next.borrow_mut();
                         *n += 1;
@@ -442,15 +510,68 @@ pub(crate) fn install_audio_api(lua: &Lua, b: &AudioBridges) -> mlua::Result<()>
                         clip,
                         at,
                         params: Box::new(params),
+                        start: Box::new(start),
                     });
-                    let t = lua.create_table()?;
-                    t.raw_set("__sound", handle)?;
-                    if let Ok(mt) = lua.named_registry_value::<Table>("floptle_sound_mt") {
-                        t.set_metatable(Some(mt));
-                    }
-                    Ok(t)
+                    sound_handle(lua, handle)
                 },
             )?,
+        )?;
+    }
+    {
+        // audio.crossfade(from, clip, seconds [, opts]) → the new sound.
+        // `from` (a sound, or nil) fades out over `seconds` as `clip` fades
+        // in, both starting the moment the new one can play, so a clip
+        // still loading never leaves a gap. Flat, like music.
+        let cmds = b.commands.clone();
+        let next = b.next_handle.clone();
+        audio.set(
+            "crossfade",
+            lua.create_function(move |lua, (from, clip, secs, opts): (Value, String, f64, Option<Table>)| {
+                const CALL: &str = "audio.crossfade";
+                let from = match from {
+                    Value::Nil => None,
+                    Value::Table(t) => match t.raw_get::<Option<u32>>("__sound")? {
+                        Some(h) => Some(h),
+                        None => {
+                            return Err(mlua::Error::runtime(format!(
+                                "{CALL}(from, clip, seconds [, opts]): `from` is a sound audio.play returned, or nil"
+                            )));
+                        }
+                    },
+                    v => {
+                        return Err(mlua::Error::runtime(format!(
+                            "{CALL}(from, clip, seconds [, opts]): `from` is a sound audio.play returned, or nil; got {}",
+                            v.type_name()
+                        )));
+                    }
+                };
+                let secs = crate::opts::require_range(CALL, "seconds", secs, 0.0, MAX_FADE_SECS)?;
+                if let Some(t) = &opts
+                    && t.raw_get::<Value>("fadeIn")? != Value::Nil
+                {
+                    return Err(mlua::Error::runtime(format!(
+                        "{CALL}: no option called `fadeIn` here; the crossfade's seconds are its fade in"
+                    )));
+                }
+                let mut params = parse_params_for(opts.as_ref(), CALL, CROSSFADE_KEYS)?;
+                params.mode = SpatialMode::Flat;
+                let mut start = parse_start(opts.as_ref(), CALL)?;
+                start.fade_in = Some(secs as f32);
+                start.replaces = from;
+                let handle = {
+                    let mut n = next.borrow_mut();
+                    *n += 1;
+                    *n
+                };
+                cmds.borrow_mut().push(AudioCmd::Play {
+                    handle,
+                    clip,
+                    at: AudioAt::Flat,
+                    params: Box::new(params),
+                    start: Box::new(start),
+                });
+                sound_handle(lua, handle)
+            })?,
         )?;
     }
     {

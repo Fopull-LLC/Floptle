@@ -624,7 +624,7 @@ fn audio_play_queues_and_handle_controls() {
     host.run(&mut world, &dir, 0.1, 0.1);
     let cmds = host.take_audio_commands();
     assert_eq!(cmds.len(), 4, "expected play+setVolume+play+trackVolume: {cmds:?}");
-    let AudioCmd::Play { handle, clip, at, params } = &cmds[0] else {
+    let AudioCmd::Play { handle, clip, at, params, .. } = &cmds[0] else {
         panic!("first cmd must be Play: {cmds:?}")
     };
     assert_eq!(clip, "audio/hit.ogg");
@@ -647,6 +647,97 @@ fn audio_play_queues_and_handle_controls() {
         "mixer track handle: {cmds:?}"
     );
     assert!(host.take_audio_commands().is_empty(), "drained");
+}
+
+/// **Streaming, fades and crossfades reach the engine by name, and anything
+/// else is refused by name.** `stream`, `fadeIn` and `fadeCurve` ride on the
+/// play; `sound:stop{ fade }` carries its fade; `audio.crossfade` fades in the
+/// new sound over its seconds and names the sound it takes over from. A plain
+/// `audio.play` starts exactly as before, and a plain `stop()` is the usual
+/// declick. Misspelled or misplaced options are errors that say what was
+/// wrong.
+#[test]
+fn streaming_fades_and_crossfades_reach_the_engine() {
+    use crate::{PlayStart, StopFade};
+    use floptle_audio::FadeCurve;
+    let dir = std::env::temp_dir().join("floptle_script_test_audio_fades");
+    let _ = std::fs::create_dir_all(&dir);
+    write_script(
+        &dir,
+        "music",
+        "function start(node)\n\
+         \x20 local a = audio.play('music/area1.ogg', { stream = true, fadeIn = 2, loop = true })\n\
+         \x20 local b = audio.crossfade(a, 'music/area2.ogg', 3, { loop = true, fadeCurve = 'linear', volume = 0.8 })\n\
+         \x20 b:stop{ fade = 1.5, curve = 'Linear' }\n\
+         \x20 a:stop()\n\
+         \x20 audio.play('sfx/hit.ogg', { stream = false })\n\
+         \x20 audio.crossfade(nil, 'music/area3.ogg', 0.5)\n\
+         \x20 for _, bad in ipairs({\n\
+         \x20   function() audio.play('x.ogg', { fadein = 1 }) end,\n\
+         \x20   function() audio.play('x.ogg', { fadeIn = -1 }) end,\n\
+         \x20   function() audio.play('x.ogg', { stream = 1 }) end,\n\
+         \x20   function() audio.play('x.ogg', { fadeCurve = 'sine' }) end,\n\
+         \x20   function() a:stop{ fade = 1, nonesuch = 2 } end,\n\
+         \x20   function() a:stop(2) end,\n\
+         \x20   function() audio.crossfade(a, 'x.ogg', 1, { fadeIn = 2 }) end,\n\
+         \x20   function() audio.crossfade(a, 'x.ogg', 1, { maxDistance = 2 }) end,\n\
+         \x20   function() audio.crossfade('a', 'x.ogg', 1) end,\n\
+         \x20 }) do\n\
+         \x20   local ok, e = pcall(bad)\n\
+         \x20   print(tostring(ok) .. ' | ' .. tostring(e))\n\
+         \x20 end\n\
+         end\n",
+    );
+    let (mut world, _e) = world_with_script("music");
+    let mut host = ScriptHost::new();
+    host.run(&mut world, &dir, 0.1, 0.1);
+    assert!(host.errors().is_empty(), "{:?}", host.errors());
+    let said: Vec<String> = host.drain_logs().into_iter().map(|l| l.msg).collect();
+    let refused: Vec<&String> = said.iter().filter(|l| l.starts_with("false | ")).collect();
+    assert_eq!(refused.len(), 9, "every bad call is refused: {said:#?}");
+    for (line, why) in refused.iter().zip([
+        "no option called `fadein` (did you mean `fadeIn`?)",
+        "`fadeIn = -1` is outside",
+        "`stream` takes true or false",
+        "`fadeCurve = \"sine\"` is not a name I know — it takes equalPower, linear",
+        "sound:stop: no option called `nonesuch`",
+        "sound:stop: takes nothing, or options by name",
+        "the crossfade's seconds are its fade in",
+        "audio.crossfade: no option called `maxDistance`",
+        "`from` is a sound audio.play returned, or nil",
+    ]) {
+        assert!(line.contains(why), "expected {why:?} in {line:?}");
+    }
+
+    let cmds = host.take_audio_commands();
+    let plays: Vec<(&u32, &String, &floptle_audio::PlayParams, &PlayStart)> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            AudioCmd::Play { handle, clip, params, start, .. } => Some((handle, clip, &**params, &**start)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(plays.len(), 4, "{cmds:?}");
+    let (a, _, _, sa) = plays[0];
+    assert_eq!(*sa, PlayStart { stream: Some(true), fade_in: Some(2.0), ..Default::default() });
+    let (b, clip, pb, sb) = plays[1];
+    assert_eq!(clip, "music/area2.ogg");
+    assert_eq!(*sb, PlayStart { stream: None, fade_in: Some(3.0), fade_curve: FadeCurve::Linear, replaces: Some(*a) });
+    assert_eq!((pb.volume, pb.end, pb.mode), (0.8, floptle_audio::EndBehavior::Loop, floptle_audio::SpatialMode::Flat));
+    assert_eq!(*plays[2].3, PlayStart { stream: Some(false), ..Default::default() }, "stream = false");
+    assert_eq!(*plays[3].3, PlayStart { fade_in: Some(0.5), ..Default::default() }, "a crossfade from nothing");
+    let stops: Vec<(u32, Option<StopFade>)> = cmds
+        .iter()
+        .filter_map(|c| match c {
+            AudioCmd::Stop { handle, fade } => Some((*handle, *fade)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stops,
+        vec![(*b, Some(StopFade { secs: 1.5, curve: FadeCurve::Linear })), (*a, None)],
+        "a faded stop carries its fade; a plain one carries none"
+    );
 }
 
 /// **A sound joins a voice group, and a script caps the group.** `group`

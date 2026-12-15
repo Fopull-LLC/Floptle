@@ -104,6 +104,17 @@ pub fn read<P: AsRef<Path>>(path: P) -> io::Result<Vec<u8>> {
     lock().as_ref().ok_or_else(unmounted)?.fs.read(path.as_ref())
 }
 
+/// A file to read a piece at a time. The bundle is already in memory, so
+/// this is a copy of the file's bytes with a cursor over them: the same
+/// interface the desktop's open file gives, so a reader written for one
+/// works on the other.
+pub type Reader = io::Cursor<Vec<u8>>;
+
+/// Open a file for reading as it is needed. See [`Reader`].
+pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Reader> {
+    read(path).map(io::Cursor::new)
+}
+
 pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> io::Result<()> {
     let mut g = lock();
     let w = g.as_mut().ok_or_else(unmounted)?;

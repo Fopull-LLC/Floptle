@@ -66,3 +66,4 @@ web-sys = { version = "0.3", features = [
 [dev-dependencies]
 ron.workspace = true
 env_logger.workspace = true
+floptle-say = { path = "../floptle-say" }

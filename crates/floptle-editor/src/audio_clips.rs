@@ -16,25 +16,50 @@
 //! The cache only drops a clip it holds the last reference to, so the free
 //! happens here, on the main thread, and never on the audio thread in the
 //! middle of a mix.
+//!
+//! A long clip is not decoded at all: the worker reads its header, finds it
+//! longer than [`floptle_audio::STREAM_ABOVE_SECS`], and the cache keeps only
+//! that ([`Playable::Stream`]). Each play then streams it from the file, in
+//! about half a megabyte, where the whole decode of a fourteen-minute track
+//! is 300 MB. A script can force either way (`stream = true/false`); each way
+//! is cached under its own slot, so a clip played both ways is held both
+//! ways.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
-use floptle_audio::{Clip, ClipRef};
+use floptle_audio::{ClipRef, LoadMode, Loaded, StreamInfo};
+#[cfg(test)]
+use floptle_audio::Clip;
 
 /// How much idle decoded audio is kept for the next play: room for one idle
 /// music track beside every sound effect a game is likely to have.
 pub(crate) const IDLE_BUDGET_BYTES: usize = 64 << 20;
 
-/// Turns a file into PCM. The real one is [`floptle_audio::load_clip`]; a
-/// test swaps in one it can hold back.
-pub(crate) type Decoder = Arc<dyn Fn(&Path) -> Result<Clip, String> + Send + Sync>;
+/// Turns a file into PCM, or into what it takes to stream it. The real one
+/// is [`floptle_audio::load`]; a test swaps in one it can hold back.
+pub(crate) type Decoder = Arc<dyn Fn(&Path, LoadMode) -> Result<Loaded, String> + Send + Sync>;
+
+/// A decoder that always decodes whole, from one that only knows how.
+#[cfg(test)]
+pub(crate) fn whole(f: impl Fn(&Path) -> Result<Clip, String> + Send + Sync + 'static) -> Decoder {
+    Arc::new(move |p: &Path, _: LoadMode| f(p).map(Loaded::Clip))
+}
+
+/// A clip ready to start a voice on.
+#[derive(Clone)]
+pub(crate) enum Playable {
+    /// Decoded whole.
+    Clip(ClipRef),
+    /// Its header: each play opens its own stream from the file.
+    Stream(Arc<StreamInfo>),
+}
 
 /// What a caller can do with a clip right now.
 pub(crate) enum ClipState {
-    Ready(ClipRef),
+    Ready(Playable),
     /// On a worker; ask again next frame.
     Loading,
     /// Missing or undecodable. Said once, when it was found out.
@@ -42,8 +67,8 @@ pub(crate) enum ClipState {
 }
 
 enum Slot {
-    Loading { rx: Receiver<Result<Clip, String>>, pinned: bool },
-    Ready { clip: ClipRef, used: u64, pinned: bool },
+    Loading { rx: Receiver<Result<Loaded, String>>, pinned: bool },
+    Ready { clip: Playable, used: u64, pinned: bool },
     Failed,
 }
 
@@ -61,12 +86,34 @@ pub(crate) struct ClipCache {
 
 impl Default for ClipCache {
     fn default() -> Self {
-        Self::with_decoder(Arc::new(|p: &Path| floptle_audio::load_clip(p)), IDLE_BUDGET_BYTES)
+        Self::with_decoder(Arc::new(floptle_audio::load), IDLE_BUDGET_BYTES)
     }
 }
 
-fn bytes(c: &Clip) -> usize {
-    c.samples.len() * std::mem::size_of::<f32>()
+/// Decoded bytes this cache would free by dropping it, when nothing else
+/// holds it. A stream's header is nothing next to a clip.
+fn idle_bytes(c: &Playable) -> Option<usize> {
+    match c {
+        Playable::Clip(c) if Arc::strong_count(c) == 1 => Some(c.samples.len() * std::mem::size_of::<f32>()),
+        Playable::Clip(_) => None,
+        Playable::Stream(_) => Some(0),
+    }
+}
+
+/// The slot a clip is cached under, asked for in `mode`: its own name for
+/// the default, and a variant of it for a forced mode, so a forced way never
+/// hands back the other.
+fn slot_key(key: &str, mode: LoadMode) -> std::borrow::Cow<'_, str> {
+    match mode {
+        LoadMode::Auto => key.into(),
+        LoadMode::Full => format!("{key}\0full").into(),
+        LoadMode::Stream => format!("{key}\0stream").into(),
+    }
+}
+
+/// The name a slot was asked for under: what `audio.duration` answers to.
+fn asked_name(slot: &str) -> &str {
+    slot.split('\0').next().unwrap_or(slot)
 }
 
 impl ClipCache {
@@ -77,7 +124,13 @@ impl ClipCache {
     /// The clip for a play: ready, or started on a worker if nothing has
     /// asked for it yet. Counts as a use, which takes a preload's pin off.
     pub(crate) fn get(&mut self, root: &Path, key: &str) -> ClipState {
-        self.request(root, key, false);
+        self.get_as(root, key, LoadMode::Auto)
+    }
+
+    /// [`get`](Self::get), decoded whole or streamed as `mode` says.
+    pub(crate) fn get_as(&mut self, root: &Path, key: &str, mode: LoadMode) -> ClipState {
+        let key = &*slot_key(key, mode);
+        self.request(root, key, mode, false);
         self.clock += 1;
         match self.slots.get_mut(key) {
             Some(Slot::Ready { clip, used, pinned }) => {
@@ -92,8 +145,8 @@ impl ClipCache {
 
     /// What [`get`](Self::get) would answer, without asking for anything or
     /// counting a use.
-    pub(crate) fn peek(&self, key: &str) -> ClipState {
-        match self.slots.get(key) {
+    pub(crate) fn peek(&self, key: &str, mode: LoadMode) -> ClipState {
+        match self.slots.get(&*slot_key(key, mode)) {
             Some(Slot::Ready { clip, .. }) => ClipState::Ready(clip.clone()),
             Some(Slot::Loading { .. }) => ClipState::Loading,
             Some(Slot::Failed) | None => ClipState::Failed,
@@ -102,7 +155,7 @@ impl ClipCache {
 
     /// Start decoding ahead of the first play, and keep the result until then.
     pub(crate) fn preload(&mut self, root: &Path, key: &str) {
-        self.request(root, key, true);
+        self.request(root, key, LoadMode::Auto, true);
         match self.slots.get_mut(key) {
             Some(Slot::Ready { pinned, .. } | Slot::Loading { pinned, .. }) => *pinned = true,
             Some(Slot::Failed) | None => {}
@@ -122,7 +175,7 @@ impl ClipCache {
     /// Read a clip in the background for what it is (its length), without a
     /// play or a preload's pin: once in, it is an idle clip like any other.
     pub(crate) fn decode(&mut self, root: &Path, key: &str) {
-        self.request(root, key, false);
+        self.request(root, key, LoadMode::Auto, false);
     }
 
     /// Every clip decoded so far, by key, with its length in seconds.
@@ -134,19 +187,19 @@ impl ClipCache {
         self.slots.values().any(|s| matches!(s, Slot::Loading { .. }))
     }
 
-    fn request(&mut self, root: &Path, key: &str, pinned: bool) {
+    fn request(&mut self, root: &Path, key: &str, mode: LoadMode, pinned: bool) {
         if key.is_empty() || self.slots.contains_key(key) {
             return;
         }
-        let Some(path) = resolve_clip_path(root, key) else {
-            log::warn!("audio: clip not found: {key}");
+        let Some(path) = resolve_clip_path(root, asked_name(key)) else {
+            log::warn!("audio: clip not found: {}", asked_name(key));
             self.slots.insert(key.to_string(), Slot::Failed);
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let decode = self.decode.clone();
         crate::worker::spawn("floptle-audio-decode", move || {
-            let _ = tx.send(decode(&path));
+            let _ = tx.send(decode(&path, mode));
         });
         self.slots.insert(key.to_string(), Slot::Loading { rx, pinned });
     }
@@ -160,10 +213,21 @@ impl ClipCache {
             let Slot::Loading { rx, pinned } = slot else { continue };
             let pinned = *pinned;
             *slot = match rx.try_recv() {
-                Ok(Ok(c)) => {
-                    let secs = if c.sample_rate > 0 { c.frames() as f64 / c.sample_rate as f64 } else { 0.0 };
-                    Arc::make_mut(&mut self.durations).insert(key.clone(), secs);
-                    Slot::Ready { clip: Arc::new(c), used: clock, pinned }
+                Ok(Ok(loaded)) => {
+                    let (clip, secs) = match loaded {
+                        Loaded::Clip(c) => {
+                            let secs = if c.sample_rate > 0 { c.frames() as f64 / c.sample_rate as f64 } else { 0.0 };
+                            (Playable::Clip(Arc::new(c)), Some(secs))
+                        }
+                        Loaded::Stream(info) => {
+                            let secs = info.duration_secs();
+                            (Playable::Stream(Arc::new(info)), secs)
+                        }
+                    };
+                    if let Some(secs) = secs {
+                        Arc::make_mut(&mut self.durations).insert(asked_name(key).to_string(), secs);
+                    }
+                    Slot::Ready { clip, used: clock, pinned }
                 }
                 Ok(Err(e)) => {
                     log::warn!("audio: {e}");
@@ -183,7 +247,7 @@ impl ClipCache {
     /// idle. Once a frame; it allocates only when there is something to drop.
     pub(crate) fn evict(&mut self) {
         let is_idle = |s: &Slot| match s {
-            Slot::Ready { clip, pinned: false, .. } if Arc::strong_count(clip) == 1 => Some(bytes(clip)),
+            Slot::Ready { clip, pinned: false, .. } => idle_bytes(clip),
             _ => None,
         };
         let mut held: usize = self.slots.values().filter_map(is_idle).sum();
@@ -194,9 +258,12 @@ impl ClipCache {
             .slots
             .iter()
             .filter_map(|(k, s)| match s {
-                Slot::Ready { clip, used, pinned: false } if Arc::strong_count(clip) == 1 => {
-                    Some((*used, k.clone(), bytes(clip)))
-                }
+                // A stream's header costs nothing to keep, so it is never
+                // dropped to make room.
+                Slot::Ready { clip, used, pinned: false } => match idle_bytes(clip) {
+                    Some(b) if b > 0 => Some((*used, k.clone(), b)),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();
@@ -213,7 +280,13 @@ impl ClipCache {
     /// Decoded bytes this cache holds, playing or not.
     #[cfg(test)]
     pub(crate) fn resident_bytes(&self) -> usize {
-        self.slots.values().map(|s| if let Slot::Ready { clip, .. } = s { bytes(clip) } else { 0 }).sum()
+        self.slots
+            .values()
+            .map(|s| match s {
+                Slot::Ready { clip: Playable::Clip(c), .. } => c.samples.len() * std::mem::size_of::<f32>(),
+                _ => 0,
+            })
+            .sum()
     }
 }
 
@@ -257,7 +330,7 @@ pub(crate) mod tests {
 
     /// A clip of `n` samples, whatever the file says.
     pub(crate) fn fixed(n: usize) -> Decoder {
-        Arc::new(move |_: &Path| Ok(Clip { sample_rate: 48_000, channels: 1, samples: vec![0.0; n] }))
+        whole(move |_: &Path| Ok(Clip { sample_rate: 48_000, channels: 1, samples: vec![0.0; n] }))
     }
 
     /// A decoder that does not finish until the test says so, and says which
@@ -267,7 +340,7 @@ pub(crate) mod tests {
         let (said, ran_on) = std::sync::mpsc::channel();
         let gate = Mutex::new(gate);
         let said = Mutex::new(said);
-        let d: Decoder = Arc::new(move |_: &Path| {
+        let d: Decoder = whole(move |_: &Path| {
             let _ = said.lock().unwrap().send(std::thread::current().id());
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
             Ok(Clip { sample_rate: 48_000, channels: 1, samples: vec![0.0; n] })

@@ -7,6 +7,7 @@
 use glam::DVec3;
 
 use crate::clip::ClipRef;
+use crate::clip_stream::{ClipStream, Read, StreamReader};
 use crate::mixer::{MixerDesc, MixerDsp};
 use crate::source::{EndBehavior, PlayParams, SpatialMode};
 use crate::spatial::{pan_gains, spatialize, Listener};
@@ -39,21 +40,139 @@ enum Source {
     /// A live stream, plus the one-sample interpolation window the resampler
     /// needs (`prev`/`next` bracket the fractional read position).
     Stream { ring: StreamRef, prev: f32, next: f32 },
+    /// A clip decoded as it plays ([`crate::clip_stream`]). Its playhead
+    /// counts frames from the start of the file and keeps counting through
+    /// each loop, so its place within a pass is the playhead modulo the
+    /// pass.
+    Streamed(StreamReader),
 }
 
 impl Source {
-    fn clip(&self) -> Option<&ClipRef> {
-        match self {
-            Self::Clip(c) => Some(c),
-            Self::Stream { .. } => None,
-        }
-    }
-
     /// The source's native rate, for the resampling step.
     fn sample_rate(&self) -> u32 {
         match self {
             Self::Clip(c) => c.sample_rate,
             Self::Stream { .. } => STREAM_RATE,
+            Self::Streamed(r) => r.sample_rate(),
+        }
+    }
+
+    /// Where the playhead `pos` is in the sound, in seconds; 0 for a live
+    /// stream, which is not partway through anything.
+    fn position_secs(&self, pos: f64) -> f32 {
+        match self {
+            Self::Clip(c) if c.sample_rate > 0 => (pos / c.sample_rate as f64) as f32,
+            Self::Streamed(r) if r.sample_rate() > 0 => {
+                let at = match r.pass_frames() {
+                    Some(pass) => pos % pass as f64,
+                    None => pos,
+                };
+                (at / r.sample_rate() as f64) as f32
+            }
+            _ => 0.0,
+        }
+    }
+}
+
+/// The shape of a fade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FadeCurve {
+    /// Rises on a quarter sine and falls on a quarter cosine, so a sound
+    /// fading out under one fading in keeps the loudness steady (their
+    /// powers sum to one). What music wants, and the default.
+    #[default]
+    EqualPower,
+    /// A straight line in amplitude. Two copies of the *same* sound
+    /// crossfaded this way sum to exactly the original.
+    Linear,
+}
+
+impl FadeCurve {
+    /// Every spelling [`Self::parse`] accepts.
+    pub const ACCEPTS: &'static [&'static str] = &["equalPower", "linear"];
+
+    /// The user-facing spelling; case-insensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "equalpower" => Some(Self::EqualPower),
+            "linear" => Some(Self::Linear),
+            _ => None,
+        }
+    }
+}
+
+/// A fade in progress on one voice: a gain on top of its volume, gliding from
+/// `from` to `to` over a time the audio thread counts in samples. It runs on
+/// the mix's own clock, so a game paused (or slowed) by its time scale keeps
+/// fading its music; a voice that is itself paused holds its fade.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    from: f32,
+    to: f32,
+    /// 0..1 through the fade; 1 = done, holding `to`.
+    t: f32,
+    /// How much `t` moves per output sample.
+    step: f32,
+    curve: FadeCurve,
+    /// End the voice once the fade is done.
+    stop: bool,
+}
+
+impl Fade {
+    /// No fade: a steady gain of 1.
+    pub const NONE: Self = Self { from: 1.0, to: 1.0, t: 1.0, step: 0.0, curve: FadeCurve::EqualPower, stop: false };
+
+    /// A fade from `from` to `to` over `secs` at `sample_rate`; `stop` ends
+    /// the voice when it is done. A fade of no length is a jump.
+    pub fn new(from: f32, to: f32, secs: f32, sample_rate: f32, curve: FadeCurve, stop: bool) -> Self {
+        let samples = secs.max(0.0) * sample_rate;
+        let (t, step) = if samples >= 1.0 { (0.0, 1.0 / samples) } else { (1.0, 0.0) };
+        Self { from: from.clamp(0.0, 4.0), to: to.clamp(0.0, 4.0), t, step, curve, stop }
+    }
+
+    /// The gain it is at.
+    pub fn gain(&self) -> f32 {
+        let t = self.t.clamp(0.0, 1.0);
+        let (a, b) = (self.from, self.to);
+        match self.curve {
+            FadeCurve::Linear => a + (b - a) * t,
+            FadeCurve::EqualPower if b >= a => a + (b - a) * (t * std::f32::consts::FRAC_PI_2).sin(),
+            // cos(pi/2) is a hair below zero in f32: a fade out ends on 0.
+            FadeCurve::EqualPower => b + (a - b) * (t * std::f32::consts::FRAC_PI_2).cos().max(0.0),
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.t >= 1.0
+    }
+
+    /// Scale a block by the fade and move it on by the block's length. The
+    /// curve is evaluated at the block's ends and drawn straight between:
+    /// a block is under 3 ms, far finer than any fade a person can hear.
+    fn apply(&mut self, l: &mut [f32], r: &mut [f32]) {
+        let n = l.len();
+        let g0 = self.gain();
+        if self.done() {
+            if g0 != 1.0 {
+                for (x, y) in l.iter_mut().zip(r.iter_mut()) {
+                    *x *= g0;
+                    *y *= g0;
+                }
+            }
+            return;
+        }
+        // The fade may end partway through the block: glide over the samples
+        // it has left, and hold the end for the rest, so it ends on time and
+        // not up to a block late.
+        let left = ((1.0 - self.t) / self.step).ceil().max(1.0) as usize;
+        let m = left.min(n);
+        self.t = if m == left { 1.0 } else { (self.t + self.step * m as f32).min(1.0) };
+        let g1 = self.gain();
+        let inc = (g1 - g0) / m.max(1) as f32;
+        for (i, (x, y)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let g = if i < m { g0 + inc * (i + 1) as f32 } else { g1 };
+            *x *= g;
+            *y *= g;
         }
     }
 }
@@ -79,6 +198,8 @@ struct Voice {
     /// gliding from; a send to a track that doesn't exist is dropped.
     sends: Vec<SendTap>,
     lowpass: LowPass,
+    /// A gain on top of everything else, for fades in and out.
+    fade: Fade,
     /// Its voice group: an index into `AudioCore::groups` plus one, so
     /// counting a group and choosing which voice gives way compares
     /// integers. 0 = in no group.
@@ -150,7 +271,7 @@ fn heard_gain(params: &PlayParams, emitter: Option<DVec3>, listener: &Listener) 
 
 impl Voice {
     fn heard(&self, listener: &Listener) -> f32 {
-        heard_gain(&self.params, self.positioned.then_some(self.emitter), listener)
+        heard_gain(&self.params, self.positioned.then_some(self.emitter), listener) * self.fade.gain()
     }
 
     /// Counted against its group: playing or paused, not already fading out.
@@ -457,6 +578,27 @@ impl AudioCore {
         self.start(id, Source::Stream { ring, prev: 0.0, next: 0.0 }, emitter, params);
     }
 
+    /// Start a voice on a clip that a decoder thread is reading as it plays
+    /// ([`crate::clip_stream`]). It starts at the frame the stream was made
+    /// to start at, once the first of it has been decoded, and plays exactly
+    /// as the same clip decoded whole would: same rate handling, same loop
+    /// point, same end.
+    pub fn play_streamed(&mut self, id: VoiceId, stream: std::sync::Arc<ClipStream>, emitter: Option<DVec3>, params: PlayParams) {
+        let reader = StreamReader::new(stream);
+        reader.set_looping(params.end == EndBehavior::Loop);
+        self.start(id, Source::Streamed(reader), emitter, params);
+    }
+
+    /// Fade a voice from `from` (or wherever its fade is now) to `to` over
+    /// `secs`, ending it at the end when `stop` is set. See [`Fade`].
+    pub fn fade(&mut self, id: VoiceId, from: Option<f32>, to: f32, secs: f32, curve: FadeCurve, stop: bool) {
+        let sr = self.sample_rate;
+        if let Some(v) = self.voice_mut(id) {
+            let from = from.unwrap_or_else(|| v.fade.gain());
+            v.fade = Fade::new(from, to, secs, sr, curve, stop);
+        }
+    }
+
     fn start(&mut self, id: VoiceId, source: Source, emitter: Option<DVec3>, params: PlayParams) {
         if self.voices.len() >= MAX_VOICES {
             self.finished.push(id);
@@ -476,10 +618,15 @@ impl AudioCore {
         lowpass.set(voice_cutoff(&params, dist, self.world_lowpass), self.sample_rate);
         // A sound that starts muffled starts muffled, not gliding into it.
         lowpass.cur = lowpass.tgt;
+        let pos = match &source {
+            Source::Streamed(r) => r.origin() as f64,
+            _ => 0.0,
+        };
         self.voices.push(Voice {
             id,
             source,
-            pos: 0.0,
+            pos,
+            fade: Fade::NONE,
             track_idx: self.mixer.track_index(&params.track),
             sends,
             lowpass,
@@ -527,12 +674,26 @@ impl AudioCore {
 
     pub fn seek(&mut self, id: VoiceId, secs: f32) {
         if let Some(v) = self.voice_mut(id) {
-            // A live stream has no timeline to seek within — the only audio
-            // that exists is what has arrived. Ignored rather than clamped to
-            // zero, which would restart the interpolation window for nothing.
-            let Some(clip) = v.source.clip() else { return };
-            let frames = clip.frames() as f64;
-            v.pos = (secs.max(0.0) as f64 * clip.sample_rate as f64).min(frames);
+            match &mut v.source {
+                Source::Clip(clip) => {
+                    let frames = clip.frames() as f64;
+                    v.pos = (secs.max(0.0) as f64 * clip.sample_rate as f64).min(frames);
+                }
+                // The decoder moves to the frame; the voice waits for it.
+                Source::Streamed(r) => {
+                    let mut frame = (secs.max(0.0) as f64 * r.sample_rate() as f64) as u64;
+                    if let Some(pass) = r.pass_frames() {
+                        frame = frame.min(pass);
+                    }
+                    r.seek(frame);
+                    v.pos = frame as f64;
+                }
+                // A live stream has no timeline to seek within — the only
+                // audio that exists is what has arrived. Ignored rather than
+                // clamped to zero, which would restart the interpolation
+                // window for nothing.
+                Source::Stream { .. } => {}
+            }
         }
     }
 
@@ -559,10 +720,7 @@ impl AudioCore {
             playing: !v.done && !v.paused,
             paused: v.paused,
             // A stream has no position: it is not partway through anything.
-            position_secs: match v.source.clip() {
-                Some(c) if c.sample_rate > 0 => (v.pos / c.sample_rate as f64) as f32,
-                _ => 0.0,
-            },
+            position_secs: v.source.position_secs(v.pos),
             audible: if v.done || v.paused || v.stopping { 0.0 } else { v.heard(&self.listener) },
         })
     }
@@ -671,6 +829,40 @@ impl AudioCore {
                         pos += step;
                     }
                 }
+                Source::Streamed(reader) => {
+                    reader.set_looping(looping);
+                    let pass = reader.pass_frames();
+                    if reader.failed() {
+                        v.done = true;
+                    }
+                    for i in 0..n {
+                        if v.done {
+                            break;
+                        }
+                        // Not looping: the end of the pass is the end, exactly
+                        // where a decoded clip's would be, even if the decoder
+                        // ran on into a next pass while the loop was on.
+                        if !looping && pass.is_some_and(|p| pos >= p as f64) {
+                            v.done = true;
+                            break;
+                        }
+                        let (sl, sr) = match reader.frame_at(pos) {
+                            Read::Frame(l, r) => (l, r),
+                            Read::End => {
+                                v.done = true;
+                                break;
+                            }
+                            // Not decoded yet: hold the place and play the
+                            // rest of the block silent, rather than skip.
+                            Read::Starved => break,
+                        };
+                        cur_l = tgt_l + smooth * (cur_l - tgt_l);
+                        cur_r = tgt_r + smooth * (cur_r - tgt_r);
+                        buf_l[i] = sl * cur_l;
+                        buf_r[i] = sr * cur_r;
+                        pos += step;
+                    }
+                }
                 // A live stream is consumed, not indexed: `pos` is the fraction
                 // between the two samples bracketing the read head, and the
                 // head advances by pulling from the ring. Mono in, so both ears
@@ -695,6 +887,7 @@ impl AudioCore {
                 }
             }
             v.lowpass.process(buf_l, buf_r);
+            v.fade.apply(buf_l, buf_r);
             // The dry path, then each wet tap. A stream's samples are pulled
             // from its ring once, above, and handed to every track here: two
             // voices on one ring would split the samples between them.
@@ -722,6 +915,12 @@ impl AudioCore {
             v.cur_l = cur_l;
             v.cur_r = cur_r;
             if v.stopping && cur_l.abs() < 1e-4 && cur_r.abs() < 1e-4 {
+                v.done = true;
+            }
+            // A fade out that was asked to stop the sound has reached the
+            // bottom: this block ended on silence, so there is nothing to
+            // declick.
+            if v.fade.stop && v.fade.done() {
                 v.done = true;
             }
         }
@@ -1349,5 +1548,191 @@ mod tests {
         let mut r2 = vec![0.0f32; 2400];
         core.render(&mut l2, &mut r2);
         assert_eq!(core.active_voices(), 0, "clip overran its duration");
+    }
+
+    // ---- streamed clips ----------------------------------------------------
+
+    /// Wait until the stream has this many frames decoded and waiting (or
+    /// has ended), so a test renders against a decoder that is keeping up,
+    /// as a real one does at real time.
+    #[cfg(feature = "backend")]
+    fn topped_up(s: &ClipStream, frames: usize) {
+        let t = std::time::Instant::now();
+        while s.buffered_frames() < frames && !s.is_ended() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10), "the decoder stalled");
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+
+    /// Render `secs` of a core in blocks no bigger than the stream keeps
+    /// ahead, topping up between them.
+    #[cfg(feature = "backend")]
+    fn render_streamed(core: &mut AudioCore, streams: &[&ClipStream], frames: usize) -> Vec<f32> {
+        let mut out = Vec::with_capacity(frames * 2);
+        let (mut l, mut r) = (vec![0.0f32; 1024], vec![0.0f32; 1024]);
+        while out.len() < frames * 2 {
+            for s in streams {
+                if !s.is_closed() {
+                    topped_up(s, 4096.min(s.pass_frames().unwrap_or(4096) as usize));
+                }
+            }
+            core.render(&mut l, &mut r);
+            out.extend(l.iter().zip(&r).flat_map(|(a, b)| [*a, *b]));
+        }
+        out.truncate(frames * 2);
+        out
+    }
+
+    /// **A streamed voice mixes exactly what the same clip decoded whole
+    /// does**: through the resampler, the gain smoother, the loop point and
+    /// the end. Two cores, one playing each, render the same samples, and the
+    /// playheads read the same place.
+    #[cfg(feature = "backend")]
+    #[test]
+    fn a_streamed_voice_mixes_exactly_what_the_decoded_clip_does() {
+        use crate::decode::{load, load_clip, open_stream, LoadMode, Loaded};
+        let path = std::env::temp_dir().join(format!("floptle-voice-stream-{}.wav", std::process::id()));
+        // Whole seconds plus an odd frame, so the seam is not on a block edge.
+        let n = 48_000 + 77;
+        let v: Vec<i16> = (0..n).flat_map(|i| [((i * 31) % 20_000) as i16 - 10_000, ((i * 17) % 9_000) as i16]).collect();
+        crate::decode::tests::write_wav_ch(&path, 48_000, 2, &v);
+        let Loaded::Stream(info) = load(&path, LoadMode::Stream).unwrap() else { panic!("not a stream") };
+        let clip: ClipRef = std::sync::Arc::new(load_clip(&path).unwrap());
+        for (looping, pitch, rate) in [(true, 1.0, 48_000.0), (false, 1.0, 48_000.0), (false, 1.0, 44_100.0), (true, 0.75, 48_000.0)] {
+            let params = PlayParams {
+                end: if looping { EndBehavior::Loop } else { EndBehavior::Stop },
+                pitch,
+                mode: SpatialMode::Flat,
+                ..Default::default()
+            };
+            let mut a = AudioCore::new(rate, 128);
+            a.play(1, clip.clone(), None, params.clone());
+            // Whole 1024-frame blocks, the size the streamed core renders in.
+            let frames = if looping { 1024 * 117 } else { 1024 * 51 };
+            let (mut l, mut r) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+            a.render(&mut l, &mut r);
+            let want: Vec<f32> = l.iter().zip(&r).flat_map(|(x, y)| [*x, *y]).collect();
+
+            let s = open_stream(&info, 0.0, looping).unwrap();
+            topped_up(&s, 4096);
+            let mut b = AudioCore::new(rate, 128);
+            b.play_streamed(1, std::sync::Arc::clone(&s), None, params.clone());
+            let got = render_streamed(&mut b, &[&s], frames);
+            // Looping at a pitch that is not 1 drifts by rounding once the
+            // decoded clip's playhead wraps and the stream's carries on, so
+            // that case is held to "inaudibly close" rather than identical.
+            let tol = if pitch != 1.0 { 1e-4 } else { 0.0 };
+            assert_eq!(got.len(), want.len());
+            let worst = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(worst <= tol, "loop {looping}, pitch {pitch}, rate {rate}: off by {worst}");
+            assert_eq!(s.starved(), 0, "the test let the decoder fall behind");
+            if looping {
+                let (pa, pb) = (a.status(1).unwrap().position_secs, b.status(1).unwrap().position_secs);
+                assert!((pa - pb).abs() < 1e-3, "pitch {pitch}: playheads: clip {pa} vs stream {pb}");
+            } else {
+                assert_eq!(b.active_voices(), 0, "the streamed voice outlived its end");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ---- fades -------------------------------------------------------------
+
+    /// A looping constant: what is heard is exactly the gain on it.
+    fn dc() -> ClipRef {
+        Arc::new(Clip { sample_rate: 48_000, channels: 1, samples: vec![0.5; 4800] })
+    }
+
+    /// The left output of a looped DC voice with `then` applied to it after
+    /// it starts, divided by the same voice untouched: the fade's own gain,
+    /// sample by sample.
+    fn fade_gain(frames: usize, then: impl Fn(&mut AudioCore)) -> (Vec<f32>, AudioCore) {
+        let loop_flat = PlayParams { end: EndBehavior::Loop, mode: SpatialMode::Flat, ..Default::default() };
+        let mut plain = AudioCore::new(48_000.0, 128);
+        plain.play(1, dc(), None, loop_flat.clone());
+        let mut faded = AudioCore::new(48_000.0, 128);
+        faded.play(1, dc(), None, loop_flat);
+        then(&mut faded);
+        let (mut l0, mut r0) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        let (mut l1, mut r1) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+        plain.render(&mut l0, &mut r0);
+        faded.render(&mut l1, &mut r1);
+        (l1.iter().zip(&l0).map(|(f, p)| if p.abs() > 1e-6 { f / p } else { 0.0 }).collect(), faded)
+    }
+
+    /// **A fade in rises over the time asked, on the curve asked.** Half a
+    /// second, equal-power: a quarter sine from silence to full. The same
+    /// fade linear is a straight line.
+    #[test]
+    fn a_fade_in_rises_over_its_time_on_its_curve() {
+        for curve in [FadeCurve::EqualPower, FadeCurve::Linear] {
+            let (g, _) = fade_gain(36_000, |c| c.fade(1, Some(0.0), 1.0, 0.5, curve, false));
+            for &k in &[1_000usize, 6_000, 12_000, 18_000, 23_000] {
+                let t = k as f32 / 24_000.0;
+                let want = match curve {
+                    FadeCurve::EqualPower => (t * std::f32::consts::FRAC_PI_2).sin(),
+                    FadeCurve::Linear => t,
+                };
+                assert!((g[k] - want).abs() < 0.01, "{curve:?} at {t:.3} of the fade: {} vs {want}", g[k]);
+            }
+            assert!(g[24_100..].iter().all(|x| (x - 1.0).abs() < 1e-4), "{curve:?}: not at full after the fade");
+            assert!(g[100] < 0.01, "{curve:?}: the fade in did not start from silence");
+        }
+    }
+
+    /// **A fade out with a stop ramps down over its time, then ends the
+    /// voice** — not before (the tail is heard), and not long after.
+    #[test]
+    fn a_fade_out_that_stops_ramps_down_then_ends_the_voice() {
+        let (g, mut core) = fade_gain(4_800, |c| c.fade(1, None, 0.0, 0.25, FadeCurve::EqualPower, true));
+        let want = |k: usize| (k as f32 / 12_000.0 * std::f32::consts::FRAC_PI_2).cos();
+        for &k in &[200usize, 3_000, 4_700] {
+            assert!((g[k] - want(k)).abs() < 0.01, "at sample {k}: {} vs {}", g[k], want(k));
+        }
+        assert_eq!(core.active_voices(), 1, "ended before its fade had");
+        let (mut l, mut r) = (vec![0.0f32; 7_424], vec![0.0f32; 7_424]);
+        core.render(&mut l, &mut r);
+        assert!(l[6_000] > 0.0, "the tail of the fade is silent");
+        // On time to the sample: 12 000 samples in, nothing is left.
+        let end = 12_000 - 4_800;
+        assert!(l[end - 2] > 0.0 && l[end - 1..].iter().all(|s| s.abs() < 1e-6), "the fade did not end on its last sample: {:?}", &l[end - 2..end + 4]);
+        let mut l = vec![0.0f32; 256];
+        let mut r = l.clone();
+        core.render(&mut l, &mut r);
+        assert_eq!(core.active_voices(), 0, "still playing after its fade out");
+        assert_eq!(drained(&mut core), vec![1]);
+    }
+
+    /// **A crossfade holds the loudness steady**: one voice fading out under
+    /// one fading in, equal-power, keeps their powers summing to one the
+    /// whole way; linear keeps their amplitudes summing to one.
+    #[test]
+    fn a_crossfade_keeps_the_sum_at_unity() {
+        for curve in [FadeCurve::EqualPower, FadeCurve::Linear] {
+            let (out, _) = fade_gain(48_000, |c| c.fade(1, None, 0.0, 1.0, curve, true));
+            let (inn, _) = fade_gain(48_000, |c| c.fade(1, Some(0.0), 1.0, 1.0, curve, false));
+            for k in (300..48_000).step_by(997) {
+                let sum = match curve {
+                    FadeCurve::EqualPower => out[k] * out[k] + inn[k] * inn[k],
+                    FadeCurve::Linear => out[k] + inn[k],
+                };
+                assert!((sum - 1.0).abs() < 0.01, "{curve:?} at {k}: {sum}");
+            }
+        }
+    }
+
+    /// **A paused voice holds its fade**, and picks it up from there.
+    #[test]
+    fn a_paused_voice_holds_its_fade() {
+        let mut core = AudioCore::new(48_000.0, 128);
+        core.play(1, dc(), None, PlayParams { end: EndBehavior::Loop, mode: SpatialMode::Flat, ..Default::default() });
+        core.fade(1, Some(0.0), 1.0, 1.0, FadeCurve::Linear, false);
+        let (mut l, mut r) = (vec![0.0f32; 12_000], vec![0.0f32; 12_000]);
+        core.render(&mut l, &mut r);
+        core.set_paused(1, true);
+        core.render(&mut l, &mut r);
+        core.set_paused(1, false);
+        let g = core.voices[0].fade.gain();
+        assert!((g - 0.25).abs() < 0.01, "the fade moved while paused: {g}");
     }
 }
