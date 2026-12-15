@@ -81,6 +81,15 @@ Each is an `egui_dock` tab over the shared `EditorState`:
   button opens a **searchable menu** (auto-focused for typing) to add the rest or switch
   the Type. Make an **Empty** node and build it up from nothing; physics edits apply
   **live in Play**.
+  Every field that names an asset (a texture, a normal map, a shader, a model, a
+  clip, a font, a particle effect) has two small buttons beside it. **🗀 Show in
+  Assets** brings the Assets tab to the front, opens the file's folder, selects
+  it and scrolls to it; a file in a linked package outside the project opens in
+  your file manager instead. **🖊 Open** opens the file where it is edited: an
+  image in the Image tab, a script or `.flsl` in the code editor, a scene or
+  prefab as the open scene. Both are greyed out when the field uses no file
+  (a built-in shader). The dropdown opens scrolled to the current file with its
+  row highlighted, and hovering the field shows its full path in the project.
 - **Asset Browser** — project assets; import-on-drop, drag-to-use, reimport
   ([`./asset-pipeline.md`](./asset-pipeline.md) §6).
 - **Particle Timeline** — the video-editor-style VFX authoring surface

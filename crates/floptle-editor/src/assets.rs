@@ -886,6 +886,82 @@ pub(crate) fn asset_in_tree(tree: &[AssetEntry], path: &Path) -> Option<String> 
     })
 }
 
+/// The tree's own path string for an asset **reference**, as a scene or
+/// material stores it: project-relative, `pkg://`, or absolute. `None` when the
+/// file is not one the Assets tab lists (missing, or in a linked package that
+/// lives outside the project folder).
+#[cfg(feature = "editor-ui")]
+pub(crate) fn find_ref_in_tree(tree: &[AssetEntry], project_root: &Path, r: &str) -> Option<String> {
+    let resolved = crate::project::resolve_asset_path(project_root, r);
+    asset_in_tree(tree, &resolved).or_else(|| {
+        // The same file spelled another way (an absolute package root under a
+        // relative project root): compare it as the project sees it.
+        let rel = asset_rel_path(&resolved.to_string_lossy(), project_root);
+        asset_in_tree(tree, &project_root.join(rel))
+    })
+}
+
+/// The in-editor editor an asset opens in, if it has one.
+///
+/// The one place the Inspector's open button asks "where does this go", so a
+/// new editor is a new arm here and every asset field offers it at once.
+#[cfg(feature = "editor-ui")]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AssetEditor {
+    /// The Image tab: textures, SVGs and `.flimg` documents.
+    Image,
+    /// The code editor (or the external one, if preferred): scripts, shaders, docs.
+    Code,
+    Scene,
+    Prefab,
+    /// A material preset: selected, so the Inspector shows its editor.
+    Material,
+    /// The Animation graph.
+    AnimGraph,
+    /// The Particles editor.
+    Particles,
+}
+
+#[cfg(feature = "editor-ui")]
+impl AssetEditor {
+    /// The editor for `path`, or `None` for kinds nothing in the editor edits
+    /// (models, audio, fonts).
+    pub(crate) fn of(path: &str) -> Option<Self> {
+        // Prefab before scene: a prefab can live under `scenes/`, where
+        // `is_scene` would claim it too.
+        Some(if is_prefab(path) {
+            Self::Prefab
+        } else if anim::is_anim_ctl(path) {
+            Self::AnimGraph
+        } else if is_vfx(path) {
+            Self::Particles
+        } else if is_scene(path) {
+            Self::Scene
+        } else if is_material(path) {
+            Self::Material
+        } else if is_texture(path) || crate::image_io::is_image_doc(path) {
+            Self::Image
+        } else if is_script(path) || is_shader(path) || is_markdown(path) {
+            Self::Code
+        } else {
+            return None;
+        })
+    }
+
+    /// What the open button says it does.
+    pub(crate) fn hover(self) -> &'static str {
+        match self {
+            Self::Image => "open in the Image tab",
+            Self::Code => "open in the code editor",
+            Self::Scene => "open this scene",
+            Self::Prefab => "open this prefab",
+            Self::Material => "edit this material preset in the Inspector",
+            Self::AnimGraph => "open in the Animation graph",
+            Self::Particles => "open in the Particles editor",
+        }
+    }
+}
+
 /// Every kind the type filter offers, in the order it lists them: the labels
 /// [`asset_kind`] gives.
 #[cfg(feature = "editor-ui")]

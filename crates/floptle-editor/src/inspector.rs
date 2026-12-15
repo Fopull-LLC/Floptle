@@ -796,10 +796,11 @@ fn mat_base_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut Ma
             .as_deref()
             .map(|p| Path::new(p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
             .unwrap_or_else(|| "none".into());
-        if let Some(pick) = crate::ui_widgets::asset_picker(
+        if let Some(pick) = crate::ui_widgets::asset_ref_picker(
             ui,
             salt.with("mat_tex"),
             project_root,
+            m.texture.as_deref(),
             if cur.is_empty() { "none" } else { &cur },
             Some("none"),
             asset_tree,
@@ -925,10 +926,11 @@ fn mat_shader_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut 
                     .unwrap_or_else(|| p.to_string())
             })
             .unwrap_or_else(|| "Built-in".into());
-        if let Some(pick) = crate::ui_widgets::asset_picker(
+        if let Some(pick) = crate::ui_widgets::asset_ref_picker(
             ui,
             salt.with("mat_shader"),
             project_root,
+            m.shader.as_deref(),
             &cur,
             Some("Built-in"),
             asset_tree,
@@ -989,10 +991,11 @@ fn mat_shader_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut 
                                 .get(slot)
                                 .map(|p| file_of(p))
                                 .unwrap_or_else(|| empty.clone());
-                            if let Some(pick) = crate::ui_widgets::asset_picker(
+                            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                                 ui,
                                 salt.with(("mat_shader_tex", i)),
                                 project_root,
+                                m.shader_textures.get(slot).map(String::as_str),
                                 &cur,
                                 Some(empty.as_str()),
                                 asset_tree,
@@ -1080,10 +1083,11 @@ fn mat_maps_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut Ma
                                         .unwrap_or_default()
                                 })
                                 .unwrap_or_else(|| "none".into());
-                            if let Some(pick) = crate::ui_widgets::asset_picker(
+                            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                                 ui,
                                 salt.with(id),
                                 project_root,
+                                slot.as_deref(),
                                 if cur.is_empty() { "none" } else { &cur },
                                 Some("none"),
                                 asset_tree,
@@ -1534,10 +1538,11 @@ fn map_slot_picker(
         .as_deref()
         .map(|p| Path::new(p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
         .unwrap_or_else(|| "none".into());
-    let picked = crate::ui_widgets::asset_picker(
+    let picked = crate::ui_widgets::asset_ref_picker(
         ui,
         salt,
         project_root,
+        slot.as_deref(),
         if cur.is_empty() { "none" } else { &cur },
         Some("none"),
         asset_tree,
@@ -2648,10 +2653,11 @@ fn skybox_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
         } else {
             Path::new(&cur).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(cur.clone())
         };
-        if let Some(pick) = crate::ui_widgets::asset_picker(
+        if let Some(pick) = crate::ui_widgets::asset_ref_picker(
             ui,
             egui::Id::new("sky-shader"),
             ctx.project_root,
+            shader.as_deref(),
             &slabel,
             None,
             ctx.asset_tree,
@@ -2734,10 +2740,11 @@ fn skybox_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
         };
         ui.horizontal_wrapped(|ui| {
             ui.label("texture");
-            if let Some(Some(p)) = crate::ui_widgets::asset_picker(
+            if let Some(Some(p)) = crate::ui_widgets::asset_ref_picker(
                 ui,
                 egui::Id::new("sky-tex"),
                 ctx.project_root,
+                texture.as_deref(),
                 &if cur.is_empty() { "(pick a texture)".to_string() } else { label(&cur) },
                 None,
                 tree,
@@ -3989,10 +3996,11 @@ ui.small(
                                 None => "none".into(),
                             };
                             let cur = pass.textures.get(slot).map(|p| file_of(p)).unwrap_or_else(|| empty.clone());
-                            if let Some(pick) = crate::ui_widgets::asset_picker(
+                            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                                 ui,
                                 egui::Id::new(("pp_shader_tex", i, t)),
                                 ctx.project_root,
+                                pass.textures.get(slot).map(String::as_str),
                                 &cur,
                                 Some(empty.as_str()),
                                 ctx.asset_tree,
@@ -6049,10 +6057,11 @@ impl EditorTabViewer<'_> {
                         };
                         ui.horizontal_wrapped(|ui| {
                             ui.label("model");
-                            if let Some(Some(p)) = crate::ui_widgets::asset_picker(
+                            if let Some(Some(p)) = crate::ui_widgets::asset_ref_picker(
                                 ui,
                                 egui::Id::new("mesh-model"),
                                 self.project_root,
+                                Some(asset_path.as_str()),
                                 &file_label(asset_path),
                                 None,
                                 tree,
@@ -6710,23 +6719,29 @@ impl EditorTabViewer<'_> {
                 self.vfx.effects.iter().map(|(k, _)| k.clone()).collect();
             ui.indent("particles_props", |ui| {
                 if let Some(ps) = world.get_mut::<floptle_core::ParticleSystem>(e) {
-                    egui::ComboBox::from_label("Effect")
-                        .selected_text(if ps.asset.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            ps.asset.clone()
-                        })
-                        .show_ui(ui, |ui| {
-                            for k in &effect_keys {
-                                if ui
-                                    .selectable_label(*k == ps.asset, k)
-                                    .clicked()
-                                {
-                                    ps.asset = k.clone();
-                                    cmd.inspector_changed = true;
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_label("Effect")
+                            .selected_text(if ps.asset.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                ps.asset.clone()
+                            })
+                            .show_ui(ui, |ui| {
+                                for k in &effect_keys {
+                                    if ui
+                                        .selectable_label(*k == ps.asset, k)
+                                        .clicked()
+                                    {
+                                        ps.asset = k.clone();
+                                        cmd.inspector_changed = true;
+                                    }
                                 }
-                            }
-                        });
+                            });
+                        // The effect is stored by its key; its file is the key
+                        // plus the extension.
+                        let file = (!ps.asset.is_empty()).then(|| format!("{}{}", ps.asset, floptle_scene::VFX_EXT));
+                        crate::ui_widgets::asset_ref_buttons(ui, egui::Id::new(("ps_effect", e)), file.as_deref(), true);
+                    });
                     cmd.inspector_changed |= crate::responsive::check(ui, &mut ps.play_on_start, "Play on start")
                         .on_hover_text(
                             "Start emitting the moment Play begins \
@@ -6783,10 +6798,11 @@ impl EditorTabViewer<'_> {
                         ui.label("Clip");
                         let sel =
                             if src.clip.is_empty() { "(none)" } else { src.clip.as_str() };
-                        if let Some(pick) = crate::ui_widgets::asset_picker(
+                        if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                             ui,
                             egui::Id::new(("audio_clip_pick", e)),
                             self.project_root,
+                            Some(src.clip.as_str()),
                             sel,
                             Some("(none)"),
                             tree,

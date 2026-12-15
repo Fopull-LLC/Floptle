@@ -818,10 +818,11 @@ impl EditorTabViewer<'_> {
                 .and_then(|p| Path::new(p).file_name())
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "(pick a shader)".into());
-            if let Some(Some(p)) = crate::ui_widgets::asset_picker(
+            if let Some(Some(p)) = crate::ui_widgets::asset_ref_picker(
                 ui,
                 egui::Id::new("shader-graph-pick"),
                 self.project_root,
+                self.shader_graph.path.as_deref(),
                 &cur,
                 None,
                 self.asset_tree,
@@ -1981,10 +1982,11 @@ impl EditorTabViewer<'_> {
                     .and_then(|p| Path::new(p).file_name())
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_else(|| "none".into());
-                let picked = crate::ui_widgets::asset_picker(
+                let picked = crate::ui_widgets::asset_ref_picker(
                     ui,
                     id.with("texdefault"),
                     self.project_root,
+                    current.as_deref(),
                     &label,
                     Some("none"),
                     self.asset_tree,

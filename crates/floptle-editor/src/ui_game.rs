@@ -3050,10 +3050,11 @@ fn spec_text_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tree
             } else {
                 t.font.rsplit('/').next().unwrap_or(&t.font).to_string()
             };
-            if let Some(pick) = crate::ui_widgets::asset_picker(
+            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                 ui,
                 egui::Id::new(("ui_font_pick", e.index())),
                 project_root,
+                Some(t.font.as_str()),
                 &current,
                 Some("(default)"),
                 asset_tree,
@@ -3255,10 +3256,11 @@ fn spec_image_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tre
             } else {
                 img.texture.rsplit('/').next().unwrap_or(&img.texture).to_string()
             };
-            if let Some(pick) = crate::ui_widgets::asset_picker(
+            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                 ui,
                 egui::Id::new(("ui_tex_pick", e.index())),
                 project_root,
+                Some(img.texture.as_str()),
                 &current,
                 Some("(none)"),
                 asset_tree,
@@ -3488,10 +3490,11 @@ fn spec_effect_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tr
         } else {
             spec.shader.rsplit('/').next().unwrap_or(&spec.shader).to_string()
         };
-        if let Some(pick) = crate::ui_widgets::asset_picker(
+        if let Some(pick) = crate::ui_widgets::asset_ref_picker(
             ui,
             egui::Id::new(("ui_shader_pick", e.index())),
             project_root,
+            Some(spec.shader.as_str()),
             &current,
             Some("(none)"),
             asset_tree,

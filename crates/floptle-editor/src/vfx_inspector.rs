@@ -314,10 +314,11 @@ fn look_section(
         VfxRenderDoc::Billboard { texture } => {
             ui.horizontal(|ui| {
                 ui.label("texture");
-                if let Some(pick) = crate::ui_widgets::asset_picker(
+                if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                     ui,
                     egui::Id::new("vfx_tex"),
                     project_root,
+                    texture.as_deref(),
                     &short(texture.as_deref().unwrap_or("(plain quad)")),
                     Some("(plain quad)"),
                     asset_tree,
@@ -332,10 +333,11 @@ fn look_section(
         VfxRenderDoc::Beam { texture } => {
             ui.horizontal(|ui| {
                 ui.label("texture");
-                if let Some(pick) = crate::ui_widgets::asset_picker(
+                if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                     ui,
                     egui::Id::new("vfx_beam_tex"),
                     project_root,
+                    texture.as_deref(),
                     &short(texture.as_deref().unwrap_or("(plain ribbon)")),
                     Some("(plain ribbon)"),
                     asset_tree,
@@ -695,10 +697,11 @@ fn trail_editor(
                 .on_hover_text("a new ribbon point is recorded only after the particle moves this far")
                 .changed();
             ui.label("texture");
-            if let Some(pick) = crate::ui_widgets::asset_picker(
+            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                 ui,
                 egui::Id::new("vfx_trail_tex"),
                 project_root,
+                t.texture.as_deref(),
                 &short(t.texture.as_deref().unwrap_or("(track texture)")),
                 Some("(track texture)"),
                 asset_tree,

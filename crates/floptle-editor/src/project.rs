@@ -86,6 +86,45 @@ impl Editor {
             self.console.push(floptle_script::LogLevel::Warn, msg, None);
             return;
         };
+        self.select_in_assets(found, true);
+    }
+
+    /// Select the file an asset reference names in the Assets tab — the
+    /// Inspector's Show in Assets button on every asset field. `r` is the
+    /// reference as stored (project-relative, `pkg://`, absolute).
+    ///
+    /// A file in a linked package that lives outside the project folder is not
+    /// in the Assets tab at all, so it is shown in the system file manager
+    /// instead, with a Console line saying where it is.
+    #[cfg(feature = "editor-ui")]
+    pub(crate) fn show_asset_in_assets(&mut self, r: &str, focus_assets: bool) {
+        if let Some(found) = crate::assets::find_ref_in_tree(&self.asset_tree, &self.project_root, r) {
+            self.select_in_assets(found, focus_assets);
+            return;
+        }
+        let path = self.resolve_asset_path(r);
+        if floptle_vfs::exists(&path) {
+            self.console.push(
+                floptle_script::LogLevel::Debug,
+                format!("{r} is outside this project's folder (a linked package): showing {} in your file manager", path.display()),
+                None,
+            );
+            crate::assets::reveal_in_explorer(&path);
+        } else {
+            self.console.push(
+                floptle_script::LogLevel::Warn,
+                format!("{r} is missing: looked for {}", path.display()),
+                None,
+            );
+        }
+    }
+
+    /// Select `found` (the tree's own spelling of a file) in the Assets tab:
+    /// the grid opens its folder, the tree opens the folders above it, and
+    /// either scrolls to it. The search and type filter clear, since either
+    /// could hide it. `focus_assets` brings the tab to the front.
+    #[cfg(feature = "editor-ui")]
+    fn select_in_assets(&mut self, found: String, focus_assets: bool) {
         if let Some(dir) = Path::new(&found).parent() {
             self.assets_grid_dir = dir.to_path_buf();
         }
@@ -94,8 +133,37 @@ impl Editor {
         self.asset_browse.search.clear();
         self.asset_browse.kinds.clear();
         self.asset_browse.reveal = Some(found);
-        if let Some(dock) = self.dock_state.as_mut() {
+        if focus_assets && let Some(dock) = self.dock_state.as_mut() {
             crate::dock::focus(dock, crate::dock::EditorTab::Assets);
+        }
+    }
+
+    /// Act on what an asset field's Show in Assets or open button asked for.
+    /// Opening goes through the same commands a double-click in the Assets
+    /// tab raises, so a field opens a file exactly where the browser would.
+    #[cfg(feature = "editor-ui")]
+    pub(crate) fn apply_asset_ref_request(&mut self, req: crate::ui_widgets::AssetRefRequest, cmd: &mut crate::EditorCmd) {
+        use crate::assets::AssetEditor;
+        use crate::ui_widgets::AssetRefRequest;
+        let r = match req {
+            AssetRefRequest::Locate(r) => return self.show_asset_in_assets(&r, true),
+            AssetRefRequest::Open(r) => r,
+        };
+        let path = self.resolve_asset_path(&r);
+        let p = path.to_string_lossy().to_string();
+        match AssetEditor::of(&p) {
+            Some(AssetEditor::Image) => cmd.open_image = Some(p),
+            Some(AssetEditor::Code) => cmd.open_script_pref = Some(p),
+            Some(AssetEditor::Scene) => cmd.open_scene = Some(p),
+            Some(AssetEditor::Prefab) => cmd.open_prefab = Some(p),
+            Some(AssetEditor::Material) => self.show_asset_in_assets(&r, false),
+            Some(AssetEditor::AnimGraph) => {
+                cmd.open_anim_graph = Some(crate::anim::asset_key(&path, &self.project_root, floptle_scene::ANIM_CTL_EXT));
+            }
+            Some(AssetEditor::Particles) => {
+                cmd.open_particle_editor = Some(crate::anim::asset_key(&path, &self.project_root, floptle_scene::VFX_EXT));
+            }
+            None => {}
         }
     }
 

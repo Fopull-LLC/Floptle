@@ -20,6 +20,10 @@ use crate::assets::{asset_kind_icon, is_texture, truncate_label, AssetEntry};
 /// stored that way break the moment the project is opened any other way or moved
 /// to another machine. Loaders take the relative form through
 /// [`crate::project::resolve_asset_path`].
+///
+/// This form is for a picker that is an action ("+ Add screen shader"). A
+/// field that holds a reference uses [`asset_ref_picker`], which adds Show in
+/// Assets and open buttons and opens the list at the current file.
 #[allow(clippy::too_many_arguments)] // one widget, one call shape — a param struct would just rename the args
 pub(crate) fn asset_picker(
     ui: &mut egui::Ui,
@@ -30,6 +34,156 @@ pub(crate) fn asset_picker(
     tree: &[AssetEntry],
     accept: fn(&str) -> bool,
     width: f32,
+) -> Option<Option<String>> {
+    picker_impl(ui, id, project_root, selected_text, none_label, tree, accept, width, None)
+}
+
+/// [`asset_picker`] for a field that holds an asset reference: the same
+/// dropdown, plus a Show in Assets button and, where the file has an editor in
+/// the editor, an open button beside it.
+///
+/// `current` is the reference as stored (`textures/props/Level.png`, a
+/// `pkg://` path), or `None`/empty when the field uses no file, such as a
+/// built-in shader. It is what the buttons act on, what the dropdown scrolls to
+/// and highlights when it opens, and what the field shows on hover, so a name
+/// can be told apart from another file of the same name in another folder.
+///
+/// UI only: nothing here changes what the field stores.
+#[allow(clippy::too_many_arguments)] // one widget, one call shape — a param struct would just rename the args
+pub(crate) fn asset_ref_picker(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    project_root: &Path,
+    current: Option<&str>,
+    selected_text: &str,
+    none_label: Option<&str>,
+    tree: &[AssetEntry],
+    accept: fn(&str) -> bool,
+    width: f32,
+) -> Option<Option<String>> {
+    let current = current.filter(|c| !c.is_empty());
+    let open = kind_has_editor(accept);
+    // The buttons are part of the field: room is kept for them out of the
+    // width the field was given, so a narrow Inspector shrinks the dropdown
+    // rather than pushing the buttons off the panel.
+    let reserve = ref_buttons_width(ui, open);
+    let w = (crate::responsive::fit_here_wrapping(ui, width + reserve) - reserve).max(40.0);
+    ui.horizontal(|ui| {
+        let picked = picker_impl(ui, id, project_root, selected_text, none_label, tree, accept, w, current);
+        asset_ref_buttons(ui, id, current, open);
+        picked
+    })
+    .inner
+}
+
+/// What an asset field's buttons asked for this frame.
+///
+/// The fields are drawn by free functions with no way to reach the editor, so
+/// the request waits in egui's memory and the frame's command pass takes it
+/// ([`take_asset_ref_request`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AssetRefRequest {
+    /// Select this reference's file in the Assets tab.
+    Locate(String),
+    /// Open it in the editor that edits it ([`crate::assets::AssetEditor`]).
+    Open(String),
+}
+
+fn asset_ref_request_id() -> egui::Id {
+    egui::Id::new("asset-ref-request")
+}
+
+/// The request an asset field's button left this frame, if any.
+pub(crate) fn take_asset_ref_request(ctx: &egui::Context) -> Option<AssetRefRequest> {
+    ctx.data_mut(|d| {
+        let req = d.get_temp::<AssetRefRequest>(asset_ref_request_id());
+        d.remove::<AssetRefRequest>(asset_ref_request_id());
+        req
+    })
+}
+
+/// The width of one of the buttons beside an asset field.
+const REF_BUTTON_W: f32 = 24.0;
+
+fn ref_buttons_width(ui: &egui::Ui, open: bool) -> f32 {
+    let n = if open { 2.0 } else { 1.0 };
+    n * (REF_BUTTON_W + ui.spacing().item_spacing.x)
+}
+
+/// Does the kind of file `accept` takes open in an editor? Asked of a sample
+/// file of each kind that has one, so an empty field already keeps the open
+/// button's place and filling it in does not move anything.
+fn kind_has_editor(accept: fn(&str) -> bool) -> bool {
+    const SAMPLES: &[&str] = &[
+        "a.png", "a.svg", "a.flimg", "a.lua", "a.flsl", "a.md", "scenes/a.ron", "a.prefab.ron", "materials/a.ron",
+        "a.actl.ron", "a.vfx.ron",
+    ];
+    SAMPLES.iter().any(|s| accept(s) && crate::assets::AssetEditor::of(s).is_some())
+}
+
+/// The Show in Assets button and, with `open`, the open button, for the
+/// reference `current`. Both are drawn whether or not there is a file, greyed
+/// out when there is none, so a field does not change shape as it is filled.
+///
+/// Separate from [`asset_ref_picker`] for references that are not chosen
+/// from a dropdown, such as a project material a node follows.
+pub(crate) fn asset_ref_buttons(ui: &mut egui::Ui, id: egui::Id, current: Option<&str>, open: bool) {
+    let current = current.filter(|c| !c.is_empty());
+    let name = current.map(|c| c.rsplit('/').next().unwrap_or(c));
+    let label = name.map_or_else(|| "Show in Assets".to_string(), |n| format!("Show {n} in Assets"));
+    let resp = ref_button(ui, id.with("locate"), "🗀", current.is_some(), &label);
+    if resp.clicked()
+        && let Some(r) = current
+    {
+        ui.data_mut(|d| d.insert_temp(asset_ref_request_id(), AssetRefRequest::Locate(r.to_string())));
+    }
+    resp.on_hover_text(if current.is_some() { "Show in Assets" } else { "Show in Assets — this uses no file" });
+    if !open {
+        return;
+    }
+    let editor = current.and_then(crate::assets::AssetEditor::of);
+    let label = name.map_or_else(|| "Open".to_string(), |n| format!("Open {n}"));
+    let resp = ref_button(ui, id.with("open"), "🖊", editor.is_some(), &label);
+    if resp.clicked()
+        && let Some(r) = current
+    {
+        ui.data_mut(|d| d.insert_temp(asset_ref_request_id(), AssetRefRequest::Open(r.to_string())));
+    }
+    resp.on_hover_text(editor.map_or("nothing to open", |ed| ed.hover()));
+}
+
+/// A small icon button framed like the dropdown it sits beside. Its id is
+/// fixed and its screen-reader label names what it does, which is also how
+/// tests find and press it.
+fn ref_button(ui: &mut egui::Ui, id: egui::Id, icon: &str, enabled: bool, label: &str) -> egui::Response {
+    let h = ui.spacing().interact_size.y.max(20.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(REF_BUTTON_W, h), egui::Sense::hover());
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let resp = ui.interact(rect, id, sense);
+    let label = label.to_string();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label.clone()));
+    if ui.is_rect_visible(rect) {
+        let v = if enabled { *ui.style().interact(&resp) } else { ui.visuals().widgets.noninteractive };
+        ui.painter().rect(rect, v.corner_radius, v.weak_bg_fill, v.bg_stroke, egui::StrokeKind::Inside);
+        let color = if enabled { v.fg_stroke.color } else { ui.visuals().weak_text_color() };
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, icon, egui::FontId::proportional(13.0), color);
+    }
+    resp
+}
+
+/// The dropdown behind [`asset_picker`] and [`asset_ref_picker`]; `current` is
+/// the reference the field holds, when it holds one.
+#[allow(clippy::too_many_arguments)]
+fn picker_impl(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    project_root: &Path,
+    selected_text: &str,
+    none_label: Option<&str>,
+    tree: &[AssetEntry],
+    accept: fn(&str) -> bool,
+    width: f32,
+    current: Option<&str>,
 ) -> Option<Option<String>> {
     let mut picked: Option<Option<String>> = None;
     // Whatever width the call site asked for, capped at what is still on screen.
@@ -48,11 +202,26 @@ pub(crate) fn asset_picker(
     let popup_id = id.with("pop");
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
     let btn = combo_button(ui, width, selected_text, open);
+    // Set on the frame the list opens, and cleared once it has scrolled to the
+    // current file: one scroll per opening, so the list is then yours to move.
+    let pending_id = id.with("scroll-pending");
     egui::Popup::menu(&btn)
         .id(popup_id)
         .width(pw)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
+            if !open {
+                ui.data_mut(|d| d.insert_temp(pending_id, true));
+            }
+            // A layout-only pass draws nothing, and a scroll asked for in one
+            // is lost — wait for the real one.
+            let scroll = ui.data(|d| d.get_temp(pending_id).unwrap_or(false)) && !ui.is_sizing_pass();
+            let sel = Sel {
+                text: selected_text,
+                path: current.and_then(|c| crate::assets::find_ref_in_tree(tree, project_root, c)),
+                scroll,
+                scrolled: std::cell::Cell::new(false),
+            };
             // A constant popup size: content dictating the height makes the
             // popup grow and shrink between opens (and go uselessly tiny on
             // short lists). Fixed frame, scroll inside.
@@ -94,9 +263,9 @@ pub(crate) fn asset_picker(
                 ui.close();
             }
             let ql = q.to_lowercase();
-            egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).show(ui, |ui| {
+            let _scroll_out = egui::ScrollArea::vertical().max_height(380.0).min_scrolled_height(380.0).show(ui, |ui| {
                 if ql.is_empty() {
-                    picker_tree(ui, tree, accept, selected_text, grid, qid, &mut picked);
+                    picker_tree(ui, tree, accept, &sel, grid, qid, &mut picked);
                 } else {
                     // Flat, whole-tree search — folders don't matter here.
                     let mut hits: Vec<(String, String)> = Vec::new();
@@ -107,16 +276,21 @@ pub(crate) fn asset_picker(
                     } else if grid {
                         ui.horizontal_wrapped(|ui| {
                             for (path, name) in &hits {
-                                picker_tile(ui, path, name, selected_text, qid, &mut picked);
+                                picker_tile(ui, path, name, &sel, qid, &mut picked);
                             }
                         });
                     } else {
                         for (path, name) in &hits {
-                            picker_row(ui, path, name, selected_text, qid, &mut picked);
+                            picker_row(ui, path, name, &sel, qid, &mut picked);
                         }
                     }
                 }
             });
+            if sel.scrolled.get() {
+                ui.data_mut(|d| d.remove_temp::<bool>(pending_id));
+            }
+            #[cfg(test)]
+            ui.data_mut(|d| d.insert_temp(id.with("scroll-y"), _scroll_out.state.offset.y));
         });
     // The closed button is also a drop target: drag a matching asset from the
     // Assets tab straight onto it to fill the value (no need to open + search).
@@ -136,7 +310,53 @@ pub(crate) fn asset_picker(
     {
         picked = Some(Some(payload.path.clone()));
     }
+    // The field shows a file's name; its folder is on hover.
+    if let Some(c) = current {
+        btn.on_hover_text(c);
+    }
     picked.map(|opt| opt.map(|p| crate::assets::asset_rel_path(&p, project_root)))
+}
+
+/// Which row is the field's current file, and whether this frame scrolls to it.
+struct Sel<'a> {
+    /// What the field shows, matched by name when there is no reference to
+    /// resolve (a picker that is not a field, or a file that is missing).
+    text: &'a str,
+    /// The current reference's file, spelled as the tree spells it.
+    path: Option<String>,
+    scroll: bool,
+    /// Set once the current row has been scrolled to.
+    scrolled: std::cell::Cell<bool>,
+}
+
+impl Sel<'_> {
+    fn is(&self, path: &str, name: &str) -> bool {
+        match &self.path {
+            Some(p) => p == path,
+            None => self.text == name || self.text == path,
+        }
+    }
+
+    /// Bring the current row into view on the frame the list opens.
+    fn follow(&self, resp: &egui::Response) {
+        if self.scroll {
+            resp.scroll_to_me(Some(egui::Align::Center));
+            self.scrolled.set(true);
+        }
+    }
+
+    /// Does the folder `kids` hold the current file? It is opened if so,
+    /// whatever was folded last time.
+    fn inside(&self, kids: &[AssetEntry]) -> bool {
+        self.scroll && self.path.as_deref().is_some_and(|p| dir_holds(kids, p))
+    }
+}
+
+fn dir_holds(entries: &[AssetEntry], path: &str) -> bool {
+    entries.iter().any(|e| match e {
+        AssetEntry::Dir(_, kids) => dir_holds(kids, path),
+        AssetEntry::File { path: p, .. } => p == path,
+    })
 }
 
 /// A ComboBox-styled button (framed box, left-aligned selected text clipped so it
@@ -145,6 +365,7 @@ pub(crate) fn asset_picker(
 fn combo_button(ui: &mut egui::Ui, width: f32, text: &str, open: bool) -> egui::Response {
     let h = ui.spacing().interact_size.y.max(20.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, h), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, text));
     if !ui.is_rect_visible(rect) {
         return resp;
     }
@@ -216,7 +437,7 @@ fn picker_tree(
     ui: &mut egui::Ui,
     entries: &[AssetEntry],
     accept: fn(&str) -> bool,
-    cur: &str,
+    cur: &Sel,
     grid: bool,
     qid: egui::Id,
     picked: &mut Option<Option<String>>,
@@ -244,12 +465,15 @@ fn picker_tree(
         if let AssetEntry::Dir(name, kids) = e
             && dir_has_match(kids, accept)
         {
-            egui::CollapsingHeader::new(format!("🗀 {name}"))
+            let mut header = egui::CollapsingHeader::new(format!("🗀 {name}"))
                 .id_salt(("pick-dir", name.as_str()))
-                .default_open(true)
-                .show(ui, |ui| {
-                    picker_tree(ui, kids, accept, cur, grid, qid, picked);
-                });
+                .default_open(true);
+            if cur.inside(kids) {
+                header = header.open(Some(true));
+            }
+            header.show(ui, |ui| {
+                picker_tree(ui, kids, accept, cur, grid, qid, picked);
+            });
         }
     }
 }
@@ -259,18 +483,22 @@ fn picker_row(
     ui: &mut egui::Ui,
     path: &str,
     name: &str,
-    cur: &str,
+    cur: &Sel,
     qid: egui::Id,
     picked: &mut Option<Option<String>>,
 ) {
     let (icon, color) = asset_kind_icon(path);
-    let sel = cur == name || cur == path;
+    let sel = cur.is(path, name);
     let text = egui::RichText::new(format!("{icon} {name}")).color(if sel {
         ui.visuals().selection.stroke.color
     } else {
         color.gamma_multiply(1.0)
     });
-    if ui.selectable_label(sel, text).on_hover_text(path).clicked() {
+    let resp = ui.selectable_label(sel, text);
+    if sel {
+        cur.follow(&resp);
+    }
+    if resp.on_hover_text(path).clicked() {
         *picked = Some(Some(path.to_string()));
         ui.data_mut(|d| d.insert_temp(qid, String::new()));
         ui.close();
@@ -282,13 +510,16 @@ fn picker_tile(
     ui: &mut egui::Ui,
     path: &str,
     name: &str,
-    cur: &str,
+    cur: &Sel,
     qid: egui::Id,
     picked: &mut Option<Option<String>>,
 ) {
-    let sel = cur == name || cur == path;
+    let sel = cur.is(path, name);
     let size = egui::vec2(72.0, 72.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if sel {
+        cur.follow(&resp);
+    }
     let p = ui.painter_at(rect);
     let bg = if sel {
         ui.visuals().selection.bg_fill.gamma_multiply(0.5)
@@ -569,4 +800,166 @@ pub(crate) fn searchable_picker(
             });
         });
     picked
+}
+
+#[cfg(test)]
+mod asset_ref_tests {
+    use super::*;
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use std::path::Path;
+
+    fn file(rel: &str) -> AssetEntry {
+        let name = rel.rsplit('/').next().unwrap().to_string();
+        AssetEntry::File { name, path: format!("/project/{rel}") }
+    }
+
+    /// A project with the texture two folders down, beside folders of others.
+    fn tree() -> Vec<AssetEntry> {
+        vec![
+            AssetEntry::Dir(
+                "textures".into(),
+                vec![
+                    file("textures/grass.png"),
+                    AssetEntry::Dir("props".into(), vec![file("textures/props/Level.png")]),
+                ],
+            ),
+            AssetEntry::Dir("shaders".into(), vec![file("shaders/water.flsl")]),
+        ]
+    }
+
+    /// An editor on that project.
+    fn editor() -> crate::Editor {
+        crate::Editor { project_root: "/project".into(), asset_tree: tree(), ..Default::default() }
+    }
+
+    /// The Material section drawn headlessly, with a texture in a nested
+    /// folder and the built-in shader.
+    fn material_section<'a>() -> egui_kittest::Harness<'a> {
+        let mut m = floptle_core::Material { texture: Some("textures/props/Level.png".into()), ..Default::default() };
+        let tree = tree();
+        let (flsl, sdf) = (crate::shaders::FlslCache::new(), crate::shaders::SdfCache::new());
+        let settings = std::collections::HashMap::new();
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 900.0)).build_ui(move |ui| {
+            let _ = crate::inspector::material_core_ui(ui, &mut m, &tree, Path::new("/project"), &flsl, &sdf, &settings);
+        });
+        h.run();
+        h
+    }
+
+    /// **Show in Assets on a texture field selects that file in the Assets
+    /// tab**, in its own folder two levels down, with the folder open.
+    #[test]
+    fn show_in_assets_on_a_texture_field_selects_it_in_its_nested_folder() {
+        let mut h = material_section();
+        h.get_by_label("Show Level.png in Assets").click();
+        h.run();
+        let req = take_asset_ref_request(&h.ctx);
+        assert_eq!(req, Some(AssetRefRequest::Locate("textures/props/Level.png".into())));
+
+        let mut ed = editor();
+        let mut cmd = crate::EditorCmd::default();
+        ed.apply_asset_ref_request(req.unwrap(), &mut cmd);
+        assert_eq!(ed.selected_asset.as_deref(), Some("/project/textures/props/Level.png"));
+        assert_eq!(ed.asset_selection, vec!["/project/textures/props/Level.png".to_string()]);
+        assert_eq!(ed.assets_grid_dir, Path::new("/project/textures/props"), "the grid opens the file's folder");
+        assert_eq!(ed.asset_browse.reveal.as_deref(), Some("/project/textures/props/Level.png"), "the tab scrolls to it");
+    }
+
+    /// **The open button on an image opens it in the Image tab**, and a field
+    /// with no file (the built-in shader) asks for nothing.
+    #[test]
+    fn the_open_button_on_an_image_opens_the_image_tab() {
+        let mut h = material_section();
+        h.get_by_label("Open Level.png").click();
+        h.run();
+        let req = take_asset_ref_request(&h.ctx);
+        assert_eq!(req, Some(AssetRefRequest::Open("textures/props/Level.png".into())));
+        let mut ed = editor();
+        let mut cmd = crate::EditorCmd::default();
+        ed.apply_asset_ref_request(req.unwrap(), &mut cmd);
+        assert_eq!(cmd.open_image.as_deref(), Some("/project/textures/props/Level.png"));
+        assert!(ed.selected_asset.is_none(), "opening is not selecting");
+
+        // Every field with no file: greyed out, and pressing does nothing.
+        let empty: Vec<_> = h.query_all_by_label("Show in Assets").collect();
+        assert!(!empty.is_empty(), "the built-in shader field still has its button");
+        for b in empty {
+            b.click();
+        }
+        h.run();
+        assert_eq!(take_asset_ref_request(&h.ctx), None);
+    }
+
+    /// The editor each kind of file opens in, and the kinds with none.
+    #[test]
+    fn each_kind_opens_in_its_own_editor() {
+        use crate::assets::AssetEditor;
+        for (path, want) in [
+            ("textures/a.png", Some(AssetEditor::Image)),
+            ("art/a.flimg", Some(AssetEditor::Image)),
+            ("shaders/a.flsl", Some(AssetEditor::Code)),
+            ("scripts/a.lua", Some(AssetEditor::Code)),
+            ("scenes/level.ron", Some(AssetEditor::Scene)),
+            ("scenes/crate.prefab.ron", Some(AssetEditor::Prefab)),
+            ("materials/Brick.ron", Some(AssetEditor::Material)),
+            ("anim/hero.actl.ron", Some(AssetEditor::AnimGraph)),
+            ("vfx/spark.vfx.ron", Some(AssetEditor::Particles)),
+            ("models/crate.glb", None),
+            ("audio/step.ogg", None),
+            ("fonts/Pixel.ttf", None),
+        ] {
+            assert_eq!(AssetEditor::of(path), want, "{path}");
+        }
+        assert!(kind_has_editor(crate::assets::is_texture));
+        assert!(kind_has_editor(crate::assets::is_shader));
+        assert!(!kind_has_editor(crate::assets::is_audio));
+        assert!(!kind_has_editor(crate::assets::is_model));
+    }
+
+    /// **The dropdown opens at the current file**: scrolled down to it past a
+    /// long list, its folders open, and that row — not another file of the
+    /// same name in another folder — highlighted.
+    #[test]
+    fn the_dropdown_opens_scrolled_to_the_current_file() {
+        let mut root: Vec<AssetEntry> = (0..60).map(|i| file(&format!("f{i:02}.png"))).collect();
+        root.push(AssetEntry::Dir("other".into(), vec![file("other/Target.png")]));
+        root.push(AssetEntry::Dir(
+            "textures".into(),
+            vec![AssetEntry::Dir("deep".into(), vec![file("textures/deep/Target.png")])],
+        ));
+        let id = egui::Id::new("probe-picker");
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(500.0, 700.0)).build_ui(move |ui| {
+            let _ = asset_ref_picker(
+                ui,
+                id,
+                Path::new("/project"),
+                Some("textures/deep/Target.png"),
+                "Target.png",
+                Some("none"),
+                &root,
+                crate::assets::is_texture,
+                160.0,
+            );
+        });
+        h.run();
+        let scroll_y = |h: &egui_kittest::Harness| h.ctx.data(|d| d.get_temp::<f32>(id.with("scroll-y")));
+        assert_eq!(scroll_y(&h), None, "the list is closed");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Target.png").click();
+        for _ in 0..4 {
+            h.run();
+        }
+        let y = scroll_y(&h).expect("the list opened");
+        assert!(y > 100.0, "the list did not scroll to the current file (offset {y})");
+        // The list's rows read "<icon> Target.png"; the field and its buttons
+        // carry the name too.
+        let rows: Vec<_> = h
+            .query_all_by_label_contains(" Target.png")
+            .filter(|n| n.accesskit_node().label().is_some_and(|l| !l.starts_with("Open") && !l.starts_with("Show")))
+            .collect();
+        assert_eq!(rows.len(), 2, "both files of that name are listed");
+        let selected: Vec<bool> = rows.iter().map(|n| n.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)).collect();
+        assert_eq!(selected, [false, true], "only the current file's row is highlighted");
+        // Once only: the list is then the user's to scroll.
+        assert!(h.ctx.data(|d| d.get_temp::<bool>(id.with("scroll-pending"))).is_none());
+    }
 }

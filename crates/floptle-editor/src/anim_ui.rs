@@ -2404,10 +2404,11 @@ impl EditorTabViewer<'_> {
                                 if kind == PropKind::Text && field != "text" {
                                     let label =
                                         if s.is_empty() { "(pick image)".to_string() } else { s.clone() };
-                                    if let Some(pick) = crate::ui_widgets::asset_picker(
+                                    if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                                         ui,
                                         egui::Id::new(("prop-sel-tex", ci, ti)),
                                         self.project_root,
+                                        Some(s.as_str()),
                                         &label,
                                         Some("(clear)"),
                                         tree,
@@ -2454,10 +2455,11 @@ impl EditorTabViewer<'_> {
                             } else {
                                 f.texture.clone()
                             };
-                            if let Some(pick) = crate::ui_widgets::asset_picker(
+                            if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                                 ui,
                                 egui::Id::new(("prop-frame-tex", ci, ti)),
                                 self.project_root,
+                                Some(f.texture.as_str()),
                                 &label,
                                 Some("(clear)"),
                                 tree,

@@ -352,3 +352,27 @@ fn snapshot_lighting_2d_section() {
     h.render().expect("no GPU?").save(&out).unwrap();
     floptle_say::say!("wrote {}", out.display());
 }
+
+/// The Material section's asset fields with their Show in Assets and open
+/// buttons: a texture in a nested folder, and the built-in shader (buttons
+/// greyed out, nothing to show).
+#[test]
+#[ignore]
+fn snapshot_material_asset_buttons() {
+    use crate::assets::AssetEntry;
+    let file = |rel: &str| AssetEntry::File { name: rel.rsplit('/').next().unwrap().into(), path: format!("/project/{rel}") };
+    let tree = vec![AssetEntry::Dir(
+        "textures".into(),
+        vec![AssetEntry::Dir("levels".into(), vec![file("textures/levels/Level.png")])],
+    )];
+    let mut m = floptle_core::Material { texture: Some("textures/levels/Level.png".into()), ..Default::default() };
+    let (flsl, sdf) = (crate::shaders::FlslCache::new(), crate::shaders::SdfCache::new());
+    let settings = std::collections::HashMap::new();
+    let mut h = harness(egui::vec2(380.0, 330.0), move |ui| {
+        let _ = crate::inspector::material_core_ui(ui, &mut m, &tree, std::path::Path::new("/project"), &flsl, &sdf, &settings);
+    });
+    let out = out_path("material-asset-buttons");
+    h.run();
+    h.render().expect("no GPU?").save(&out).unwrap();
+    floptle_say::say!("wrote {}", out.display());
+}

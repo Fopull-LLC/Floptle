@@ -344,10 +344,11 @@ impl EditorTabViewer<'_> {
                     // which is usable at a dozen textures and not at two hundred
                     // — and it was the only texture field in the editor that
                     // behaved differently from the others.
-                    if let Some(pick) = crate::ui_widgets::asset_picker(
+                    if let Some(pick) = crate::ui_widgets::asset_ref_picker(
                         ui,
                         egui::Id::new(("tslot", slot)),
                         project_root,
+                        Some(tex.as_str()),
                         "set…",
                         Some("(none)"),
                         asset_tree,

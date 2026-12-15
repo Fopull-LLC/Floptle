@@ -1591,6 +1591,11 @@ impl Editor {
             self.pending_exit = true;
         }
 
+        // An asset field's Show in Assets / open button: the widgets cannot
+        // reach the editor, so they leave the request in egui's memory.
+        if let Some(req) = crate::ui_widgets::take_asset_ref_request(ctx) {
+            self.apply_asset_ref_request(req, &mut cmd);
+        }
         self.apply_frame_commands(cmd, frame_pointer_down);
 
         // ---- what the packages asked for this frame ----

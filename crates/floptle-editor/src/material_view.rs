@@ -226,7 +226,12 @@ impl EditorTabViewer<'_> {
             ui.set_width(ui.available_width());
             match &linked {
                 Some(name) => {
-                    ui.colored_label(egui::Color32::from_rgb(245, 160, 80), format!("↔ Project material · {name}"));
+                    ui.horizontal(|ui| {
+                        ui.colored_label(egui::Color32::from_rgb(245, 160, 80), format!("↔ Project material · {name}"));
+                        // This view is the material's editor already, so only
+                        // the way to its file.
+                        crate::ui_widgets::asset_ref_buttons(ui, egui::Id::new("mat_view_source"), m.source.as_deref(), false);
+                    });
                     ui.small("Changes here are saved to the project material and restyle everything that uses it.");
                     if ui
                         .button("Make it this one's own")

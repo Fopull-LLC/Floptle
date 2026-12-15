@@ -339,6 +339,9 @@ A focused panel ([`./editor.md`](./editor.md) §2), live-previewed:
 - **Assign a shader** from a dropdown of project + built-in `.flsl`; the param
   and texture-slot rows regenerate from the shader's exposed uniforms.
 - **Drop a texture** onto a slot (from the Asset Browser) to bind it.
+- **🗀 Show in Assets** beside a texture or shader finds its file in the Assets
+  tab; **🖊 Open** beside it opens an image in the Image tab and a `.flsl` in
+  the code editor.
 - **Tiling controls** sit right under each slot — radio for Repeat/Clamp/Triplanar,
   then count/offset/rotation/flip. Changes preview instantly.
 - **Open in VSCode** jumps to the bound shader's `.flsl` (ADR-0011).
