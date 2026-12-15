@@ -44,6 +44,9 @@ end
 | `net.host{ maxPlayers = 16, port = 7777, relay = "addr" }` | become the authoritative host — `relay` = get a LOBBY CODE through a rendezvous relay (nobody port-forwards): `"cloud"` is Floptle Cloud's managed relay (six-character codes; needs the project's game key), `"host:port"` is your own `floptle-relay` (five-letter codes); `port` = direct UDP (QUIC); neither = the in-editor harness. Refused while this peer is in a session — `net.leave()` first |
 | `net.host{ interest = 150, interestBudget = 16384 }` | **interest management** — each client is told about its own neighbourhood (metres) within a per-client byte budget, instead of everything. Absent = broadcast to everyone, which is cheaper below a few dozen players. Tick ⬦ *always relevant* on a node's Networked component to exempt it (the match clock, the objective, the boss) |
 | `net.lobbyCode()` | the code friends type in, on a relay host — six characters on Floptle Cloud (the first names the region), five on your own relay — so your own lobby screen can show it. **Poll it**: `nil` until the relay answers (a round trip after `net.host`), and `nil` for good on a client or a direct/LAN host, where there is no code and joiners use the address |
+| `net.setListing{ tags = {…}, data = {…} }` / `net.setListing(nil)` | HOST on Floptle Cloud: put the session in the **session directory** so `net.findSessions` finds it, change what it says, or take it out. `net.host{ relay = "cloud", listed = {…} }` lists it from the start. See [Finding a game without a code](#finding-a-game-without-a-code-the-session-directory) |
+| `net.listing()` | `"none"` / `"pending"` / `"listed"` / `"refused"`, plus the reason as a second return when refused |
+| `net.findSessions(options, function(sessions, err) end)` | search the directory for this game's sessions by tag, value and free places; join one with `net.join("cloud://" .. s.code)`. Works in a browser build too |
 | `net.join(addr)` | join a session (`"cloud://CODE"` = a Floptle Cloud lobby code, routed to its region by the first letter with no call to fopull.com; `"relay://relayaddr/CODE"` = a code through your own relay; `"quic://host:port"` = a server directly; `"local://"` = the in-editor test harness). **Does not block** — see `net.joinState()` |
 | `net.joinState()` | `"offline"` / `"connecting"` / `"joined"` / `"refused"` / `"starting"`, plus the reason as a second return when refused. `"starting"` means the lobby is real and its dedicated server is waking up — not a refusal, and unlike `"connecting"` it can last tens of seconds, so show the second return rather than a spinner. **Wait on this, not on `net.role()`** — joining doesn't block, so role reads `"client"` from the frame you called `net.join`, whether or not that code matched any lobby |
 | `net.leave()` | end the session |
@@ -372,6 +375,79 @@ end
 A HUD reads `view().hp`, an animator picks its clip from `view().state`, and a
 camera shake keys off `view()`. Offline and on the server `view()` is the
 locals; on the owner and on everyone else it is the server's word.
+
+### Finding a game without a code: the session directory
+
+A lobby code is the right answer between friends. For quick match, a server
+browser, or a stranger's world to drop into, a game needs to find a session it
+was never told about. On Floptle Cloud the host **lists** its session and
+anybody playing the same game **finds** it, with no code passed around:
+
+```lua
+-- The host: an invadable world. Listed as soon as the lobby is up.
+net.host{ relay = "cloud", maxPlayers = 4,
+          listed = { tags = { "invadable" }, data = { area = "Sorrowful Fields", level = 12 } } }
+
+-- Later, when the world changes, say so. nil takes it out of the directory.
+net.setListing{ tags = { "invadable" }, data = { area = "Ashen Keep", level = 14 } }
+```
+
+```lua
+-- The invader: find a world near my level with a place free, and go.
+net.findSessions({
+  tags = { "invadable" },
+  compare = { level = { { ">=", myLevel - 4 }, { "<=", myLevel + 4 } } },
+  openSlots = 1,
+}, function(sessions, err)
+  if not sessions then
+    find("Status").text = err          -- the directory's own words
+  elseif #sessions == 0 then
+    find("Status").text = "nobody to invade right now"
+  else
+    net.join("cloud://" .. sessions[1].code)
+  end
+end)
+```
+
+**What a host lists.** Up to 8 `tags` (each 1 to 32 of `a-z 0-9 _ . : -`) and
+up to 16 named `data` values, each text (up to 128 bytes), a number or
+`true`/`false`; the whole listing under 768 bytes as JSON. A listing that
+breaks a limit raises at the call and says which. The relay adds everything a
+modified copy of the game could lie about: the code, the game key, how many
+players are really in the session, and its `maxPlayers`. A dedicated server
+lists the same way and shows up with `dedicated = true`.
+
+**Where it stands.** `net.listing()` is `"pending"` until the directory has
+taken it, then `"listed"`. `"refused"` comes with the reason: a limit broken,
+a session that is not on a Floptle Cloud relay (a LAN or self-hosted relay
+session has no directory), or the directory's own word, such as a game key it
+does not know. A host whose connection drops leaves the directory, so nobody is
+sent to a lobby with no host, and comes back with its lobby. Listings are part
+of every plan, the free one included.
+
+**What a finder asks.** Every option is read by name and a misspelt one raises,
+so a search can never quietly widen:
+
+| Option | Means |
+|---|---|
+| `tags = { … }` | every tag must be on the session |
+| `match = { area = "Fields" }` | exact, type-strict: `"12"` never matches `12` |
+| `compare = { level = { { ">=", 8 }, { "<=", 16 } } }` | numbers; tests `==` `!=` `>` `>=` `<` `<=`, and every one must hold |
+| `openSlots = 1` | at least this many free places (default 0: full sessions are returned) |
+| `region = "us-east"` | one region; absent searches them all |
+| `dedicated = true` | only dedicated servers (`false`: only player-hosted) |
+| `order = "random"` | `"random"` (the default, shuffled each time, so finders spread out), `"players"` (fullest first) or `"newest"` |
+| `maxResults = 20` | 1 to 50 |
+
+A value missing from a session's `data`, or of the wrong type, fails every test
+on it, `!=` included. Each session comes back as
+`{ code, players, max, tags, data, region, dedicated, age, hostPing, ping }`:
+`age` is seconds since it was listed, `hostPing` the relay's round trip to the
+host in milliseconds, and `ping` is `nil` for now. On a failure `sessions` is
+`nil` and `err` says why. The search is made with the project's game key, so it
+needs the project connected to Floptle Cloud and no player signed in; it runs
+in Play mode, in a browser build as on the desktop. A developer can hide a
+listing for ten minutes from the game's page on fopull.com.
 
 ### Levels in one session: additive layers
 

@@ -67,9 +67,11 @@ rather than as a single-player cut of it.
 | `http.*`, `assets.textureFromUrl` | Yes, through `fetch`. |
 | `cloud.*`, `account.*` requests | Yes, through `fetch`, once Floptle Cloud allows the page's address. |
 | `net.join("cloud://CODE")` | Yes, through the region's browser leg. |
+| `net.findSessions` | Yes, through `fetch`: a page finds Floptle Cloud sessions and joins one by its code. |
 | `net.join("wss://relay:port/CODE")` | Yes: your own relay's browser leg. |
 | `net.join("relay://…")`, `net.join("quic://…")` | No: QUIC, which a page cannot speak. Refused with the address to use. |
 | `net.host{…}` | No. A desktop build or a dedicated server hosts; the page joins it. |
+| `net.setListing` | No: a page hosts nothing, so it has nothing to list. `net.listing()` says why. |
 | `net.local` | Yes, as on the desktop. |
 | Voice chat | Not yet. |
 

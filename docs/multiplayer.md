@@ -728,6 +728,26 @@ address from a list it already has on disk, so a friend's code works while
 fopull.com is having a bad hour. Nothing on the join path talks to the control
 plane.
 
+**Players can also find a session without a code.** A host lists its session
+in Floptle Cloud's session directory with tags and a few named values, and a
+game searches the directory for the ones that match, then joins by the code it
+gets back:
+
+```lua
+net.host{ relay = "cloud", listed = { tags = { "coop" }, data = { level = 12 } } }
+
+net.findSessions({ tags = { "coop" }, compare = { level = { { ">=", 8 }, { "<=", 16 } } } },
+  function(sessions, err)
+    if sessions and sessions[1] then net.join("cloud://" .. sessions[1].code) end
+  end)
+```
+
+The relay publishes the listing, never the game: it adds the code, the key and
+the real player count, and takes the session out while its host is away.
+Finding goes through fopull.com, so unlike joining a known code it needs the
+website up. The whole API is in
+[the scripting guide](scripting/networking.md#finding-a-game-without-a-code-the-session-directory).
+
 ### Connecting a project
 
 Hosting on the managed relay needs the project connected to a game, which puts

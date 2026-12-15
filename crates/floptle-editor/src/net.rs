@@ -297,8 +297,15 @@ impl Editor {
                     address,
                     allow: allow_ids,
                     deny: deny_ids,
-                    ..
+                    max_players,
+                    listed,
                 } => {
+                    // What a listing says the session takes. Kept for a later
+                    // `net.setListing`, which carries only what the game knows.
+                    self.net_listing_max = max_players;
+                    // A new session starts unlisted, whatever the last one was
+                    // told.
+                    self.net_listing_refused = None;
                     // Recorded before the session comes up: `net_rollback_host_setup`
                     // runs inside the host call and reads it.
                     self.net_input_delay = input_delay;
@@ -371,6 +378,11 @@ impl Editor {
                             );
                         }
                     }
+                    // Listed once the session is up, on whichever transport
+                    // came up — a direct or LAN host is told why it cannot be.
+                    if let Some(l) = listed {
+                        self.net_set_listing(Some(l));
+                    }
                     self.net_occlusion_layer = interest_occlusion.clone();
                     if let Some(layer) = &interest_occlusion {
                         // `None` = no sim to ask yet, which is not the same as
@@ -414,6 +426,7 @@ impl Editor {
                         self.console.push(level, line, None);
                     }
                 }
+                NetCmd::SetListing { listing } => self.net_set_listing(listing),
                 NetCmd::SetInputDelay { ticks } => {
                     let n = ticks.min(floptle_net::MAX_DELAY);
                     self.net_input_delay = Some(n);
@@ -838,9 +851,25 @@ impl Editor {
                 lobby_code: self.net_lobby_code.clone(),
                 identities,
                 receiving: Self::mirror_receiving(s),
+                // Followed from the transport, like the lobby code: the relay
+                // decides, and says so later.
+                listing: match &self.net_listing_refused {
+                    Some(_) => "refused",
+                    None => s.listing_status().as_str(),
+                },
+                listing_error: self
+                    .net_listing_refused
+                    .clone()
+                    .or_else(|| s.listing_status().why().map(str::to_string)),
             }
         } else {
-            NetState::default()
+            // No session, so nothing to list — but a game that asked is told
+            // why, rather than reading "none" as though it never had.
+            NetState {
+                listing: if self.net_listing_refused.is_some() { "refused" } else { "none" },
+                listing_error: self.net_listing_refused.clone(),
+                ..NetState::default()
+            }
         };
         let owners = if self.net_server.is_some() {
             Self::collect_net_owners(&self.world)
@@ -849,6 +878,40 @@ impl Editor {
         };
         self.script_host.set_net_owners(owners);
         self.script_host.set_net_state(state);
+    }
+
+    /// `net.setListing` and `net.host{ listed }`: put this session in the
+    /// directory, or take it out.
+    ///
+    /// A host whose transport cannot be listed — a direct or LAN host, the
+    /// in-editor harness, or no session at all — is told why through
+    /// `net.listing()`, rather than left reading "pending" for ever.
+    pub(crate) fn net_set_listing(&mut self, listing: Option<floptle_net::Listing>) {
+        let listing = listing.map(|mut l| {
+            // `net.host`'s own default when nothing set it, as on a dedicated
+            // server started without --max-players.
+            let max = if self.net_listing_max == 0 { 16 } else { self.net_listing_max };
+            l.max = max.clamp(1, floptle_net::MAX_LISTED_PLAYERS);
+            l
+        });
+        self.net_listing_refused = None;
+        let res = match self.net_server.as_mut() {
+            Some(s) => s.set_listing(listing.clone()),
+            #[cfg(target_arch = "wasm32")]
+            None => Err("a browser build cannot host, so it has no session to list; it finds and joins \
+                         sessions with net.findSessions"
+                .into()),
+            #[cfg(not(target_arch = "wasm32"))]
+            None => Err("there is no session to list — call net.host{ relay = \"cloud\" } first".into()),
+        };
+        if let Err(why) = res {
+            // Withdrawing what was never listed is not worth a refusal.
+            if listing.is_some() {
+                self.console.push(floptle_script::LogLevel::Warn, format!("net.setListing: {why}"), None);
+                self.net_listing_refused = Some(why);
+            }
+        }
+        self.net_mirror_server_state();
     }
 
     /// `net.host{ relay = … }` and the 🌐 panel's host button, one door.
@@ -2256,6 +2319,7 @@ impl Editor {
             lobby_code: None,
             identities: Self::mirror_identities(&hs.session),
             receiving: Self::mirror_receiving(&hs.session),
+            ..NetState::default()
         });
         hs.host.set_net_owners(Self::collect_net_owners(&hs.world));
         // Feed body state + lend colliders, run scripts (server frame = tick).
@@ -2968,6 +3032,8 @@ impl Editor {
             // than repeating whatever the client would like to be true.
             identities: HashMap::new(),
             receiving: self.net_play_client.as_ref().map(Self::mirror_receiving).unwrap_or_default(),
+            // A joiner lists nothing; the session is the host's.
+            ..NetState::default()
         });
         self.script_host.set_net_owners(Self::collect_net_owners(&self.world));
     }
@@ -3078,6 +3144,7 @@ impl Editor {
         // state that must never survive a stop, and this path is reached with
         // no session precisely when something went wrong on the way up.
         self.net_lobby_code = None;
+        self.net_listing_refused = None;
         self.net_ident = Default::default();
         // Also ahead of the early-out: the microphone must close when the
         // session does, whatever state the session got into. A live mic left

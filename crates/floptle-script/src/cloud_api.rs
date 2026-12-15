@@ -46,7 +46,7 @@ const NOT_CONNECTED: &str = "this project is not connected to Floptle Cloud, so 
 pub(crate) const GAME_KEY_HEADER: &str = "X-Floptle-Game-Key";
 
 /// `path` under the API, if it is one a game key may read.
-fn url_for(game: &CloudGame, path: &str) -> Result<String, String> {
+pub(crate) fn url_for(game: &CloudGame, path: &str) -> Result<String, String> {
     if path.contains("..") || path.contains("//") || path.contains("://") {
         return Err(format!("'{path}' is not a path on fopull.com"));
     }

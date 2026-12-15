@@ -352,6 +352,10 @@ pub fn run(args: ServerArgs) -> i32 {
     // request itself.
     ed.net_reclaim_code = args.lobby_code.clone();
     ed.net_deployment = args.deployment.clone();
+    // What a listing from this server's scripts says it takes.
+    if let Some(max) = args.max_players {
+        ed.net_listing_max = max;
+    }
     match (&args.relay, args.port) {
         (Some(addr), _) => ed.net_host_relay(addr),
         (None, Some(port)) => ed.net_host_quic(port),

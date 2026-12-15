@@ -34,7 +34,13 @@ pub(crate) const HOST_KEYS: &[&str] =
         "address",
         "allow",
         "deny",
+        "listed",
     ];
+/// Keys a listing table reads: `net.host{ listed = … }` and `net.setListing`.
+pub(crate) const LISTED_KEYS: &[&str] = &["tags", "data"];
+/// Keys `net.findSessions`' options table reads.
+pub(crate) const FIND_KEYS: &[&str] =
+    &["tags", "match", "compare", "openSlots", "region", "dedicated", "order", "maxResults"];
 pub(crate) const RPC_KEYS: &[&str] = &["to", "withInput"];
 /// Keys `net.send`'s options table reads.
 pub(crate) const SEND_KEYS: &[&str] = &["to"];
@@ -98,7 +104,15 @@ pub enum NetCmd {
         /// you are playing it, which a fighting game cannot tolerate. The
         /// number is exposed and chosen instead.
         input_delay: Option<u8>,
+        /// `listed = { tags = {…}, data = {…} }` — put the session in Floptle
+        /// Cloud's directory as soon as it is up, so `net.findSessions` finds
+        /// it. Relay sessions on Floptle Cloud only.
+        listed: Option<floptle_net::Listing>,
     },
+    /// `net.setListing(t)` / `net.setListing(nil)` — change the session's
+    /// directory listing, or take it out. `max` is filled in by the host from
+    /// the session's `maxPlayers`.
+    SetListing { listing: Option<floptle_net::Listing> },
     /// `net.setInputDelay(n)` — change it between matches. The roster
     /// re-announce restarts the driver on a fresh origin, so there is a natural
     /// seam; a rematch after "that was rough, put it up to 5" should not need
@@ -244,6 +258,11 @@ pub struct NetState {
     /// entry to be ready — could then never be true, because nobody was there to
     /// ready it. The match could not start, and nothing said why.
     pub dedicated: bool,
+    /// Host: where the session's directory listing stands — `"none"`,
+    /// `"pending"`, `"listed"` or `"refused"` — and why, when refused. Read by
+    /// `net.listing()`.
+    pub listing: &'static str,
+    pub listing_error: Option<String>,
 }
 
 /// One peer's account identity, mirrored to Lua.
@@ -275,6 +294,8 @@ impl Default for NetState {
             lobby_code: None,
             identities: std::collections::HashMap::new(),
             receiving: Vec::new(),
+            listing: "none",
+            listing_error: None,
         }
     }
 }
@@ -560,6 +581,313 @@ fn id_list(o: &Table, key: &str) -> mlua::Result<Vec<String>> {
     }
 }
 
+/// A list of strings under `key`, or an error naming the call. Absent is
+/// empty; anything that is not a list of strings is refused out loud.
+fn string_list(o: &Table, key: &str, call: &str) -> mlua::Result<Vec<String>> {
+    let bad = || mlua::Error::runtime(format!("{call}: `{key}` is a list of strings — {key} = {{ \"a\", \"b\" }}"));
+    match o.get::<Value>(key)? {
+        Value::Nil => Ok(Vec::new()),
+        Value::Table(t) => {
+            let n = t.raw_len();
+            if t.clone().pairs::<Value, Value>().count() != n {
+                return Err(bad());
+            }
+            (1..=n).map(|i| match t.raw_get::<Value>(i)? {
+                Value::String(s) => Ok(s.to_str()?.to_string()),
+                _ => Err(bad()),
+            }).collect()
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// A Lua value that may go in a listing or a `match`: text, a number or a
+/// yes/no, and nothing else.
+fn scalar(v: &Value, what: &str) -> mlua::Result<floptle_net::ListingValue> {
+    use floptle_net::ListingValue as V;
+    Ok(match v {
+        Value::String(s) => V::Text(s.to_str()?.to_string()),
+        Value::Integer(n) => V::Number(*n as f64),
+        Value::Number(n) => V::Number(*n),
+        Value::Boolean(b) => V::Flag(*b),
+        other => {
+            return Err(mlua::Error::runtime(format!(
+                "{what} is a {}; a listing's values are text, numbers and true/false",
+                other.type_name()
+            )));
+        }
+    })
+}
+
+/// `{ tags = {…}, data = {…} }` → a listing, checked against the directory's
+/// limits here so a mistake raises at the call rather than surfacing later as
+/// `net.listing()` = "refused". `max` is the host's to fill in.
+pub(crate) fn read_listing(t: &Table, call: &str) -> mlua::Result<floptle_net::Listing> {
+    crate::opts::check_keys(t, LISTED_KEYS, call)?;
+    let tags = string_list(t, "tags", call)?;
+    let mut data = Vec::new();
+    match t.get::<Value>("data")? {
+        Value::Nil => {}
+        Value::Table(d) => {
+            for pair in d.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                let Value::String(k) = k else {
+                    return Err(mlua::Error::runtime(format!(
+                        "{call}: `data` is a table of named values — data = {{ level = 12 }}"
+                    )));
+                };
+                let k = k.to_str()?.to_string();
+                let v = scalar(&v, &format!("{call}: data.{k}"))?;
+                data.push((k, v));
+            }
+        }
+        _ => return Err(mlua::Error::runtime(format!("{call}: `data` is a table — data = {{ level = 12 }}"))),
+    }
+    // Lua hands a table's pairs over in no fixed order; sorted, the same
+    // listing is the same bytes every time it is sent.
+    data.sort_by(|a, b| a.0.cmp(&b.0));
+    let listing = floptle_net::Listing { tags, data, max: 1 };
+    listing.check().map_err(|e| mlua::Error::runtime(format!("{call}: {e}")))?;
+    Ok(listing)
+}
+
+/// `net.findSessions`' options → the directory's query. Every option is read
+/// by name, and a wrong type or an unknown name is an error that says so: a
+/// search that quietly widened would send players into the wrong games.
+pub(crate) fn read_query(o: Option<&Table>) -> mlua::Result<floptle_account::sessions::SessionQuery> {
+    use floptle_account::sessions::{Op, Order, SessionQuery};
+    const CALL: &str = "net.findSessions";
+    let mut q = SessionQuery::default();
+    let Some(o) = o else { return Ok(q) };
+    crate::opts::check_keys(o, FIND_KEYS, CALL)?;
+    let err = |m: String| mlua::Error::runtime(format!("{CALL}: {m}"));
+    q.tags = string_list(o, "tags", CALL)?;
+    match o.get::<Value>("match")? {
+        Value::Nil => {}
+        Value::Table(m) => {
+            for pair in m.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                let Value::String(k) = k else {
+                    return Err(err("`match` is a table of named values — match = { area = \"Fields\" }".into()));
+                };
+                let k = k.to_str()?.to_string();
+                let v = match scalar(&v, &format!("{CALL}: match.{k}"))? {
+                    floptle_net::ListingValue::Text(s) => serde_json::Value::from(s),
+                    floptle_net::ListingValue::Flag(b) => serde_json::Value::from(b),
+                    floptle_net::ListingValue::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => (n as i64).into(),
+                    floptle_net::ListingValue::Number(n) => serde_json::Number::from_f64(n)
+                        .map(serde_json::Value::Number)
+                        .ok_or_else(|| err(format!("match.{k} is not a finite number")))?,
+                };
+                q.matches.push((k, v));
+            }
+            q.matches.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        _ => return Err(err("`match` is a table — match = { area = \"Fields\" }".into())),
+    }
+    let compare_shape = "`compare` names a value and lists its tests — compare = { level = { { \">=\", 8 }, { \"<=\", 16 } } }";
+    match o.get::<Value>("compare")? {
+        Value::Nil => {}
+        Value::Table(c) => {
+            for pair in c.pairs::<Value, Value>() {
+                let (k, v) = pair?;
+                let (Value::String(k), Value::Table(tests)) = (k, v) else { return Err(err(compare_shape.into())) };
+                let k = k.to_str()?.to_string();
+                let mut pairs = Vec::new();
+                for test in tests.sequence_values::<Value>() {
+                    let Value::Table(test) = test? else { return Err(err(compare_shape.into())) };
+                    let op: Option<String> = test.raw_get(1)?;
+                    let n: Option<f64> = test.raw_get(2)?;
+                    let (Some(op), Some(n), 2) = (op, n, test.raw_len()) else {
+                        return Err(err(compare_shape.into()));
+                    };
+                    let op = Op::parse(&op)
+                        .ok_or_else(|| err(format!("compare.{k}: \"{op}\" is not a test; the tests are == != > >= < <=")))?;
+                    if !n.is_finite() {
+                        return Err(err(format!("compare.{k}: {n} is not a finite number")));
+                    }
+                    pairs.push((op, n));
+                }
+                if pairs.is_empty() {
+                    return Err(err(compare_shape.into()));
+                }
+                q.compare.push((k, pairs));
+            }
+            q.compare.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        _ => return Err(err(compare_shape.into())),
+    }
+    q.open = match o.get::<Value>("openSlots")? {
+        Value::Nil => None,
+        Value::Integer(n) if n >= 0 => Some((n as f64).min(u32::MAX as f64) as u32),
+        Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => Some(n.min(u32::MAX as f64) as u32),
+        _ => return Err(err("`openSlots` is a whole number, 0 or more".into())),
+    };
+    q.region = match o.get::<Value>("region")? {
+        Value::Nil => None,
+        Value::String(s) => Some(s.to_str()?.to_string()),
+        _ => return Err(err("`region` is a region id — region = \"us-east\"".into())),
+    };
+    q.dedicated = match o.get::<Value>("dedicated")? {
+        Value::Nil => None,
+        Value::Boolean(b) => Some(b),
+        _ => return Err(err("`dedicated` is true or false".into())),
+    };
+    q.order = match o.get::<Value>("order")? {
+        Value::Nil => None,
+        Value::String(s) => Some(Order::parse(&s.to_str()?).ok_or_else(|| {
+            err("`order` is \"random\", \"players\" or \"newest\"".into())
+        })?),
+        _ => return Err(err("`order` is \"random\", \"players\" or \"newest\"".into())),
+    };
+    // Clamped rather than refused: asking for 100 and getting the 50 the
+    // directory allows is what anybody asking for 100 wants.
+    q.limit = match o.get::<Value>("maxResults")? {
+        Value::Nil => None,
+        Value::Integer(n) => Some((n as f64).clamp(1.0, floptle_account::sessions::MAX_RESULTS as f64) as u32),
+        Value::Number(n) if n.is_finite() => Some(n.clamp(1.0, floptle_account::sessions::MAX_RESULTS as f64) as u32),
+        _ => return Err(err("`maxResults` is a number, 1 to 50".into())),
+    };
+    Ok(q)
+}
+
+/// One found session as the script sees it.
+fn session_row(lua: &Lua, r: &floptle_account::sessions::SessionRow) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.set("code", r.code.as_str())?;
+    t.set("players", r.players)?;
+    t.set("max", r.max)?;
+    t.set("region", r.region.as_str())?;
+    t.set("dedicated", r.dedicated)?;
+    t.set("age", r.age_s)?;
+    t.set("hostPing", r.host_rtt_ms)?;
+    let tags = lua.create_table()?;
+    for (i, tag) in r.tags.iter().enumerate() {
+        tags.set(i + 1, tag.as_str())?;
+    }
+    t.set("tags", tags)?;
+    let data = lua.create_table()?;
+    for (k, v) in &r.data {
+        let v = match v.as_i64() {
+            Some(n) if v.is_i64() => Value::Integer(n as _),
+            _ => crate::http_api::json_to_lua(lua, v)?,
+        };
+        data.set(k.as_str(), v)?;
+    }
+    t.set("data", data)?;
+    // `ping` is this machine's own round trip to the session, which nothing
+    // has measured yet: nil, so a game can test for it rather than read a
+    // made-up zero.
+    Ok(t)
+}
+
+/// `net.setListing`, `net.listing` and `net.findSessions` — the session
+/// directory. Split out so it can be tested without a scene.
+pub(crate) fn install_sessions(
+    lua: &Lua,
+    t: &Table,
+    net: &SharedNet,
+    cloud: crate::cloud_api::CloudState,
+    fetcher: crate::texture_api::Fetcher,
+) -> mlua::Result<()> {
+    {
+        let n = net.clone();
+        t.set(
+            "setListing",
+            lua.create_function(move |_, v: Value| {
+                let listing = match v {
+                    Value::Nil => None,
+                    Value::Table(t) => Some(read_listing(&t, "net.setListing")?),
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "net.setListing takes a listing table or nil, not a {}",
+                            other.type_name()
+                        )));
+                    }
+                };
+                n.cmds.borrow_mut().push(NetCmd::SetListing { listing });
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let n = net.clone();
+        t.set(
+            "listing",
+            lua.create_function(move |_, ()| {
+                let st = n.state.borrow();
+                Ok((st.listing, st.listing_error.clone()))
+            })?,
+        )?;
+    }
+    t.set(
+        "findSessions",
+        lua.create_function(move |lua, (opts, cb): (Value, Value)| {
+            let (opts, cb) = match (opts, cb) {
+                (Value::Function(cb), Value::Nil) => (None, cb),
+                (Value::Table(o), Value::Function(cb)) => (Some(o), cb),
+                (Value::Nil, Value::Function(cb)) => (None, cb),
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "net.findSessions(options, function(sessions, err) ... end)",
+                    ));
+                }
+            };
+            let q = read_query(opts.as_ref())?;
+            let game = cloud.borrow().clone().ok_or_else(|| {
+                mlua::Error::runtime(
+                    "net.findSessions: this project is not connected to Floptle Cloud, so it has no \
+                     directory to search. Connect it in ⚙ Settings ▸ Networked",
+                )
+            })?;
+            let path = q.path(&game.game).map_err(|e| mlua::Error::runtime(format!("net.findSessions: {e}")))?;
+            let url = crate::cloud_api::url_for(&game, &path).map_err(mlua::Error::runtime)?;
+            let headers = vec![
+                (crate::cloud_api::GAME_KEY_HEADER.to_string(), game.key.clone()),
+                ("X-Floptle-Cloud".to_string(), "1".to_string()),
+            ];
+            // The rows are read here, in Rust, so every game gets the same
+            // shape whatever the directory adds to its answer later.
+            let reply = lua.create_function(move |lua, res: Table| {
+                let failed: Option<String> = res.get("error")?;
+                let page = match failed {
+                    Some(e) => Err(e),
+                    None => {
+                        let status: u16 = res.get::<Option<u16>>("status")?.unwrap_or(0);
+                        let body: Option<mlua::String> = res.get("body")?;
+                        let body = body.map(|b| b.as_bytes().to_vec()).unwrap_or_default();
+                        floptle_account::sessions::parse_page(status, &body)
+                    }
+                };
+                match page {
+                    Ok(page) => {
+                        let list = lua.create_table()?;
+                        for (i, r) in page.sessions.iter().enumerate() {
+                            list.set(i + 1, session_row(lua, r)?)?;
+                        }
+                        cb.call::<()>((list, Value::Nil))
+                    }
+                    Err(e) => cb.call::<()>((Value::Nil, e)),
+                }
+            })?;
+            crate::http_api::send(
+                &fetcher.http,
+                &fetcher.logs,
+                &fetcher.in_fixed,
+                "GET",
+                url,
+                None,
+                headers,
+                crate::http_api::DEFAULT_TIMEOUT,
+                false,
+                reply,
+            )
+        })?,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_net_api(
     lua: &Lua,
     net: &SharedNet,
@@ -567,8 +895,11 @@ pub(crate) fn install_net_api(
     sim_origin: &Rc<RefCell<glam::DVec3>>,
     synced_stores: &Rc<RefCell<std::collections::HashMap<(u32, String), Table>>>,
     replaying: &Rc<std::cell::Cell<bool>>,
+    cloud: crate::cloud_api::CloudState,
+    fetcher: crate::texture_api::Fetcher,
 ) -> mlua::Result<()> {
     let t = lua.create_table()?;
+    install_sessions(lua, &t, net, cloud, fetcher)?;
 
     // --- rollback --------------------------------------------------------
     {
@@ -676,8 +1007,19 @@ pub(crate) fn install_net_api(
                 let (mut require_identity, mut allow, mut deny) = (false, Vec::new(), Vec::new());
                 let (mut require_verified, mut address) = (false, None);
                 let mut input_delay = None;
+                let mut listed = None;
                 if let Some(o) = opts {
                     crate::opts::check_keys(&o, HOST_KEYS, "net.host")?;
+                    listed = match o.get::<Value>("listed")? {
+                        Value::Nil => None,
+                        Value::Table(l) => Some(read_listing(&l, "net.host{ listed }")?),
+                        other => {
+                            return Err(mlua::Error::runtime(format!(
+                                "net.host: `listed` is a listing table — listed = {{ tags = {{…}}, data = {{…}} }} — not a {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
                     max_players =
                         o.get::<Option<u32>>("maxPlayers").ok().flatten().unwrap_or(16);
                     port = o.get::<Option<u16>>("port").ok().flatten();
@@ -712,6 +1054,7 @@ pub(crate) fn install_net_api(
                     address,
                     allow,
                     deny,
+                    listed,
                 });
                 Ok(())
             })?,
@@ -1352,5 +1695,214 @@ mod tests {
             Vec::<String>::new(),
             "an explicitly empty list is a choice, not a typo"
         );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod session_tests {
+    use super::*;
+    use crate::cloud_api::{CloudGame, CloudState};
+    use crate::http_api::HttpState;
+    use crate::http_policy::HttpPolicy;
+    use crate::texture_api::{Fetcher, TextureLoads};
+    use std::io::{Read as _, Write as _};
+    use std::sync::{Arc, Mutex};
+
+    struct Harness {
+        lua: Lua,
+        net: SharedNet,
+        http: Rc<RefCell<HttpState>>,
+        logs: Rc<RefCell<Vec<ScriptLog>>>,
+        cloud: CloudState,
+    }
+
+    fn harness(base: Option<&str>) -> Harness {
+        let lua = Lua::new();
+        let http = Rc::new(RefCell::new(HttpState::new()));
+        http.borrow_mut().set_policy(HttpPolicy { allow_local: true });
+        http.borrow_mut().set_playing(true);
+        let logs: Rc<RefCell<Vec<ScriptLog>>> = Rc::default();
+        let in_fixed = Rc::new(Cell::new(false));
+        let book: Rc<RefCell<TextureLoads>> = Rc::default();
+        let cloud: CloudState = Rc::default();
+        if let Some(b) = base {
+            *cloud.borrow_mut() = Some(CloudGame { game: "invaders".into(), key: "fk_live_TEST".into(), base: b.into() });
+        }
+        let fetcher = Fetcher { book, http: http.clone(), logs: logs.clone(), in_fixed };
+        let net = SharedNet::new(logs.clone());
+        let t = lua.create_table().unwrap();
+        install_sessions(&lua, &t, &net, cloud.clone(), fetcher).unwrap();
+        lua.globals().set("net", t).unwrap();
+        Harness { lua, net, http, logs, cloud }
+    }
+
+    impl Harness {
+        fn err(&self, src: &str) -> String {
+            self.lua.load(src).exec().expect_err(&format!("{src} must raise")).to_string()
+        }
+        fn until(&self, done: impl Fn(&Self) -> bool) {
+            for _ in 0..400 {
+                crate::http_api::drain(&self.lua, &self.http, &self.logs);
+                if done(self) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("no answer");
+        }
+    }
+
+    /// A loopback directory answering every request with one reply, keeping
+    /// each request line for the test.
+    fn directory(status: &'static str, body: &'static [u8]) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 8192];
+                let n = c.read(&mut buf).unwrap_or(0);
+                s.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).to_string());
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(body);
+            }
+        });
+        (base, seen)
+    }
+
+    /// **A listing is read by name, and a wrong one raises at the call** with
+    /// what is wrong — not later as a "refused" nobody looks at.
+    #[test]
+    fn a_listing_is_read_by_name_and_a_wrong_one_raises() {
+        let h = harness(None);
+        h.lua.load("net.setListing{ tags = { 'invaders' }, data = { level = 12, area = 'Fields', pvp = true } }").exec().unwrap();
+        h.lua.load("net.setListing(nil)").exec().unwrap();
+        let cmds = std::mem::take(&mut *h.net.cmds.borrow_mut());
+        match cmds.as_slice() {
+            [NetCmd::SetListing { listing: Some(l) }, NetCmd::SetListing { listing: None }] => {
+                assert_eq!(l.tags, ["invaders"]);
+                // Sorted by name, whatever order Lua's pairs gave.
+                let names: Vec<&str> = l.data.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(names, ["area", "level", "pvp"]);
+                assert_eq!(l.data[1].1, floptle_net::ListingValue::Number(12.0));
+            }
+            other => panic!("{other:?}"),
+        }
+        for (src, says) in [
+            ("net.setListing{ tag = { 'x' } }", "no option called `tag`"),
+            ("net.setListing{ tags = 'invaders' }", "list of strings"),
+            ("net.setListing{ tags = { 'Invaders' } }", "is not one a listing can carry"),
+            ("net.setListing{ data = { level = { 1 } } }", "data.level is a table"),
+            ("net.setListing{ data = { 12 } }", "table of named values"),
+            ("net.setListing{ tags = { 'a','b','c','d','e','f','g','h','i' } }", "at most 8 tags"),
+            ("net.setListing(12)", "a listing table or nil"),
+        ] {
+            let e = h.err(src);
+            assert!(e.contains(says), "{src}: {e}");
+        }
+        assert!(h.net.cmds.borrow().is_empty(), "a refused listing was queued");
+        // `net.host{ listed }` reads the same table by the same rules.
+        assert!(HOST_KEYS.contains(&"listed"));
+        let t: Table = h.lua.load("return { tags = { 'pvp' } }").eval().unwrap();
+        assert_eq!(read_listing(&t, "net.host{ listed }").unwrap().tags, ["pvp"]);
+    }
+
+    /// `net.listing()` answers from the mirrored state: the word, and the
+    /// reason when refused.
+    #[test]
+    fn net_listing_reports_the_state_and_the_reason() {
+        let h = harness(None);
+        let (st, why): (String, Option<String>) = h.lua.load("return net.listing()").eval().unwrap();
+        assert_eq!((st.as_str(), why), ("none", None));
+        h.net.state.borrow_mut().listing = "refused";
+        h.net.state.borrow_mut().listing_error = Some("unknown key".into());
+        let (st, why): (String, Option<String>) = h.lua.load("return net.listing()").eval().unwrap();
+        assert_eq!((st.as_str(), why.as_deref()), ("refused", Some("unknown key")));
+    }
+
+    /// **Every search option is read by name, and a wrong one raises.** A
+    /// search that quietly widened would send players into the wrong games.
+    #[test]
+    fn a_wrong_search_option_raises_and_says_which() {
+        let h = harness(Some("http://127.0.0.1:1"));
+        for (src, says) in [
+            ("net.findSessions({ maxResult = 5 }, function() end)", "no option called `maxResult`"),
+            ("net.findSessions({ compare = { level = { '>=', 8 } } }, function() end)", "compare = { level = { {"),
+            ("net.findSessions({ compare = { level = { { '=>', 8 } } } }, function() end)", "\"=>\" is not a test"),
+            ("net.findSessions({ order = 'oldest' }, function() end)", "\"random\", \"players\" or \"newest\""),
+            ("net.findSessions({ openSlots = -1 }, function() end)", "whole number"),
+            ("net.findSessions({ dedicated = 'yes' }, function() end)", "true or false"),
+            ("net.findSessions({ match = { level = {} } }, function() end)", "match.level is a table"),
+            ("net.findSessions({ tags = 'pvp' }, function() end)", "list of strings"),
+            ("net.findSessions({})", "net.findSessions(options, function(sessions, err)"),
+        ] {
+            let e = h.err(src);
+            assert!(e.contains(says), "{src}: {e}");
+        }
+        *h.cloud.borrow_mut() = None;
+        assert!(h.err("net.findSessions(function() end)").contains("not connected to Floptle Cloud"));
+    }
+
+    /// **Found sessions arrive in the documented shape**, from the request the
+    /// contract describes: the game's own path, its key, the filter with the
+    /// engine's names mapped to the directory's, and `maxResults` clamped.
+    #[test]
+    fn found_sessions_arrive_in_the_documented_shape() {
+        let (base, seen) = directory(
+            "200 OK",
+            br#"{"sessions":[{"code":"UABCDE","region":"us-east","players":2,"max":4,"dedicated":false,
+                "tags":["invaders"],"data":{"area":"Sorrowful Fields","level":12},
+                "host_rtt_ms":38,"age_s":1003}],"total":137,"as_of":1765700003}"#,
+        );
+        let h = harness(Some(&base));
+        h.lua
+            .load(
+                "net.findSessions({ tags = { 'invaders' }, compare = { level = { { '>=', 8 }, { '<=', 16 } } },
+                                    openSlots = 1, maxResults = 100, order = 'players' },
+                  function(s, e) found = s; err = e; done = true end)",
+            )
+            .exec()
+            .unwrap();
+        h.until(|h| h.lua.globals().get::<Option<bool>>("done").unwrap().is_some());
+        let shape: String = h
+            .lua
+            .load(
+                "local r = found[1]
+                 return table.concat({ #found, r.code, r.players, r.max, r.tags[1], r.data.area,
+                   r.data.level, r.region, tostring(r.dedicated), r.age,
+                   r.hostPing, tostring(r.ping), tostring(err) }, '|')",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(shape, "1|UABCDE|2|4|invaders|Sorrowful Fields|12|us-east|false|1003|38|nil|nil");
+        let req = seen.lock().unwrap()[0].clone();
+        let line = req.lines().next().unwrap();
+        assert!(line.starts_with("GET /api/floptle/v1/games/invaders/sessions?filter="), "{line}");
+        assert!(line.contains("&limit=50&order=players "), "maxResults is clamped to 50: {line}");
+        // The filter, decoded: openSlots went out as `open`.
+        assert!(line.contains("%22open%22%3A1"), "{line}");
+        assert!(line.contains("%22compare%22%3A%7B%22level%22%3A%5B%5B%22%3E%3D%22%2C8%5D%2C%5B%22%3C%3D%22%2C16%5D%5D%7D"), "{line}");
+        let lower = req.to_ascii_lowercase();
+        assert!(lower.contains("x-floptle-game-key: fk_live_test"), "{req}");
+    }
+
+    /// A refusal reaches the callback as `(nil, err)`, in the directory's
+    /// own words.
+    #[test]
+    fn a_refused_search_calls_back_with_the_reason() {
+        let (base, _) = directory(
+            "400 Bad Request",
+            br#"{"error":"invalid_filter","error_description":"region: no region 'mars'"}"#,
+        );
+        let h = harness(Some(&base));
+        h.lua.load("net.findSessions({ region = 'mars' }, function(s, e) got = s; err = e end)").exec().unwrap();
+        h.until(|h| h.lua.globals().get::<Option<String>>("err").unwrap().is_some());
+        assert!(h.lua.globals().get::<Value>("got").unwrap().is_nil());
+        assert_eq!(h.lua.globals().get::<String>("err").unwrap(), "region: no region 'mars' (invalid_filter)");
     }
 }

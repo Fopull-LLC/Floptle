@@ -3557,6 +3557,13 @@ struct Editor {
     /// screen rather than at the developer's console. `net.notice()` is how a
     /// game puts it there.
     net_notice: Option<String>,
+    /// `maxPlayers` of the session being hosted: what its listing says it
+    /// takes.
+    net_listing_max: u32,
+    /// Why the last listing could not even be asked for — no session, or one
+    /// that is not on a relay — for `net.listing()`. `None` once the transport
+    /// has the listing and answers for it.
+    net_listing_refused: Option<String>,
     /// player mode (`--play`, or a `floptle-game.ron` manifest next to the
     /// binary — what File ⏵ Export Game… produces): boot straight into Play,
     /// Game view fullscreen, no editor chrome. F1 = the multiplayer menu.

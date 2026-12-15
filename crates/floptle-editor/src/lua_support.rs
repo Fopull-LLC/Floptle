@@ -963,7 +963,9 @@ net = {}
 ---rendezvous relay: you get a LOBBY CODE, friends join with it, nobody
 ---port-forwards. `port = n` hosts directly on UDP (QUIC) for LAN/self-host.
 ---Neither: the in-editor loopback harness.
----@param opts { maxPlayers: integer, port: integer, relay: string, interest: number, interestBudget: integer, inputDelay: integer }|nil
+---`listed = { tags = {...}, data = {...} }` also puts a Floptle Cloud session
+---in the session directory as soon as it is up (see `net.setListing`).
+---@param opts { maxPlayers: integer, port: integer, relay: string, interest: number, interestBudget: integer, inputDelay: integer, listed: { tags: string[], data: table } }|nil
 function net.host(opts) end
 ---Set the rollback input delay in TICKS (clamped to 6), for the NEXT match.
 ---
@@ -1030,6 +1032,29 @@ function net.joinState() end
 ---address.
 ---@return string|nil
 function net.lobbyCode() end
+---Put this Floptle Cloud session in the session directory, or change what it
+---says; `net.setListing(nil)` takes it out. Host only, on
+---`net.host{ relay = \"cloud\" }`. Up to 8 tags (a-z 0-9 _ . : -) and 16 named
+---values (text up to 128 bytes, numbers, true/false). A listing over a limit
+---raises here. The relay adds the code, the players and the session's
+---maxPlayers. Watch `net.listing()` for the outcome.
+---@param listing { tags: string[]|nil, data: table|nil }|nil
+function net.setListing(listing) end
+---Where this session's listing stands: \"none\", \"pending\", \"listed\" or
+---\"refused\". Second return is why, when refused.
+---@return string state
+---@return string|nil reason
+function net.listing() end
+---Search Floptle Cloud's session directory for this game. Options, all
+---optional: `tags`, `match = { name = value }`, `compare = { name = { { \">=\", 8 }, { \"<=\", 16 } } }`,
+---`openSlots`, `region`, `dedicated`, `order` (\"random\" | \"players\" | \"newest\"),
+---`maxResults` (1-50). An unknown option raises. Each session is
+---`{ code, players, max, tags, data, region, dedicated, age, hostPing, ping }`;
+---join one with `net.join(\"cloud://\" .. s.code)`. On failure `sessions` is nil
+---and `err` says why.
+---@param opts { tags: string[], match: table, compare: table, openSlots: integer, region: string, dedicated: boolean, order: string, maxResults: integer }|nil
+---@param callback fun(sessions: { code: string, players: integer, max: integer, tags: string[], data: table, region: string, dedicated: boolean, age: integer, hostPing: integer|nil, ping: number|nil }[]|nil, err: string|nil)
+function net.findSessions(opts, callback) end
 ---Send a named remote call. On the server it goes to clients (all, or `to`);
 ---on a client it goes to the server. Args: scalars + tables (≤4 deep, ≤1KB).
 ---Handle with `function onRpc.name(args, sender) end`.

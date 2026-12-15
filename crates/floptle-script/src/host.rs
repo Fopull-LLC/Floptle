@@ -3573,7 +3573,7 @@ impl ScriptHost {
             logs: logs.clone(),
             in_fixed: http_in_fixed.clone(),
         };
-        if let Err(e) = crate::cloud_api::install(&lua, cloud.clone(), fetcher) {
+        if let Err(e) = crate::cloud_api::install(&lua, cloud.clone(), fetcher.clone()) {
             floptle_say::say_err!("[lua] failed to install the cloud API: {e}");
         }
         // `account.*`: the same worker-thread + frame-pass
@@ -3616,6 +3616,11 @@ impl ScriptHost {
             &sim_origin,
             &synced_stores,
             &replaying,
+            // `net.findSessions` searches the directory as the game, over
+            // `http.get`'s own path — the same key and the same Play-only rule
+            // as `cloud.*`.
+            cloud.clone(),
+            fetcher,
         ) {
             floptle_say::say_err!("[lua] failed to install the net API: {e}");
         }

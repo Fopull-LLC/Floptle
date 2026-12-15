@@ -26,7 +26,7 @@ each group, and meant to be searched.
 - [the web — http.*, json.*](#the-web--http-json) — 15
 - [the player's account — account.*](#the-players-account--account) — 13
 - [game UI — text, buttons & hooks](#game-ui--text-buttons--hooks) — 79
-- [networking — net.*, synced](#networking--net-synced) — 41
+- [networking — net.*, synced](#networking--net-synced) — 44
 - [scenes — load, unload & persist](#scenes--load-unload--persist) — 6
 - [terrain — runtime sculpt & queries](#terrain--runtime-sculpt--queries) — 45
 - [pathfinding — nav.*](#pathfinding--nav) — 26
@@ -2851,9 +2851,13 @@ Multiplayer: host and join, synced state, RPCs, ownership (net.isMine), and the 
 
 SERVER ONLY: net.despawn(node) — remove a replicated runtime object, and the whole subtree it spawned with, everywhere.
 
+### `net.findSessions`
+
+net.findSessions(options, function(sessions, err) end) — search Floptle Cloud's session directory for this game, as the game (the project's game key; no sign-in). options, every one optional and read by name: tags = { … } (every tag present), match = { area = "Fields" } (exact, type-strict: "12" never matches 12), compare = { level = { { ">=", 8 }, { "<=", 16 } } } (numbers; tests == != > >= < <=; every one must hold), openSlots = 1 (at least this many free places), region = "us-east", dedicated = true/false, order = "random" (default) | "players" (fullest first) | "newest", maxResults = 20 (clamped to 1-50). A value missing from a session's data fails every test on it. An unknown or mistyped option raises. sessions is a list of { code, players, max, tags, data, region, dedicated, age (seconds listed), hostPing (ms from the relay to the host, or nil), ping = nil (not measured yet) }; join one with net.join("cloud://" .. s.code). On failure sessions is nil and err says why. Play mode only; works in a browser build too.
+
 ### `net.host`
 
-net.host{ maxPlayers = 16, port = 7777, relay = "addr", interest = 150, interestBudget = 16384 } — become the authoritative host. relay = a rendezvous relay address (you get a LOBBY CODE, nobody port-forwards), or "cloud" for Floptle Cloud's managed relay — which needs the project connected to a game at fopull.com/cloud, and refuses a keyless host by telling you where to get one. "cloud:us-east" pins a region instead of picking the nearest. port = direct UDP (QUIC) for LAN; neither = the in-editor loopback harness. Refused while this peer is in a session (joined, joining, or already hosting) — net.leave() first; the session you have is kept. interest = metres: each client hears about its own neighbourhood instead of the whole world (leave it off below a few dozen players — broadcasting is cheaper); interestBudget = bytes/sec of entity updates per client; inputDelay = rollback input delay in TICKS (clamped to 6) — omit it and the host derives one from the worst peer's measured RTT (2 on a LAN, 5 across a country). Who may join: requireIdentity = true refuses anyone not signed in; requireVerified = true also refuses a signed-in player whose account fopull.com did not prove with a join token; allow = { ids } makes the server invite-only and deny = { ids } bans, both checked before the join is accepted. address = "host:port" tells a direct (port) host the address players join it at, which is what their join tokens name — without it a direct host cannot verify anybody. A relay host needs no address: its lobby code is one.
+net.host{ maxPlayers = 16, port = 7777, relay = "addr", interest = 150, interestBudget = 16384 } — become the authoritative host. relay = a rendezvous relay address (you get a LOBBY CODE, nobody port-forwards), or "cloud" for Floptle Cloud's managed relay — which needs the project connected to a game at fopull.com/cloud, and refuses a keyless host by telling you where to get one. "cloud:us-east" pins a region instead of picking the nearest. port = direct UDP (QUIC) for LAN; neither = the in-editor loopback harness. Refused while this peer is in a session (joined, joining, or already hosting) — net.leave() first; the session you have is kept. interest = metres: each client hears about its own neighbourhood instead of the whole world (leave it off below a few dozen players — broadcasting is cheaper); interestBudget = bytes/sec of entity updates per client; inputDelay = rollback input delay in TICKS (clamped to 6) — omit it and the host derives one from the worst peer's measured RTT (2 on a LAN, 5 across a country). Who may join: requireIdentity = true refuses anyone not signed in; requireVerified = true also refuses a signed-in player whose account fopull.com did not prove with a join token; allow = { ids } makes the server invite-only and deny = { ids } bans, both checked before the join is accepted. address = "host:port" tells a direct (port) host the address players join it at, which is what their join tokens name — without it a direct host cannot verify anybody. A relay host needs no address: its lobby code is one. listed = { tags = { "invaders" }, data = { level = 12 } } puts a Floptle Cloud session in the session directory as soon as it is up, so net.findSessions finds it (see net.setListing).
 
 ### `net.identity`
 
@@ -2898,6 +2902,10 @@ SERVER ONLY: net.kick(peer, reason) — remove a player, with words that reach t
 ### `net.leave`
 
 net.leave() — end the session.
+
+### `net.listing`
+
+net.listing() -> state, reason — where this session's directory listing stands: "none" | "pending" (on its way, or waiting for the relay to come back) | "listed" (a finder can see it) | "refused" (with the reason: a limit broken, a session not on a Floptle Cloud relay, or the directory's own word, such as a game key it does not know).
 
 ### `net.lobbyCode`
 
@@ -2968,6 +2976,10 @@ net.send(name, data, {to=peer}) — a bulk message: any bytes (a Lua string) up 
 ### `net.setInputDelay`
 
 net.setInputDelay(ticks) — the rollback input delay for the NEXT match, in ticks, clamped to 6. Too low and the opponent's input lands after the tick that needed it on every tick, so the driver guesses and re-simulates: correct, and five times the work. Fixed for a session on purpose — adaptive delay hides a bad connection by changing how the game FEELS while you are playing it. Call it between matches; the roster re-announce restarts the driver.
+
+### `net.setListing`
+
+net.setListing{ tags = { "invaders" }, data = { area = "Sorrowful Fields", level = 12 } } — put this Floptle Cloud session in the session directory, or change what it says; net.setListing(nil) takes it out. HOST only, on net.host{ relay = "cloud" }. tags: up to 8, each 1-32 of a-z 0-9 _ . : -; data: up to 16 named values, each text (up to 128 bytes), a number or true/false; the whole listing under 768 bytes as JSON. A listing that breaks a limit raises here, saying which. The relay adds the code, the game key, how many players are really in it and the session's maxPlayers — nothing a modified copy of the game could lie about. A host that drops leaves the directory and comes back with its lobby. Free on every plan. Not in a browser build, which cannot host. Watch net.listing() for the outcome.
 
 ### `net.setOwner`
 
