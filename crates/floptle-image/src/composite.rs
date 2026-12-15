@@ -29,6 +29,13 @@ pub fn needs_full_canvas(img: &Image) -> bool {
 /// Composite `rect` of the document at `frame` into a fresh tightly-packed
 /// buffer of `rect.w * rect.h * 4` bytes.
 pub fn composite_rect(img: &Image, frame: usize, rect: Rect, vcache: &mut VectorCache) -> Vec<u8> {
+    composite_in(img, frame, rect, (img.w, img.h), vcache)
+}
+
+/// [`composite_rect`] onto a target of `canvas` pixels: the document's own
+/// size, or a view's, when `vcache` draws vector layers through a view
+/// transform (see [`crate::doc::ViewRender`]).
+pub(crate) fn composite_in(img: &Image, frame: usize, rect: Rect, canvas: (u32, u32), vcache: &mut VectorCache) -> Vec<u8> {
     let n = rect.w as usize * rect.h as usize;
     let mut acc = vec![0u8; n * 4];
     if rect.is_empty() {
@@ -38,7 +45,7 @@ pub fn composite_rect(img: &Image, frame: usize, rect: Rect, vcache: &mut Vector
     // Alpha of the last non-clipping layer — what `clip_below` clips against.
     let mut clip_alpha: Option<Vec<u8>> = None;
 
-    for layer in &img.layers {
+    for (slot, layer) in img.layers.iter().enumerate() {
         if !layer.visible || layer.opacity <= 0.0 {
             continue;
         }
@@ -70,7 +77,7 @@ pub fn composite_rect(img: &Image, frame: usize, rect: Rect, vcache: &mut Vector
                 // Effects reach outside the rect, so render with a margin and crop.
                 let margin = layer.effect_margin() as i32;
                 let r2 = rect.expand(margin);
-                let mut src = layer.render_rect(r2, frame, (img.w, img.h), aa, vcache);
+                let mut src = layer.render_rect(r2, frame, canvas, aa, vcache, slot);
                 for e in &layer.effects {
                     e.apply(&mut src, r2.w, r2.h);
                 }
@@ -118,7 +125,7 @@ pub fn layer_only(img: &Image, layer: usize, frame: usize) -> Vec<u8> {
         return vec![0; img.w as usize * img.h as usize * 4];
     };
     let mut cache = VectorCache::default();
-    let mut buf = l.render_rect(img.bounds(), frame, (img.w, img.h), img.mode.antialias(), &mut cache);
+    let mut buf = l.render_rect(img.bounds(), frame, (img.w, img.h), img.mode.antialias(), &mut cache, layer);
     for e in &l.effects {
         e.apply(&mut buf, img.w, img.h);
     }

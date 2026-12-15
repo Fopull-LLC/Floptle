@@ -10,6 +10,23 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, RichText, Sense, Stroke, Ui, vec2};
 
 use crate::color::Rgba;
+
+/// The colour button the theme editor draws. The editor hands in its own (the
+/// same button with an eyedropper beside it) so these pickers match every
+/// other one; without it the plain egui button is used.
+static COLOR_BUTTON: std::sync::OnceLock<fn(&mut Ui, &mut Color32) -> egui::Response> = std::sync::OnceLock::new();
+
+/// Use `f` for every colour button in the theme editor. The first call wins.
+pub fn set_color_button(f: fn(&mut Ui, &mut Color32) -> egui::Response) {
+    let _ = COLOR_BUTTON.set(f);
+}
+
+fn color_button(ui: &mut Ui, c: &mut Color32) -> egui::Response {
+    match COLOR_BUTTON.get() {
+        Some(f) => f(ui, c),
+        None => ui.color_edit_button_srgba(c),
+    }
+}
 use crate::model::{self, LayerFile, Origin, SurfaceFile, Theme, ThemeFile};
 use crate::source::{self, Effects, Entry, Library, Prefs};
 
@@ -435,7 +452,7 @@ fn editor(ui: &mut Ui, st: &mut Settings, out: &mut Vec<Action>) {
                 ui.label(RichText::new(*tok).monospace());
                 let cur = ed.file.colors.get(tok).cloned().unwrap_or_default();
                 let mut c = resolve_preview(&ed.file, &cur).to_egui();
-                if ui.color_edit_button_srgba(&mut c).changed() {
+                if color_button(ui, &mut c).changed() {
                     ed.file.colors.set(tok, Some(Rgba::from_egui(c).to_hex()));
                     changed = true;
                 }
@@ -624,7 +641,7 @@ fn editor(ui: &mut Ui, st: &mut Settings, out: &mut Vec<Action>) {
         ui.horizontal(|ui| {
             ui.label("Panel veil");
             let mut c = resolve_preview(&ed.file, &theme_fill).to_egui();
-            if ui.color_edit_button_srgba(&mut c).changed() {
+            if color_button(ui, &mut c).changed() {
                 let s = ed.file.surfaces.entry(region.clone()).or_default();
                 s.fill = Some(Rgba::from_egui(c).to_hex());
                 changed = true;

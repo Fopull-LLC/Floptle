@@ -376,3 +376,41 @@ fn snapshot_material_asset_buttons() {
     h.render().expect("no GPU?").save(&out).unwrap();
     floptle_say::say!("wrote {}", out.display());
 }
+
+/// The Image tab on a vector drawing: the Select tool with a shape picked (its
+/// outline and handle box), the fill and outline bar, and a brush stroke drawn
+/// as a shape.
+#[test]
+#[ignore]
+fn snapshot_image_vector_select() {
+    use floptle_image::doc::{Image, Layer, LayerKind, Mode};
+    use floptle_image::shapes::{FillStyle, brush_path, fill_shape};
+    use floptle_image::vector::VPath;
+    let mut doc = Image::new(96, 64, Mode::Vector);
+    let mut sun = VPath::ellipse(28.0, 26.0, 16.0, 16.0);
+    fill_shape(&mut sun, FillStyle::Radial, [255, 220, 80, 255], [230, 90, 30, 255]);
+    let mut hill = VPath::rect(40.0, 34.0, 48.0, 24.0);
+    fill_shape(&mut hill, FillStyle::Vertical, [90, 190, 110, 255], [30, 90, 60, 255]);
+    let stroke: Vec<(f32, f32)> = (0..120).map(|i| (8.0 + i as f32 * 0.6, 54.0 - 6.0 * (i as f32 / 12.0).sin())).collect();
+    let brush = brush_path(&stroke, 4.0, [80, 140, 240, 255]).unwrap();
+    let mut back = Layer::vector("Back");
+    back.kind = LayerKind::Vector { paths: vec![sun, brush] };
+    let mut front = Layer::vector("Front");
+    front.kind = LayerKind::Vector { paths: vec![hill] };
+    doc.layers = vec![back, front];
+    let mut st = crate::image_edit::ImageEditState::default();
+    st.adopt(doc, None, None);
+    st.tool = crate::image_edit::ImgTool::Select;
+    st.set_shape_selection(1, vec![0]);
+    let mut cmd = crate::EditorCmd::default();
+    let mut h = harness(egui::vec2(1100.0, 640.0), move |ui| {
+        let mut cx = crate::image_ui::ImageCtx { st: &mut st, project_root: std::path::Path::new("/tmp"), cmd: &mut cmd, parked: &[] };
+        cx.ui(ui);
+    });
+    let out = out_path("image-vector-select");
+    for _ in 0..3 {
+        h.run();
+    }
+    h.render().expect("no GPU?").save(&out).unwrap();
+    floptle_say::say!("wrote {}", out.display());
+}

@@ -2699,7 +2699,7 @@ fn spec_interaction_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
     ui.horizontal(|ui| {
         ui.label("group tint")
             .on_hover_text("multiplies every colour in this subtree — damage flashes, disabled washes");
-        c |= ui.color_edit_button_rgba_unmultiplied(&mut spec.tint).changed();
+        c |= crate::eyedropper::rgba_unmultiplied(ui, &mut spec.tint).changed();
         if spec.tint != [1.0; 4] && ui.small_button("reset").clicked() {
             spec.tint = [1.0; 4];
             c = true;
@@ -2856,7 +2856,7 @@ fn spec_shape_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
     if let Some(s) = &mut spec.shape {
         ui.horizontal(|ui| {
             ui.label("fill");
-            c |= ui.color_edit_button_rgba_unmultiplied(&mut s.fill).changed();
+            c |= crate::eyedropper::rgba_unmultiplied(ui, &mut s.fill).changed();
             // A gradient is one checkbox away from any flat fill, because
             // "this panel reads as a slab" should be a ten-second fix and
             // not a reason to go write a `stage ui` shader.
@@ -2879,7 +2879,7 @@ fn spec_shape_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
         if let Some(g) = &mut s.gradient {
             ui.horizontal(|ui| {
                 ui.label("  to");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut g.to).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut g.to).changed();
                 egui::ComboBox::from_id_salt("ui_grad_kind")
                     .selected_text(match g.kind {
                         floptle_ui::GradientKind::Linear => "linear",
@@ -2917,7 +2917,7 @@ fn spec_shape_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
         c |= quad_row(ui, "radius", &mut s.radius.0, ["TL", "TR", "BR", "BL"], 512.0, "ui_r");
         ui.horizontal(|ui| {
             ui.label("border colour");
-            c |= ui.color_edit_button_rgba_unmultiplied(&mut s.border_color).changed();
+            c |= crate::eyedropper::rgba_unmultiplied(ui, &mut s.border_color).changed();
         });
         c |= quad_row(ui, "border", &mut s.border.0, ["L", "T", "R", "B"], 64.0, "ui_b");
         // Soft shadow — behind the rect, or inside it.
@@ -2933,7 +2933,7 @@ fn spec_shape_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
         if let Some(sh) = &mut s.shadow {
             ui.horizontal(|ui| {
                 ui.label("  color");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut sh.color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut sh.color).changed();
                 ui.label("blur");
                 c |= ui.add(egui::DragValue::new(&mut sh.blur).speed(0.5).range(0.0..=128.0)).changed();
                 c |= ui
@@ -2962,7 +2962,7 @@ fn spec_shape_ui(ui: &mut egui::Ui, spec: &mut ElementSpec) -> bool {
         if let Some(g) = &mut s.glow {
             ui.horizontal(|ui| {
                 ui.label("  color");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut g.color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut g.color).changed();
                 ui.label("radius");
                 c |= ui.add(egui::DragValue::new(&mut g.radius).speed(0.5).range(0.0..=128.0)).changed();
                 ui.label("spread");
@@ -3032,7 +3032,7 @@ fn spec_text_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tree
                     "dynamic sizing: the text scales to fill the element's rect (largest size that fits) — size is ignored",
                 )
                 .changed();
-            c |= ui.color_edit_button_rgba_unmultiplied(&mut t.color).changed();
+            c |= crate::eyedropper::rgba_unmultiplied(ui, &mut t.color).changed();
         });
         ui.horizontal(|ui| {
             for (v, l) in [(Align::Start, "left"), (Align::Center, "center"), (Align::End, "right")] {
@@ -3136,7 +3136,7 @@ fn spec_text_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tree
         if let Some(st) = &mut t.stroke {
             ui.horizontal(|ui| {
                 ui.label("  color");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut st.color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut st.color).changed();
                 ui.label("width");
                 c |= ui
                     .add(egui::DragValue::new(&mut st.width).speed(0.1).range(0.0..=8.0))
@@ -3151,7 +3151,7 @@ fn spec_text_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tree
         if let Some(sh) = &mut t.shadow {
             ui.horizontal(|ui| {
                 ui.label("  color");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut sh.color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut sh.color).changed();
                 c |= ui.add(egui::DragValue::new(&mut sh.offset[0]).speed(0.2).prefix("x ")).changed();
                 c |= ui.add(egui::DragValue::new(&mut sh.offset[1]).speed(0.2).prefix("y ")).changed();
             });
@@ -3221,11 +3221,11 @@ fn spec_text_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tree
             ui.horizontal(|ui| {
                 ui.label("caret");
                 c |= ui.add(egui::DragValue::new(&mut f.caret_width).speed(0.1).range(0.5..=16.0)).changed();
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut f.caret_color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut f.caret_color).changed();
                 ui.label("sel");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut f.selection_color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut f.selection_color).changed();
                 ui.label("hint");
-                c |= ui.color_edit_button_rgba_unmultiplied(&mut f.placeholder_color).changed();
+                c |= crate::eyedropper::rgba_unmultiplied(ui, &mut f.placeholder_color).changed();
             })
             .response
             .on_hover_text(
@@ -3299,7 +3299,7 @@ fn spec_image_ui(ui: &mut egui::Ui, e: Entity, spec: &mut ElementSpec, asset_tre
         );
         ui.horizontal(|ui| {
             ui.label("tint");
-            c |= ui.color_edit_button_rgba_unmultiplied(&mut img.tint).changed();
+            c |= crate::eyedropper::rgba_unmultiplied(ui, &mut img.tint).changed();
             ui.label("fit");
             egui::ComboBox::from_id_salt("ui_img_fit")
                 .selected_text(match img.fit {

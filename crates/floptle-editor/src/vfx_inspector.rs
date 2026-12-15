@@ -1148,7 +1148,7 @@ fn selected_point_section(
                 }
             }
             VfxValueDoc::Rgba(c) => {
-                *dirty |= ui.color_edit_button_rgba_unmultiplied(c).changed();
+                *dirty |= crate::eyedropper::rgba_unmultiplied(ui, c).changed();
             }
         }
     });

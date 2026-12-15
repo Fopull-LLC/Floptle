@@ -12,6 +12,7 @@ use floptle_image::brush::{BrushMode, GradientKind};
 use floptle_image::doc::{Layer, LayerKind, Mode};
 use floptle_image::effect::Effect;
 use floptle_image::select::SelectOp;
+use floptle_image::shapes::{Arrange, FillStyle};
 use floptle_image::{Blend, Palette};
 
 use crate::image_edit::{FilterKind, ImageEditState, ImgTool, NewForm, PaintTargetSurface};
@@ -83,6 +84,7 @@ impl ImageCtx<'_> {
         self.image_side_panel(ui);
         egui::CentralPanel::default().show(ui, |ui| {
             self.image_status_bar(ui);
+            self.image_vector_bar(ui);
             self.image_transform_bar(ui);
             let _ = self.st.canvas_ui(ui);
         });
@@ -249,8 +251,8 @@ impl ImageCtx<'_> {
             ui.add_enabled_ui(l.checker, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.color_edit_button_srgb(&mut l.checker_a);
-                    ui.color_edit_button_srgb(&mut l.checker_b);
+                    crate::eyedropper::srgb(ui, &mut l.checker_a);
+                    crate::eyedropper::srgb(ui, &mut l.checker_b);
                     ui.add(
                         egui::DragValue::new(&mut l.checker_px)
                             .range(2.0..=64.0)
@@ -266,7 +268,7 @@ impl ImageCtx<'_> {
             ui.add_enabled_ui(l.pixel_grid, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.color_edit_button_srgb(&mut l.pixel_grid_color);
+                    crate::eyedropper::srgb(ui, &mut l.pixel_grid_color);
                     ui.add(egui::DragValue::new(&mut l.pixel_grid_alpha).range(0..=255).prefix("α "));
                     ui.add(
                         egui::DragValue::new(&mut l.pixel_grid_zoom)
@@ -294,7 +296,7 @@ impl ImageCtx<'_> {
             ui.add_enabled_ui(l.cell_grid, |ui| {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.color_edit_button_srgb(&mut l.cell_grid_color);
+                    crate::eyedropper::srgb(ui, &mut l.cell_grid_color);
                     ui.add(egui::DragValue::new(&mut l.cell_grid_alpha).range(0..=255).prefix("α "));
                 });
             });
@@ -1031,7 +1033,8 @@ impl ImageCtx<'_> {
                 ui.label(
                     RichText::new(
                         "drag a node to reshape · double-click one to switch corner ⇄ curve · \
-                         click an edge to add a node",
+                         click an edge to add a node · Shift-click or drag a box to pick several · \
+                         Delete removes them",
                     )
                     .small()
                     .weak(),
@@ -1040,6 +1043,17 @@ impl ImageCtx<'_> {
                     ui.label(RichText::new("(select a vector layer)").small().weak());
                 }
                 self.image_vector_paint_ui(ui);
+            }
+            ImgTool::Select => {
+                ui.label(
+                    RichText::new(
+                        "click a shape to pick it, on any layer · Shift-click adds · drag a box to pick \
+                         several · drag to move, a corner to scale (Shift keeps the shape), the knob \
+                         above to turn · Delete, Ctrl+C / V / D, Ctrl+G groups · arrows nudge",
+                    )
+                    .small()
+                    .weak(),
+                );
             }
             ImgTool::Move => {
                 ui.label(RichText::new("drags the whole active layer — nothing is lost off-canvas").small().weak());
@@ -1786,6 +1800,12 @@ impl ImageCtx<'_> {
     /// snapshot a drag does, so there is one apply and not two — and the whole
     /// thing still collapses to one undo.
     fn image_transform_bar(&mut self, ui: &mut egui::Ui) {
+        // The select tool's drags run through a transform too, but they are
+        // over when the pointer comes up: a bar that came and went with every
+        // drag would shove the canvas about.
+        if self.st.tool == ImgTool::Select {
+            return;
+        }
         let Some((sw, sh, mut xf)) =
             self.st.xform.as_ref().map(|s| (s.source_w(), s.source_h(), s.xf))
         else {
@@ -1842,6 +1862,131 @@ impl ImageCtx<'_> {
             }
             self.st.reapply_transform();
         }
+    }
+
+    /// The shape bar over the canvas of a vector document (or whenever a
+    /// vector layer is the active one): fill and outline the way Scratch
+    /// shows them, then stacking order, mirroring and groups. The fill and
+    /// outline apply to the picked shapes, and to every shape drawn next.
+    fn image_vector_bar(&mut self, ui: &mut egui::Ui) {
+        let show = self.st.doc.as_ref().is_some_and(|d| {
+            d.mode == Mode::Vector || d.layers.get(d.active).is_some_and(|l| l.kind.is_vector())
+        });
+        if !show {
+            return;
+        }
+        let picked = !self.st.selected_shapes().is_empty();
+        egui::Panel::top("image-vector-bar").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                // --- fill ---
+                ui.small("Fill");
+                let swatch = fill_swatch(ui, self.st.fill_style, self.st.color, self.st.fill2);
+                let mut fill_changed = false;
+                egui::Popup::menu(&swatch)
+                    .id(egui::Id::new("img-fill-popup"))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(220.0);
+                        ui.horizontal(|ui| {
+                            for style in FillStyle::ALL {
+                                let (r, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), egui::Sense::click());
+                                paint_fill_style(ui.painter(), r.shrink(3.0), style, self.st.color, self.st.fill2);
+                                if self.st.fill_style == style {
+                                    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(2.0, ui.visuals().selection.stroke.color), egui::StrokeKind::Inside);
+                                }
+                                if resp.on_hover_text(style.label()).clicked() {
+                                    self.st.fill_style = style;
+                                    fill_changed = true;
+                                }
+                            }
+                        });
+                        let two = self.st.fill_style != FillStyle::Solid;
+                        let which = egui::Id::new("img-fill-which");
+                        let mut second = two && ui.ctx().data(|d| d.get_temp::<bool>(which)).unwrap_or(false);
+                        if two {
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(&mut second, false, "Colour 1");
+                                ui.selectable_value(&mut second, true, "Colour 2");
+                                if ui.small_button("Swap").on_hover_text("swap the two colours of the gradient").clicked() {
+                                    std::mem::swap(&mut self.st.color, &mut self.st.fill2);
+                                    fill_changed = true;
+                                }
+                            });
+                            ui.ctx().data_mut(|d| d.insert_temp(which, second));
+                        }
+                        let c = if second { &mut self.st.fill2 } else { &mut self.st.color };
+                        fill_changed |= hsb_sliders(ui, c, egui::Id::new(("img-fill-hsb", second)));
+                    });
+                if let Some(p) = crate::eyedropper::button(ui) {
+                    self.st.color = [p[0], p[1], p[2], self.st.color[3]];
+                    fill_changed = true;
+                }
+                // --- outline ---
+                ui.separator();
+                ui.small("Outline");
+                let o = self.st.color2;
+                let (r, outline) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), egui::Sense::click());
+                ui.painter().rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(o[0], o[1], o[2], o[3]));
+                ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0, ui.visuals().widgets.inactive.fg_stroke.color), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(r.shrink(6.0), 1.0, ui.visuals().panel_fill);
+                let outline = outline.on_hover_text("outline colour");
+                let mut outline_changed = false;
+                egui::Popup::menu(&outline)
+                    .id(egui::Id::new("img-outline-popup"))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(220.0);
+                        outline_changed |= hsb_sliders(ui, &mut self.st.color2, egui::Id::new("img-outline-hsb"));
+                    });
+                if let Some(p) = crate::eyedropper::button(ui) {
+                    self.st.color2 = [p[0], p[1], p[2], self.st.color2[3]];
+                    outline_changed = true;
+                }
+                outline_changed |= ui
+                    .add(egui::DragValue::new(&mut self.st.stroke_width).range(0.0..=100.0).speed(0.1).suffix(" px"))
+                    .on_hover_text("outline width: 0 for none")
+                    .changed();
+                // New shapes get an outline whenever it has a width.
+                self.st.shape_stroke = self.st.stroke_width > 0.0;
+                if picked && (fill_changed || outline_changed) {
+                    self.st.begin_edit();
+                    if fill_changed {
+                        self.st.fill_selection();
+                    }
+                    if outline_changed {
+                        self.st.outline_selection();
+                    }
+                }
+                // --- arrange, flip, group ---
+                ui.separator();
+                ui.add_enabled_ui(picked, |ui| {
+                    for (label, how, keys) in [
+                        ("Forward", Arrange::Forward, "Ctrl+]"),
+                        ("Backward", Arrange::Backward, "Ctrl+["),
+                        ("Front", Arrange::Front, "Ctrl+Shift+]"),
+                        ("Back", Arrange::Back, "Ctrl+Shift+["),
+                    ] {
+                        if ui.small_button(label).on_hover_text(format!("{label} in the stack  ({keys})")).clicked() {
+                            self.st.arrange_shapes(how);
+                        }
+                    }
+                    ui.separator();
+                    if ui.small_button("Flip H").on_hover_text("mirror left to right").clicked() {
+                        self.st.flip_shapes(true);
+                    }
+                    if ui.small_button("Flip V").on_hover_text("mirror top to bottom").clicked() {
+                        self.st.flip_shapes(false);
+                    }
+                    ui.separator();
+                    if ui.small_button("Group").on_hover_text("Ctrl+G").clicked() {
+                        self.st.group_shapes(false);
+                    }
+                    if ui.small_button("Ungroup").on_hover_text("Ctrl+Shift+G").clicked() {
+                        self.st.group_shapes(true);
+                    }
+                });
+            });
+        });
     }
 
     fn image_status_bar(&mut self, ui: &mut egui::Ui) {
@@ -2080,16 +2225,84 @@ impl ImageCtx<'_> {
 }
 
 /// A colour swatch button with an egui picker popup. Returns true when changed.
+/// The fill swatch: the fill as it will look, solid or a gradient.
+fn fill_swatch(ui: &mut egui::Ui, style: FillStyle, a: [u8; 4], b: [u8; 4]) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(28.0, 20.0), egui::Sense::click());
+    paint_fill_style(ui.painter(), r, style, a, b);
+    ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.0, ui.visuals().widgets.inactive.fg_stroke.color), egui::StrokeKind::Inside);
+    resp.on_hover_text("fill colour and gradient")
+}
+
+/// A fill drawn into `r`: one colour, or a ramp across, down or out.
+fn paint_fill_style(p: &egui::Painter, r: egui::Rect, style: FillStyle, a: [u8; 4], b: [u8; 4]) {
+    let ca = Color32::from_rgba_unmultiplied(a[0], a[1], a[2], a[3]);
+    let cb = Color32::from_rgba_unmultiplied(b[0], b[1], b[2], b[3]);
+    let mut mesh = egui::Mesh::default();
+    match style {
+        FillStyle::Solid => {
+            p.rect_filled(r, 2.0, ca);
+            return;
+        }
+        FillStyle::Horizontal | FillStyle::Vertical => {
+            let across = style == FillStyle::Horizontal;
+            let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+            let cols = if across { [ca, cb, cb, ca] } else { [ca, ca, cb, cb] };
+            for (pos, color) in corners.into_iter().zip(cols) {
+                mesh.colored_vertex(pos, color);
+            }
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+        }
+        FillStyle::Radial => {
+            let c = r.center();
+            mesh.colored_vertex(c, ca);
+            let n = 24u32;
+            for i in 0..=n {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                let edge = egui::pos2(c.x + t.cos() * r.width() * 0.5, c.y + t.sin() * r.height() * 0.5);
+                mesh.colored_vertex(edge.clamp(r.min, r.max), cb);
+                if i > 0 {
+                    mesh.add_triangle(0, i, i + 1);
+                }
+            }
+            // The corners outside the circle take the outer colour.
+            p.rect_filled(r, 2.0, cb);
+        }
+    }
+    p.add(egui::Shape::mesh(mesh));
+}
+
+/// Hue, saturation, brightness and opacity sliders, 0 to 100 each: Scratch's
+/// way of choosing a colour. The hue is remembered under `id`, so dragging
+/// the saturation to grey and back does not lose it. True when it changed.
+pub(crate) fn hsb_sliders(ui: &mut egui::Ui, c: &mut [u8; 4], id: egui::Id) -> bool {
+    let rgb = [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0];
+    let (mut h, mut s, mut v) = match ui.ctx().data(|d| d.get_temp::<([u8; 4], f32, f32, f32)>(id)) {
+        Some((was, h, s, v)) if was == *c => (h, s, v),
+        _ => egui::ecolor::hsv_from_rgb(rgb),
+    };
+    let mut a = c[3] as f32 / 255.0;
+    let mut changed = false;
+    for (label, val) in [("Colour", &mut h), ("Saturation", &mut s), ("Brightness", &mut v), ("Opacity", &mut a)] {
+        let mut pct = *val * 100.0;
+        if ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).text(label).fixed_decimals(0)).changed() {
+            *val = pct / 100.0;
+            changed = true;
+        }
+    }
+    if changed {
+        let out = egui::ecolor::rgb_from_hsv((h, s, v));
+        *c = [floptle_image::u8c(out[0] * 255.0), floptle_image::u8c(out[1] * 255.0), floptle_image::u8c(out[2] * 255.0), floptle_image::u8c(a * 255.0)];
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, (*c, h, s, v)));
+    changed
+}
+
 fn color_button(ui: &mut egui::Ui, c: &mut [u8; 4], id: &str) -> bool {
     let mut col = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
     let changed = ui
         .push_id(id, |ui| {
-            egui::color_picker::color_edit_button_srgba(
-                ui,
-                &mut col,
-                egui::color_picker::Alpha::OnlyBlend,
-            )
-            .changed()
+            crate::eyedropper::srgba(ui, &mut col, egui::color_picker::Alpha::OnlyBlend).changed()
         })
         .inner;
     if changed {
@@ -2636,5 +2849,213 @@ mod tests {
             cx.ui(ui);
         });
         assert!(st.save_name.is_some(), "the dialog stays up until it's answered");
+    }
+
+    // --- vector shapes -------------------------------------------------------
+
+    /// A 64² vector document: a red square on the bottom layer, a blue one on
+    /// the layer above, the bottom layer active.
+    fn shapes_state() -> ImageEditState {
+        let mut doc = Image::new(64, 64, Mode::Vector);
+        let mut red = VPath::rect(8.0, 8.0, 16.0, 16.0);
+        red.fill = Some(floptle_image::vector::Paint::Solid([255, 0, 0, 255]));
+        let mut blue = VPath::rect(36.0, 36.0, 16.0, 16.0);
+        blue.fill = Some(floptle_image::vector::Paint::Solid([0, 0, 255, 255]));
+        let mut a = Layer::vector("Bottom");
+        a.kind = LayerKind::Vector { paths: vec![red] };
+        let mut b = Layer::vector("Top");
+        b.kind = LayerKind::Vector { paths: vec![blue] };
+        doc.layers = vec![a, b];
+        let mut st = ImageEditState::default();
+        st.adopt(doc, None, None);
+        st.doc.as_mut().unwrap().active = 0;
+        st
+    }
+
+    fn at(st: &ImageEditState, (x, y): (f32, f32)) -> egui::Pos2 {
+        st.to_screen(st.last_view.unwrap(), x, y)
+    }
+
+    fn press(p: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
+    }
+
+    /// Press at `from`, move to `to` in a few steps, release (canvas pixels).
+    fn drag(st: &mut ImageEditState, ctx: &egui::Context, from: (f32, f32), to: (f32, f32)) {
+        let (from, to) = (at(st, from), at(st, to));
+        run_events(st, ctx, vec![egui::Event::PointerMoved(from), press(from, true)]);
+        for k in 1..=4 {
+            run_events(st, ctx, vec![egui::Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))]);
+        }
+        run_events(st, ctx, vec![press(to, false)]);
+    }
+
+    fn click(st: &mut ImageEditState, ctx: &egui::Context, p: (f32, f32)) {
+        let p = at(st, p);
+        run_events(st, ctx, vec![egui::Event::PointerMoved(p), press(p, true)]);
+        run_events(st, ctx, vec![press(p, false)]);
+    }
+
+    fn first_node(st: &ImageEditState, layer: usize) -> [f32; 2] {
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[layer].kind else { panic!() };
+        paths[0].nodes[0].p
+    }
+
+    /// **Scratch's arrow.** A click on a shape picks it whatever layer it is
+    /// on (no hunting through the layer list), a drag moves it, and the move
+    /// is one undo step that leaves the shape picked.
+    #[test]
+    fn the_select_tool_picks_a_shape_on_any_layer_and_drags_it() {
+        let ctx = crate::icons::test_context();
+        let mut st = shapes_state();
+        st.tool = ImgTool::Select;
+        run_events(&mut st, &ctx, vec![]);
+        click(&mut st, &ctx, (44.0, 44.0));
+        assert_eq!(st.doc.as_ref().unwrap().active, 1, "the blue square's layer became the active one");
+        assert_eq!(st.selected_shapes(), vec![0]);
+        let undo_before = st.can_undo();
+        drag(&mut st, &ctx, (44.0, 44.0), (34.0, 40.0));
+        let p = first_node(&st, 1);
+        assert!((p[0] - 26.0).abs() < 1.0 && (p[1] - 32.0).abs() < 1.0, "moved by the drag: {p:?}");
+        assert_eq!(first_node(&st, 0), [8.0, 8.0], "the other layer's shape stays put");
+        assert!(!undo_before && st.can_undo());
+        st.undo();
+        assert_eq!(first_node(&st, 1), [36.0, 36.0], "one undo puts it back");
+        assert_eq!(st.selected_shapes(), vec![0], "and it stays picked");
+        assert!(st.xform.is_none(), "nothing is left floating after a drag");
+    }
+
+    /// A corner handle scales the picked shape about the middle of its box,
+    /// and a box dragged from empty canvas picks what it touches.
+    #[test]
+    fn a_corner_scales_and_a_box_picks() {
+        let ctx = crate::icons::test_context();
+        let mut st = shapes_state();
+        st.tool = ImgTool::Select;
+        run_events(&mut st, &ctx, vec![]);
+        click(&mut st, &ctx, (16.0, 16.0));
+        assert_eq!(st.selected_shapes(), vec![0]);
+        let c = st.select_corners().unwrap();
+        // The bottom-right corner, dragged out to make the box bigger.
+        drag(&mut st, &ctx, (c[2].0, c[2].1), (c[2].0 + 8.0, c[2].1 + 8.0));
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[0].kind else { panic!() };
+        let e = paths[0].extent().unwrap();
+        // Free transform scales about the box's middle, so it grows both ways.
+        assert!(e.0 < 4.0 && e.2 > 28.0 && (e.0 + e.2 - 32.0).abs() < 0.5, "grown about its middle: {e:?}");
+        click(&mut st, &ctx, (60.0, 2.0));
+        assert!(st.selected_shapes().is_empty(), "a click on nothing drops the pick");
+        // A box dragged from empty canvas (below the red square, left of the
+        // blue one) up across it picks it.
+        let mut st = shapes_state();
+        st.tool = ImgTool::Select;
+        run_events(&mut st, &ctx, vec![]);
+        drag(&mut st, &ctx, (2.0, 30.0), (30.0, 2.0));
+        assert_eq!(st.selected_shapes(), vec![0]);
+    }
+
+    /// **The bucket fills shapes.** On a vector document a click colours the
+    /// shape under it, on whichever layer, and the pixels are left alone.
+    #[test]
+    fn the_bucket_fills_the_shape_it_is_clicked_on() {
+        let ctx = crate::icons::test_context();
+        let mut st = shapes_state();
+        st.tool = ImgTool::Bucket;
+        st.color = [0, 200, 0, 255];
+        run_events(&mut st, &ctx, vec![]);
+        click(&mut st, &ctx, (44.0, 44.0));
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[1].kind else { panic!() };
+        assert_eq!(paths[0].fill, Some(floptle_image::vector::Paint::Solid([0, 200, 0, 255])));
+        st.undo();
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[1].kind else { panic!() };
+        assert_eq!(paths[0].fill, Some(floptle_image::vector::Paint::Solid([0, 0, 255, 255])));
+    }
+
+    /// **The vector brush.** A stroke on a vector layer becomes one shape of a
+    /// few smooth nodes, not pixels, and one undo removes it.
+    #[test]
+    fn a_brush_stroke_on_a_vector_layer_becomes_a_shape() {
+        let ctx = crate::icons::test_context();
+        let mut st = shapes_state();
+        st.tool = ImgTool::Brush;
+        st.brush.radius = 2.0;
+        run_events(&mut st, &ctx, vec![]);
+        drag(&mut st, &ctx, (4.0, 40.0), (30.0, 58.0));
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[0].kind else { panic!() };
+        assert_eq!(paths.len(), 2, "one new shape");
+        let brush = &paths[1];
+        assert!(brush.closed && brush.fill.is_some() && brush.nodes.len() < 40, "{} nodes", brush.nodes.len());
+        assert!(brush.hit(17.0, 49.0, 1.5), "along the line it was drawn on");
+        st.undo();
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[0].kind else { panic!() };
+        assert_eq!(paths.len(), 1);
+    }
+
+    /// **Reshape picks several nodes and deletes them.** A box picks the
+    /// nodes inside it, dragging one drags them all, Delete removes them.
+    #[test]
+    fn reshape_moves_and_deletes_several_nodes() {
+        let ctx = crate::icons::test_context();
+        let mut st = shapes_state();
+        st.tool = ImgTool::Reshape;
+        run_events(&mut st, &ctx, vec![]);
+        // The square's top two nodes: (8, 8) and (24, 8).
+        drag(&mut st, &ctx, (4.0, 4.0), (28.0, 12.0));
+        assert_eq!(st.sel_nodes, vec![(0, 0), (0, 1)]);
+        drag(&mut st, &ctx, (8.0, 8.0), (8.0, 2.0));
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[0].kind else { panic!() };
+        assert!((paths[0].nodes[0].p[1] - 2.0).abs() < 0.6 && (paths[0].nodes[1].p[1] - 2.0).abs() < 0.6, "both moved up");
+        assert_eq!(paths[0].nodes[2].p, [24.0, 24.0], "the rest did not");
+        crate::image_edit::image_key(&mut st, winit::keyboard::KeyCode::Delete, false);
+        let LayerKind::Vector { paths } = &st.doc.as_ref().unwrap().layers[0].kind else { panic!() };
+        assert_eq!(paths[0].nodes.len(), 2, "two of four deleted");
+    }
+
+    /// The shape chords: copy and paste, duplicate, group, arrange, all
+    /// undoable, all on the picked shapes.
+    #[test]
+    fn copy_paste_duplicate_and_group_work_on_picked_shapes() {
+        use winit::keyboard::KeyCode as K;
+        let mut st = shapes_state();
+        st.tool = ImgTool::Select;
+        st.set_shape_selection(0, vec![0]);
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::KeyC, false));
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::KeyV, false));
+        assert_eq!(st.active_paths().unwrap().len(), 2);
+        assert_eq!(st.selected_shapes(), vec![1], "the paste is picked");
+        assert_eq!(st.active_paths().unwrap()[1].nodes[0].p, [18.0, 18.0], "a little down and right");
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::KeyD, false));
+        assert_eq!(st.active_paths().unwrap().len(), 3);
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::KeyA, false), "select all");
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::KeyG, false), "group");
+        st.set_shape_selection(0, vec![1]);
+        assert_eq!(st.selected_shapes(), vec![0, 1, 2], "one picks the group");
+        st.undo();
+        st.set_shape_selection(0, vec![1]);
+        assert_eq!(st.selected_shapes(), vec![1], "undo ungroups");
+        assert!(crate::image_edit::image_ctrl_key(&mut st, K::BracketLeft, true), "to the back");
+        assert_eq!(st.selected_shapes(), vec![0]);
+        assert!(st.flip_shapes(true));
+        crate::image_edit::image_key(&mut st, K::Delete, false);
+        assert_eq!(st.active_paths().unwrap().len(), 2);
+        assert!(!crate::image_edit::image_ctrl_key(&mut st, K::KeyC, false), "nothing picked: Ctrl+C copies pixels");
+    }
+
+    /// The fill swatch applies to what is picked, gradients included.
+    #[test]
+    fn the_toolbar_fill_applies_to_picked_shapes() {
+        let mut st = shapes_state();
+        st.set_shape_selection(0, vec![0]);
+        assert_eq!(st.color, [255, 0, 0, 255], "picking a shape shows its fill");
+        st.fill_style = floptle_image::shapes::FillStyle::Vertical;
+        st.fill2 = [0, 0, 0, 255];
+        st.begin_edit();
+        st.fill_selection();
+        st.flush_edit();
+        let p = &st.active_paths().unwrap()[0];
+        assert!(matches!(p.fill, Some(floptle_image::vector::Paint::Linear { .. })));
+        st.stroke_width = 3.0;
+        st.outline_selection();
+        assert_eq!(st.active_paths().unwrap()[0].stroke.as_ref().map(|s| s.width), Some(3.0));
+        let _ = run(&mut st);
     }
 }

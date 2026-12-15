@@ -268,6 +268,7 @@ fn shapes_of(
         even_odd,
         more,
         clips: clips.to_vec(),
+        group: 0,
     };
     if rings.iter().all(|r| r.1) && !rings.is_empty() {
         let mut it = rings.into_iter().map(|r| r.0);

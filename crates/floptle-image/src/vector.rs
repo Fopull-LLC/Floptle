@@ -155,6 +155,14 @@ pub struct VPath {
     /// fill and outline alike. In canvas space, moving with the shape.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<Clip>,
+    /// Shapes sharing a non-zero group select and move together, as a group
+    /// does in any vector editor. 0 is no group, and is not written.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub group: u32,
+}
+
+fn is_zero(v: &u32) -> bool {
+    *v == 0
 }
 
 /// An area a shape is clipped to: the union of its shapes.
@@ -185,7 +193,7 @@ impl Default for VPath {
             fill: Some(Paint::Solid([220, 220, 230, 255])),
             stroke: None,
             even_odd: false,
-            more: Vec::new(), clips: Vec::new(),
+            more: Vec::new(), clips: Vec::new(), group: 0,
         }
     }
 }
@@ -310,7 +318,7 @@ impl VPath {
             fill: None,
             stroke: Some(stroke),
             even_odd: false,
-            more: Vec::new(), clips: Vec::new(),
+            more: Vec::new(), clips: Vec::new(), group: 0,
         }
     }
 
@@ -608,6 +616,101 @@ impl VPath {
         self.nodes.insert(seg + 1, node);
         seg + 1
     }
+
+    /// A box that holds the whole shape, cheaply: every node and the tips of
+    /// the handles that bend its segments (a cubic never leaves the hull of
+    /// its control points), every ring, plus half the outline's width.
+    /// Looser than [`VPath::extent`], and needs no flattening, which is what a
+    /// hit test over hundreds of shapes wants first.
+    pub fn hull(&self) -> Option<(f32, f32, f32, f32)> {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut take = |p: [f32; 2]| {
+            x0 = x0.min(p[0]);
+            y0 = y0.min(p[1]);
+            x1 = x1.max(p[0]);
+            y1 = y1.max(p[1]);
+        };
+        let mut ring = |path: &VPath| {
+            for i in 0..path.nodes.len() {
+                let p = path.nodes[i].p;
+                take(p);
+                if path.nodes[i].kind == NodeKind::Curve {
+                    let (a, b) = (path.h_in(i), path.h_out(i));
+                    take([p[0] + a[0], p[1] + a[1]]);
+                    take([p[0] + b[0], p[1] + b[1]]);
+                }
+            }
+        };
+        ring(self);
+        for nodes in &self.more {
+            ring(&VPath { nodes: nodes.clone(), closed: true, ..Default::default() });
+        }
+        let pad = self.stroke.as_ref().map_or(0.0, |s| s.width) * 0.5;
+        (x0 <= x1).then_some((x0 - pad, y0 - pad, x1 + pad, y1 + pad))
+    }
+
+    /// Whether a click at (x, y) lands on this shape: inside its fill, or
+    /// within `tol` of its outline (half the stroke's width further for a
+    /// stroked one), so a thin line or an unfilled shape can still be picked.
+    pub fn hit(&self, x: f32, y: f32, tol: f32) -> bool {
+        let Some((x0, y0, x1, y1)) = self.hull() else { return false };
+        if x < x0 - tol || y < y0 - tol || x > x1 + tol || y > y1 + tol {
+            return false;
+        }
+        let rings = self.rings();
+        if self.fill.is_some() && self.nodes.len() >= 3 && winding_contains(&rings, x, y, self.even_odd) {
+            return true;
+        }
+        let reach = tol + self.stroke.as_ref().map_or(0.0, |s| s.width * 0.5);
+        rings.iter().enumerate().any(|(ri, ring)| {
+            let closed = ri > 0 || self.closed;
+            near_polyline(ring, closed, x, y, reach)
+        })
+    }
+}
+
+/// The topmost of `paths` under (x, y), as [`VPath::hit`] decides.
+pub fn hit_shape(paths: &[VPath], x: f32, y: f32, tol: f32) -> Option<usize> {
+    (0..paths.len()).rev().find(|&i| paths[i].hit(x, y, tol))
+}
+
+/// Whether a point is inside closed `rings` under the nonzero or even-odd rule.
+fn winding_contains(rings: &[Vec<(f32, f32)>], x: f32, y: f32, even_odd: bool) -> bool {
+    let mut wind = 0i32;
+    for ring in rings {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let (ax, ay) = ring[i];
+            let (bx, by) = ring[(i + 1) % n];
+            if (ay <= y) != (by <= y) {
+                let t = (y - ay) / (by - ay);
+                if ax + t * (bx - ax) > x {
+                    wind += if by > ay { 1 } else { -1 };
+                }
+            }
+        }
+    }
+    if even_odd { wind % 2 != 0 } else { wind != 0 }
+}
+
+/// Whether a point is within `r` of a polyline.
+fn near_polyline(pts: &[(f32, f32)], closed: bool, x: f32, y: f32, r: f32) -> bool {
+    let n = pts.len();
+    if n == 1 {
+        return (pts[0].0 - x).hypot(pts[0].1 - y) <= r;
+    }
+    let segs = if closed { n } else { n.saturating_sub(1) };
+    (0..segs).any(|i| {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % n];
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 <= 1e-9 { 0.0 } else { (((x - ax) * dx + (y - ay) * dy) / len2).clamp(0.0, 1.0) };
+        (ax + t * dx - x).hypot(ay + t * dy - y) <= r
+    })
 }
 
 /// A coordinate for SVG text: three decimals at most, no trailing zeros.
@@ -738,54 +841,61 @@ pub fn render(paths: &[VPath], w: u32, h: u32, aa: bool) -> Vec<u8> {
     let mut out = vec![0u8; w as usize * h as usize * 4];
     let mut cov = vec![0f32; w as usize * h as usize];
     for path in paths {
-        // Only the shape's own box is cleared and painted: a canvas of a
-        // hundred small shapes costs the shapes, not a hundred canvases.
-        // A miter join reaches past half the width (up to the miter limit), so
-        // the stroke widens the box by more than the extent does.
-        let reach = path.stroke.as_ref().map_or(0.0, |s| s.width * 2.0);
-        let Some(area) = path
-            .extent()
-            .and_then(|(x0, y0, x1, y1)| PixBox::of((x0 - reach, y0 - reach, x1 + reach, y1 + reach), w, h))
-        else {
-            continue;
-        };
-        // What the clips leave visible, multiplied into each coverage below.
-        let visible = (!path.clips.is_empty()).then(|| clip_coverage(&path.clips, w, h, area));
-        let clip = |cov: &mut [f32]| {
-            if let Some(v) = &visible {
-                for y in area.y0..area.y1 {
-                    for x in area.x0..area.x1 {
-                        cov[y * w as usize + x] *= v[(y - area.y0) * (area.x1 - area.x0) + (x - area.x0)];
-                    }
-                }
-            }
-        };
-        // --- fill ---
-        if let Some(paint) = &path.fill
-            && path.nodes.len() >= 3
-        {
-            area.clear(&mut cov, w);
-            coverage(&path.rings(), w, h, path.even_odd, &mut cov);
-            clip(&mut cov);
-            blit(&mut out, &cov, w, area, paint, aa);
-        }
-        // --- stroke ---
-        if let Some(stroke) = &path.stroke
-            && stroke.width > 0.0
-            && path.nodes.len() >= 2
-        {
-            area.clear(&mut cov, w);
-            let mut rings = stroke_rings(&path.flatten(), path.closed, stroke);
-            for ring in path.rings().iter().skip(1) {
-                rings.extend(stroke_rings(ring, true, stroke));
-            }
-            // Nonzero unions the overlapping pieces; even-odd would punch holes.
-            coverage(&rings, w, h, false, &mut cov);
-            clip(&mut cov);
-            blit(&mut out, &cov, w, area, &Paint::Solid(stroke.color), aa);
-        }
+        draw_path(path, &mut out, &mut cov, w, h, aa);
     }
     out
+}
+
+/// The pixels a shape can touch on a `w`×`h` canvas, clipped to it.
+///
+/// A miter join reaches past half the width (up to the miter limit), so the
+/// stroke widens the box by more than the extent does.
+pub(crate) fn reach_box(path: &VPath, w: u32, h: u32) -> Option<PixBox> {
+    let reach = path.stroke.as_ref().map_or(0.0, |s| s.width * 2.0);
+    path.extent()
+        .and_then(|(x0, y0, x1, y1)| PixBox::of((x0 - reach, y0 - reach, x1 + reach, y1 + reach), w, h))
+}
+
+/// Draw one shape over `out` (straight RGBA, `w`×`h`). `cov` is scratch the
+/// same size; only the shape's own box of it is touched, so a canvas of a
+/// hundred small shapes costs the shapes, not a hundred canvases.
+pub(crate) fn draw_path(path: &VPath, out: &mut [u8], cov: &mut [f32], w: u32, h: u32, aa: bool) {
+    let Some(area) = reach_box(path, w, h) else { return };
+    // What the clips leave visible, multiplied into each coverage below.
+    let visible = (!path.clips.is_empty()).then(|| clip_coverage(&path.clips, w, h, area));
+    let clip = |cov: &mut [f32]| {
+        if let Some(v) = &visible {
+            for y in area.y0..area.y1 {
+                for x in area.x0..area.x1 {
+                    cov[y * w as usize + x] *= v[(y - area.y0) * (area.x1 - area.x0) + (x - area.x0)];
+                }
+            }
+        }
+    };
+    // --- fill ---
+    if let Some(paint) = &path.fill
+        && path.nodes.len() >= 3
+    {
+        area.clear(cov, w);
+        coverage(&path.rings(), w, h, path.even_odd, cov);
+        clip(cov);
+        blit(out, cov, w, area, paint, aa);
+    }
+    // --- stroke ---
+    if let Some(stroke) = &path.stroke
+        && stroke.width > 0.0
+        && path.nodes.len() >= 2
+    {
+        area.clear(cov, w);
+        let mut rings = stroke_rings(&path.flatten(), path.closed, stroke);
+        for ring in path.rings().iter().skip(1) {
+            rings.extend(stroke_rings(ring, true, stroke));
+        }
+        // Nonzero unions the overlapping pieces; even-odd would punch holes.
+        coverage(&rings, w, h, false, cov);
+        clip(cov);
+        blit(out, cov, w, area, &Paint::Solid(stroke.color), aa);
+    }
 }
 
 /// How visible each pixel of `area` is through all of `clips` (0..1, row by
@@ -815,12 +925,12 @@ fn clip_coverage(clips: &[Clip], w: u32, h: u32, area: PixBox) -> Vec<f32> {
 }
 
 /// The whole pixels a shape can touch, clipped to the canvas.
-#[derive(Clone, Copy)]
-struct PixBox {
-    x0: usize,
-    y0: usize,
-    x1: usize,
-    y1: usize,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PixBox {
+    pub(crate) x0: usize,
+    pub(crate) y0: usize,
+    pub(crate) x1: usize,
+    pub(crate) y1: usize,
 }
 
 impl PixBox {
@@ -1123,7 +1233,7 @@ mod tests {
 
     #[test]
     fn curve_nodes_without_handles_still_bend() {
-        let mut p = VPath { nodes: vec![VNode::curve(2.0, 10.0), VNode::curve(10.0, 2.0), VNode::curve(18.0, 10.0)], closed: false, fill: None, stroke: Some(Stroke::default()), even_odd: false, more: Vec::new(), clips: Vec::new() };
+        let mut p = VPath { nodes: vec![VNode::curve(2.0, 10.0), VNode::curve(10.0, 2.0), VNode::curve(18.0, 10.0)], closed: false, fill: None, stroke: Some(Stroke::default()), even_odd: false, more: Vec::new(), clips: Vec::new(), group: 0 };
         let flat = p.flatten();
         assert!(flat.len() > 3, "auto handles must produce a subdivided curve");
         // Corner nodes give a straight polyline instead.

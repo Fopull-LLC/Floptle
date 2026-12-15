@@ -25,8 +25,9 @@ use floptle_core::time::SystemTime;
 use egui::{Color32, Pos2, Rect as ERect, Sense, Stroke as EStroke, Vec2};
 use floptle_image::brush::{Brush, BrushMode, DabCtx, GradientKind, StrokeState};
 use floptle_image::composite;
-use floptle_image::doc::{Image, LayerKind, Mode, VectorCache};
+use floptle_image::doc::{Image, LayerKind, Mode, VectorCache, ViewRender};
 use floptle_image::select::{Mask, SelectOp};
+use floptle_image::shapes::{self, Arrange, FillStyle};
 use floptle_image::vector::{NodeKind, Paint, Stroke as VStroke, VNode, VPath};
 use floptle_image::{Palette, Rect};
 
@@ -55,6 +56,9 @@ pub(crate) enum ImgTool {
     Wand,
     Move,
     Eyedropper,
+    /// Vector: click a shape to pick it up, on any layer; drag it, scale it by
+    /// a corner, turn it by the handle above. Scratch's arrow.
+    Select,
     /// Vector: drag nodes, double-click to toggle corner↔curve, click an edge to
     /// insert. The Scratch model.
     Reshape,
@@ -69,7 +73,7 @@ pub(crate) enum ImgTool {
 }
 
 impl ImgTool {
-    pub(crate) const ALL: [ImgTool; 18] = [
+    pub(crate) const ALL: [ImgTool; 19] = [
         ImgTool::Pencil,
         ImgTool::Brush,
         ImgTool::Eraser,
@@ -84,6 +88,7 @@ impl ImgTool {
         ImgTool::Wand,
         ImgTool::Move,
         ImgTool::Eyedropper,
+        ImgTool::Select,
         ImgTool::Reshape,
         ImgTool::Pen,
         ImgTool::Transform,
@@ -93,10 +98,10 @@ impl ImgTool {
     /// Label + the single-key shortcut, for the tool strip's tooltip.
     pub(crate) fn label(self) -> (&'static str, &'static str) {
         match self {
-            ImgTool::Pencil => ("Pencil", "B"),
-            ImgTool::Brush => ("Brush", "B"),
+            ImgTool::Pencil => ("Pencil (a shape, on a vector layer)", "B"),
+            ImgTool::Brush => ("Brush (a shape, on a vector layer)", "B"),
             ImgTool::Eraser => ("Eraser", "E"),
-            ImgTool::Bucket => ("Fill", "G"),
+            ImgTool::Bucket => ("Fill (pixels, or the shape clicked)", "G"),
             ImgTool::Gradient => ("Gradient", "Shift+G"),
             ImgTool::Line => ("Line", "L"),
             ImgTool::Rectangle => ("Rectangle", "U"),
@@ -105,8 +110,9 @@ impl ImgTool {
             ImgTool::SelectEllipse => ("Select ellipse", "Shift+M"),
             ImgTool::Lasso => ("Lasso", "Q"),
             ImgTool::Wand => ("Magic wand", "W"),
-            ImgTool::Move => ("Move layer", "V"),
+            ImgTool::Move => ("Move layer", "Shift+V"),
             ImgTool::Eyedropper => ("Eyedropper", "I"),
+            ImgTool::Select => ("Select shapes (vector)", "V"),
             ImgTool::Reshape => ("Reshape (vector)", "A"),
             ImgTool::Pen => ("Pen (vector)", "P"),
             ImgTool::Transform => ("Free transform", "Ctrl+T"),
@@ -140,7 +146,17 @@ pub(crate) enum Drag {
     /// Moving the active layer: pointer anchor + the layer's offset at grab.
     MoveLayer { from: (f32, f32), offset: (i32, i32) },
     /// Dragging a vector node: path index, node index, and whether a handle.
-    VectorNode { path: usize, node: usize, handle: Option<bool> },
+    /// A node dragged while others are picked too moves them all: `from` is
+    /// where the press was and `starts` where each picked node began.
+    VectorNode { path: usize, node: usize, handle: Option<bool>, from: (f32, f32), starts: Vec<((usize, usize), [f32; 2])> },
+    /// A box being dragged out to pick shapes (Select) or nodes (Reshape).
+    Marquee { from: (f32, f32) },
+    /// The picked shapes being moved, scaled or turned (through the
+    /// transform session, which holds the grab).
+    Shapes,
+    /// A brush stroke on a vector layer, becoming a shape on release; the
+    /// points gather in `lasso`.
+    VectorBrush,
 }
 
 /// The destructive filters, offered with a live preview rather than a blind
@@ -261,6 +277,10 @@ pub(crate) struct XformSession {
     /// into its paths). They are transformed as shapes, so they stay sharp
     /// and stay editable; `src` is empty.
     vector: Option<Vec<usize>>,
+    /// Those shapes as they were when the session opened, in the same order:
+    /// each preview redraws them from here, so the transform never compounds
+    /// and nothing else in the document is copied per frame.
+    shapes: Vec<VPath>,
 }
 
 impl XformSession {
@@ -420,6 +440,23 @@ pub(crate) struct ImageEditState {
     pen: Option<VPath>,
     /// The selected vector node (path, node), for the reshape tool's handles.
     pub(crate) sel_node: Option<(usize, usize)>,
+    /// Every node picked with the reshape tool (Shift-click or a box), the
+    /// one in `sel_node` among them. Moved and deleted together.
+    pub(crate) sel_nodes: Vec<(usize, usize)>,
+    /// The shapes picked with the select tool: indices into the paths of
+    /// layer `sel_layer`. Meaningless once another layer is active.
+    pub(crate) sel_shapes: Vec<usize>,
+    pub(crate) sel_layer: usize,
+    /// The picked shapes' box (canvas space), worked out once per edit
+    /// rather than once per frame.
+    sel_box: Option<(f32, f32, f32, f32)>,
+    /// Copied shapes, for pasting as shapes. `clip_shapes` says the last
+    /// copy was shapes rather than pixels, so Ctrl+V pastes the newer one.
+    pub(crate) shape_clip: Option<Vec<VPath>>,
+    pub(crate) clip_shapes: bool,
+    /// How a vector shape is filled: one colour, or a ramp from `color` to `fill2`.
+    pub(crate) fill_style: FillStyle,
+    pub(crate) fill2: [u8; 4],
     /// Live cursor position in canvas pixels (brush outline + status bar).
     pub(crate) cursor: Option<(f32, f32)>,
     /// The canvas rect as of the last frame, so keyboard zoom has something to
@@ -454,6 +491,11 @@ pub(crate) struct ImageEditState {
     view_tex: Option<ViewTex>,
     /// The document changed since `view_tex` was drawn.
     view_stale: bool,
+    /// What `view_tex` shows, kept shape by shape so an edit redraws only
+    /// the shapes it touched.
+    view_render: ViewRender,
+    /// A vector layer's shapes changed since the canvas texture last caught up.
+    vec_dirty: bool,
     /// The previous frame, composited once per frame change for the onion skin.
     onion_tex: Option<egui::TextureHandle>,
     /// Per-layer thumbnails for the layer list, rebuilt on a slow rate limit —
@@ -541,6 +583,14 @@ impl Default for ImageEditState {
             lasso: Vec::new(),
             pen: None,
             sel_node: None,
+            sel_nodes: Vec::new(),
+            sel_shapes: Vec::new(),
+            sel_layer: 0,
+            sel_box: None,
+            shape_clip: None,
+            clip_shapes: false,
+            fill_style: FillStyle::Solid,
+            fill2: [255, 255, 255, 255],
             cursor: None,
             last_view: None,
             clip: None,
@@ -553,13 +603,15 @@ impl Default for ImageEditState {
             tex_nearest: true,
             view_tex: None,
             view_stale: true,
+            view_render: ViewRender::default(),
+            vec_dirty: true,
             onion_tex: None,
             thumbs: Vec::new(),
             thumbs_at: None,
             thumbs_dirty: true,
             pending: None,
             flat_cache: None,
-            vcache: VectorCache::default(),
+            vcache: VectorCache::incremental(),
             ants: Vec::new(),
             ants_valid: false,
             status: None,
@@ -609,6 +661,8 @@ impl ImageEditState {
         self.lasso.clear();
         self.pen = None;
         self.sel_node = None;
+        self.sel_nodes.clear();
+        self.sel_shapes.clear();
         self.fit_pending = true;
         self.invalidate_all();
     }
@@ -620,6 +674,8 @@ impl ImageEditState {
             // Copy in one document, close it, paste into the next — the
             // clipboard belongs to the tab, not to the file that filled it.
             clip: self.clip.take(),
+            shape_clip: self.shape_clip.take(),
+            clip_shapes: self.clip_shapes,
             ..Default::default()
         };
     }
@@ -636,6 +692,8 @@ impl ImageEditState {
         self.palettes = std::mem::take(&mut from.palettes);
         self.palettes_loaded = from.palettes_loaded;
         self.clip = from.clip.take();
+        self.shape_clip = from.shape_clip.take();
+        self.clip_shapes = from.clip_shapes;
         self.tool = from.tool;
         self.brush = from.brush.clone();
         // A fresh canvas has never been laid out at this panel's size.
@@ -766,6 +824,16 @@ impl ImageEditState {
         self.mark_dirty();
         self.drag = None;
         self.lasso.clear();
+        // Picks that point past the shapes the restored document has are
+        // dropped; the rest stay picked, so undoing a move leaves the shape
+        // in hand.
+        let n = self.active_paths().map_or(0, |p| p.len());
+        self.sel_shapes.retain(|&i| i < n);
+        self.sel_nodes.clear();
+        if self.sel_node.is_some_and(|(p, _)| p >= n) {
+            self.sel_node = None;
+        }
+        self.sel_box = None;
         if let Some(d) = &self.doc {
             self.frame = self.frame.min(d.frames.saturating_sub(1));
         }
@@ -782,7 +850,7 @@ impl ImageEditState {
         self.flat_cache = None;
         self.onion_tex = None;
         self.thumbs_dirty = true;
-        self.vcache.clear();
+        self.vec_dirty = true;
     }
 
     /// Only `r` changed (a brush dab).
@@ -795,10 +863,15 @@ impl ImageEditState {
         self.pending = Some(self.pending.map_or(r, |p| p.union(r)));
     }
 
-    /// Call after any edit to the active vector layer's paths.
+    /// Call after any edit to a vector layer's paths. Only the shapes that
+    /// changed are drawn again, and only where they were and are: the caches
+    /// compare the shapes themselves, so nothing has to say which.
     pub(crate) fn invalidate_vectors(&mut self) {
-        self.vcache.clear();
-        self.invalidate_all();
+        self.vec_dirty = true;
+        self.view_stale = true;
+        self.flat_cache = None;
+        self.thumbs_dirty = true;
+        self.sel_box = None;
     }
 
     // --- view maths -------------------------------------------------------
@@ -967,6 +1040,7 @@ impl ImageEditState {
             }
         }
         self.clip = Some((px, rect.w, rect.h));
+        self.clip_shapes = false;
         if cut {
             self.delete_selection();
             self.toast(format!("cut {}×{}", rect.w, rect.h));
@@ -1016,6 +1090,7 @@ impl ImageEditState {
             grab: None,
             lift: false,
             vector: None,
+            shapes: Vec::new(),
         });
         self.tool = ImgTool::Transform;
         self.apply_xform_preview();
@@ -1046,8 +1121,19 @@ impl ImageEditState {
             return;
         }
         self.begin_edit();
-        // On a vector layer the arrows move the selected shape, or all of
-        // them; the move lives in the shapes, where the handles look for it.
+        // On a vector layer the arrows move the picked shapes, or the
+        // reshape tool's shape, or all of them; the move lives in the shapes,
+        // where the handles look for them.
+        let picked = self.selected_shapes();
+        if !picked.is_empty() {
+            if let Some(paths) = self.active_paths_mut() {
+                for i in picked {
+                    paths[i].translate(dx as f32, dy as f32);
+                }
+            }
+            self.invalidate_vectors();
+            return;
+        }
         if let Some((pi, _)) = self.sel_node
             && let Some(p) = self.active_paths_mut().and_then(|ps| ps.get_mut(pi))
         {
@@ -1239,8 +1325,10 @@ impl ImageEditState {
         let gesture = ptr.filter(|_| self.drag.is_some() || resp.dragged() || resp.drag_stopped());
         // The pointer says which tool is armed without anyone reading the strip.
         if hovered {
+            let over = self.cursor.map(|c| self.hover_cursor(c));
             ctx.set_cursor_icon(match self.tool {
                 _ if space => egui::CursorIcon::Grab,
+                ImgTool::Select | ImgTool::Reshape => over.flatten().unwrap_or(egui::CursorIcon::Default),
                 ImgTool::Move => egui::CursorIcon::Move,
                 ImgTool::Text => egui::CursorIcon::Text,
                 ImgTool::Transform => egui::CursorIcon::Move,
@@ -1330,7 +1418,13 @@ impl ImageEditState {
         }
 
         if resp.drag_started() {
-            self.begin_drag(cx, cy, shift, alt);
+            // The shape tools pick what was under the press, not where the
+            // pointer had got to by the time egui called it a drag.
+            let (bx, by) = match ctx.input(|i| i.pointer.press_origin()) {
+                Some(o) if matches!(self.tool, ImgTool::Select | ImgTool::Reshape) => self.to_canvas(view, o),
+                _ => (cx, cy),
+            };
+            self.begin_drag(bx, by, shift, alt);
         } else if resp.dragged() {
             self.continue_drag(cx, cy, shift);
         } else if resp.drag_stopped() {
@@ -1342,6 +1436,34 @@ impl ImageEditState {
         if resp.double_clicked() && self.tool == ImgTool::Reshape {
             self.toggle_node_kind(cx, cy);
         }
+    }
+
+    /// What the pointer would grab with the select or reshape tool: a
+    /// resize arrow on a corner, a turn on the rotate handle, a move over a
+    /// shape, a hand over a node. `None` over nothing.
+    fn hover_cursor(&mut self, (x, y): (f32, f32)) -> Option<egui::CursorIcon> {
+        use egui::CursorIcon as C;
+        if self.drag.is_some() {
+            return Some(if matches!(self.drag, Some(Drag::Marquee { .. })) { C::Crosshair } else { C::Grabbing });
+        }
+        if self.tool == ImgTool::Reshape {
+            return self.hit_vector(x, y).map(|_| C::PointingHand).or_else(|| self.hit_segment(x, y).map(|_| C::Copy));
+        }
+        let tol = (9.0 / self.zoom.max(0.05)).max(1.5);
+        if !self.selected_shapes().is_empty()
+            && let Some(c) = self.select_corners()
+        {
+            let r = rotate_handle_of(&c, self.zoom);
+            if (r.0 - x).hypot(r.1 - y) <= tol {
+                return Some(C::Alias);
+            }
+            for (i, k) in c.iter().enumerate() {
+                if (k.0 - x).hypot(k.1 - y) <= tol {
+                    return Some(if i % 2 == 0 { C::ResizeNwSe } else { C::ResizeNeSw });
+                }
+            }
+        }
+        self.hit_any_shape(x, y).map(|_| C::Move)
     }
 
     /// A paint stroke, driven by the pointer's own events. True when it took
@@ -1376,11 +1498,11 @@ impl ImageEditState {
             let Some(o) = origin.filter(|_| pressed && resp.hovered()) else { return false };
             let (x, y) = self.to_canvas(view, o);
             self.begin_drag(x, y, modifiers.shift, modifiers.alt);
-            if !matches!(self.drag, Some(Drag::Stroke)) {
+            if !matches!(self.drag, Some(Drag::Stroke | Drag::VectorBrush)) {
                 return true;
             }
             started_now = true;
-        } else if !matches!(self.drag, Some(Drag::Stroke)) {
+        } else if !matches!(self.drag, Some(Drag::Stroke | Drag::VectorBrush)) {
             return false;
         }
         // On the press frame, a move that arrived BEFORE the press is the
@@ -1393,13 +1515,13 @@ impl ImageEditState {
                 }
                 egui::Event::PointerMoved(p) if live => {
                     let (x, y) = self.to_canvas(view, *p);
-                    self.paint_at(x, y, false);
+                    self.stroke_to(x, y);
                 }
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. }
                     if live =>
                 {
                     let (x, y) = self.to_canvas(view, *pos);
-                    self.paint_at(x, y, false);
+                    self.stroke_to(x, y);
                     self.finish_stroke();
                     return true;
                 }
@@ -1414,8 +1536,18 @@ impl ImageEditState {
         true
     }
 
+    /// The stroke in flight reaches (x, y): pixels painted, or a point of
+    /// the shape a vector brush stroke is becoming.
+    fn stroke_to(&mut self, x: f32, y: f32) {
+        if matches!(self.drag, Some(Drag::VectorBrush)) {
+            self.lasso.push((x, y));
+        } else {
+            self.paint_at(x, y, false);
+        }
+    }
+
     fn finish_stroke(&mut self) {
-        if matches!(self.drag, Some(Drag::Stroke)) {
+        if matches!(self.drag, Some(Drag::Stroke | Drag::VectorBrush)) {
             self.end_drag(0.0, 0.0, false);
         }
     }
@@ -1441,6 +1573,12 @@ impl ImageEditState {
             }
             // …but not while a transform or text block is live: those own the
             // canvas until they're committed.
+            // On a vector layer the brush draws a shape instead of pixels.
+            t if t.is_paint() && self.brush_makes_shapes() => {
+                self.lasso.clear();
+                self.lasso.push((x, y));
+                self.drag = Some(Drag::VectorBrush);
+            }
             t if t.is_paint() => {
                 self.push_undo();
                 self.drag = Some(Drag::Stroke);
@@ -1491,11 +1629,34 @@ impl ImageEditState {
                 }
             }
             ImgTool::Text => self.begin_text(x, y),
+            ImgTool::Select => self.select_press(x, y, shift, true),
             ImgTool::Reshape => {
-                if let Some(hit) = self.hit_vector(x, y) {
+                if let Some((path, node, handle)) = self.hit_vector(x, y) {
+                    let key = (path, node);
+                    if handle.is_none() {
+                        if shift && !self.sel_nodes.contains(&key) {
+                            self.sel_nodes.push(key);
+                        } else if !self.sel_nodes.contains(&key) {
+                            self.sel_nodes = vec![key];
+                        }
+                    }
                     self.push_undo();
-                    self.sel_node = Some((hit.0, hit.1));
-                    self.drag = Some(Drag::VectorNode { path: hit.0, node: hit.1, handle: hit.2 });
+                    self.sel_node = Some(key);
+                    // A node of several picked drags them all along.
+                    let starts = match (handle, self.active_paths()) {
+                        (None, Some(paths)) => self
+                            .sel_nodes
+                            .iter()
+                            .filter_map(|&(pi, ni)| Some(((pi, ni), paths.get(pi)?.nodes.get(ni)?.p)))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    self.drag = Some(Drag::VectorNode { path, node, handle, from: (x, y), starts });
+                } else {
+                    if !shift {
+                        self.sel_nodes.clear();
+                    }
+                    self.drag = Some(Drag::Marquee { from: (x, y) });
                 }
             }
             _ => {}
@@ -1523,8 +1684,26 @@ impl ImageEditState {
                 }
                 self.invalidate_all();
             }
-            Some(Drag::VectorNode { path, node, handle }) => {
-                self.drag_vector_node(path, node, handle, x, y, shift);
+            Some(Drag::VectorNode { path, node, handle, from, starts }) => {
+                if handle.is_none() && starts.len() > 1 {
+                    let (dx, dy) = (x - from.0, y - from.1);
+                    if let Some(paths) = self.active_paths_mut() {
+                        for ((pi, ni), p0) in starts {
+                            if let Some(n) = paths.get_mut(pi).and_then(|p| p.nodes.get_mut(ni)) {
+                                n.p = [p0[0] + dx, p0[1] + dy];
+                            }
+                        }
+                    }
+                    self.invalidate_vectors();
+                } else {
+                    self.drag_vector_node(path, node, handle, x, y, shift);
+                }
+            }
+            Some(Drag::Shapes) => self.drag_transform(x, y, shift),
+            Some(Drag::VectorBrush) => {
+                if self.lasso.last().is_none_or(|(lx, ly)| (lx - x).abs() + (ly - y).abs() > 0.25) {
+                    self.lasso.push((x, y));
+                }
             }
             None if self.tool == ImgTool::Transform => self.drag_transform(x, y, shift),
             _ => {}
@@ -1614,40 +1793,66 @@ impl ImageEditState {
             Some(Drag::VectorNode { .. }) => {
                 self.invalidate_vectors();
             }
+            Some(Drag::Marquee { from }) => {
+                if self.tool == ImgTool::Reshape {
+                    self.marquee_nodes(from, (x, y), shift);
+                } else {
+                    self.marquee_shapes(from, (x, y), shift);
+                }
+            }
+            Some(Drag::Shapes) => {
+                // Each drag is one undo step, and the shapes stay picked.
+                if let Some(sess) = self.xform.take() {
+                    self.undo.push(sess.base);
+                    if self.undo.len() > UNDO_DEPTH {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                    self.mark_dirty();
+                }
+                self.sel_box = None;
+            }
+            Some(Drag::VectorBrush) => self.commit_vector_brush(),
             _ => {}
         }
     }
 
+    /// Pick every node inside a box dragged with the reshape tool.
+    fn marquee_nodes(&mut self, from: (f32, f32), to: (f32, f32), shift: bool) {
+        let (x0, y0, x1, y1) = (from.0.min(to.0), from.1.min(to.1), from.0.max(to.0), from.1.max(to.1));
+        let Some(paths) = self.active_paths() else { return };
+        let mut picked: Vec<(usize, usize)> = paths
+            .iter()
+            .enumerate()
+            .flat_map(|(pi, p)| p.nodes.iter().enumerate().map(move |(ni, n)| (pi, ni, n.p)))
+            .filter(|(_, _, p)| p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1)
+            .map(|(pi, ni, _)| (pi, ni))
+            .collect();
+        if shift {
+            picked.extend(self.sel_nodes.iter().copied());
+            picked.sort_unstable();
+            picked.dedup();
+        }
+        self.sel_node = picked.first().copied();
+        self.sel_nodes = picked;
+    }
+
     fn click(&mut self, x: f32, y: f32, shift: bool) {
         match self.tool {
+            ImgTool::Select => self.select_press(x, y, shift, false),
+            // A vector document, or a vector layer in hand: the bucket fills
+            // the shape under the click, whichever layer it is on. A miss on
+            // a pixel layer floods it as ever.
             ImgTool::Bucket => {
-                self.push_undo();
-                let color = self.stroke_color();
-                let (tol, contig) = (self.tolerance, self.contiguous);
-                let sel = self.doc.as_ref().and_then(|d| d.selection.clone());
-                let frame = self.frame;
-                if let Some(doc) = &mut self.doc {
-                    let active = doc.active;
-                    if let Some(l) = doc.layers.get_mut(active)
-                        && !l.locked
-                    {
-                        let off = l.offset;
-                        if let Some(g) = l.grid_mut(frame) {
-                            floptle_image::brush::flood_fill(
-                                g,
-                                x as i32 - off.0,
-                                y as i32 - off.1,
-                                color,
-                                tol,
-                                contig,
-                                sel.as_ref(),
-                                floptle_image::Blend::Mix,
-                                1.0,
-                            );
-                        }
-                    }
+                let active_raster =
+                    self.doc.as_ref().and_then(|d| d.layers.get(d.active)).is_some_and(|l| l.kind.is_raster());
+                let vector = self.doc.as_ref().is_some_and(|d| d.mode == Mode::Vector) || !active_raster;
+                let filled = vector && self.fill_shape_at(x, y);
+                if !filled && active_raster {
+                    self.flood_at(x, y);
+                } else if !filled {
+                    self.toast("click a shape to fill it");
                 }
-                self.invalidate_all();
             }
             ImgTool::Wand => {
                 self.push_undo();
@@ -1685,6 +1890,21 @@ impl ImageEditState {
                 }
             }
             ImgTool::Reshape => {
+                // A click on a node picks it (Shift adds it to the others).
+                if let Some((pi, ni, None)) = self.hit_vector(x, y) {
+                    if shift {
+                        match self.sel_nodes.iter().position(|k| *k == (pi, ni)) {
+                            Some(at) => {
+                                self.sel_nodes.remove(at);
+                            }
+                            None => self.sel_nodes.push((pi, ni)),
+                        }
+                    } else {
+                        self.sel_nodes = vec![(pi, ni)];
+                    }
+                    self.sel_node = Some((pi, ni));
+                    return;
+                }
                 // Clicking an edge inserts a node — the third of the three
                 // Scratch gestures (drag a node, toggle it, add one).
                 if self.hit_vector(x, y).is_none()
@@ -1694,8 +1914,11 @@ impl ImageEditState {
                     if let Some(p) = self.active_paths_mut().and_then(|ps| ps.get_mut(path)) {
                         let idx = p.insert_node(seg, t);
                         self.sel_node = Some((path, idx));
+                        self.sel_nodes = vec![(path, idx)];
                     }
                     self.invalidate_vectors();
+                } else if self.hit_vector(x, y).is_none() && !shift {
+                    self.sel_nodes.clear();
                 }
             }
             t if t.is_select() => {
@@ -1708,6 +1931,37 @@ impl ImageEditState {
             }
             _ => {}
         }
+    }
+
+    /// The pixel bucket: flood the active layer from (x, y).
+    fn flood_at(&mut self, x: f32, y: f32) {
+        self.push_undo();
+        let color = self.stroke_color();
+        let (tol, contig) = (self.tolerance, self.contiguous);
+        let sel = self.doc.as_ref().and_then(|d| d.selection.clone());
+        let frame = self.frame;
+        if let Some(doc) = &mut self.doc {
+            let active = doc.active;
+            if let Some(l) = doc.layers.get_mut(active)
+                && !l.locked
+            {
+                let off = l.offset;
+                if let Some(g) = l.grid_mut(frame) {
+                    floptle_image::brush::flood_fill(
+                        g,
+                        x as i32 - off.0,
+                        y as i32 - off.1,
+                        color,
+                        tol,
+                        contig,
+                        sel.as_ref(),
+                        floptle_image::Blend::Mix,
+                        1.0,
+                    );
+                }
+            }
+        }
+        self.invalidate_all();
     }
 
     fn canvas_size(&self) -> (u32, u32) {
@@ -1855,16 +2109,19 @@ impl ImageEditState {
     fn hit_vector(&self, x: f32, y: f32) -> Option<(usize, usize, Option<bool>)> {
         let tol = (7.0 / self.zoom).max(1.5);
         let paths = self.active_paths()?;
-        // Handles of the selected node win, so a handle on top of a node is grabbable.
-        if let Some((pi, ni)) = self.sel_node
-            && let Some(p) = paths.get(pi)
-            && let Some(n) = p.nodes.get(ni)
-            && n.kind == NodeKind::Curve
-        {
-            for (is_in, h) in [(true, n.h_in), (false, n.h_out)] {
-                let (hx, hy) = (n.p[0] + h[0], n.p[1] + h[1]);
-                if (hx - x).powi(2) + (hy - y).powi(2) <= tol * tol {
-                    return Some((pi, ni, Some(is_in)));
+        // The handles on the picked shapes win, so a handle lying on top of a
+        // node can still be grabbed.
+        for pi in self.reshape_paths() {
+            let Some(p) = paths.get(pi) else { continue };
+            for (ni, n) in p.nodes.iter().enumerate() {
+                if n.kind != NodeKind::Curve {
+                    continue;
+                }
+                for (is_in, h) in [(true, n.h_in), (false, n.h_out)] {
+                    let (hx, hy) = (n.p[0] + h[0], n.p[1] + h[1]);
+                    if h != [0.0, 0.0] && (hx - x).powi(2) + (hy - y).powi(2) <= tol * tol {
+                        return Some((pi, ni, Some(is_in)));
+                    }
                 }
             }
         }
@@ -1874,6 +2131,15 @@ impl ImageEditState {
             }
         }
         None
+    }
+
+    /// The shapes whose curve handles the reshape tool shows: every shape
+    /// with a picked node.
+    fn reshape_paths(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self.sel_nodes.iter().map(|k| k.0).chain(self.sel_node.map(|k| k.0)).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn hit_segment(&self, x: f32, y: f32) -> Option<(usize, usize, f32)> {
@@ -1944,7 +2210,7 @@ impl ImageEditState {
             fill: Some(Paint::Solid(self.color)),
             stroke: None,
             even_odd: false,
-            more: Vec::new(), clips: Vec::new(),
+            more: Vec::new(), clips: Vec::new(), group: 0,
         });
         // Clicking the first node again (or Shift-clicking) closes the path.
         let near_start = p
@@ -1993,12 +2259,472 @@ impl ImageEditState {
             self.cancel_filter();
             return true;
         }
+        if !self.sel_shapes.is_empty() || !self.sel_nodes.is_empty() {
+            self.clear_shape_selection();
+            self.sel_nodes.clear();
+            return true;
+        }
         false
     }
 
     /// The path at `i` on the active vector layer.
     pub(crate) fn vector_path_mut(&mut self, i: usize) -> Option<&mut VPath> {
         self.active_paths_mut()?.get_mut(i)
+    }
+
+    // --- shapes: the select tool -------------------------------------------
+
+    /// The shapes picked with the select tool, if they are on the active layer
+    /// and still exist.
+    pub(crate) fn selected_shapes(&self) -> Vec<usize> {
+        let Some(doc) = self.doc.as_ref() else { return Vec::new() };
+        if doc.active != self.sel_layer {
+            return Vec::new();
+        }
+        let n = self.active_paths().map_or(0, |p| p.len());
+        self.sel_shapes.iter().copied().filter(|&i| i < n).collect()
+    }
+
+    /// Pick `sel` on layer `layer` (whole groups), and show the first one's
+    /// fill and outline in the toolbar, as Scratch does: what you change
+    /// next starts from what the shape already is.
+    pub(crate) fn set_shape_selection(&mut self, layer: usize, sel: Vec<usize>) {
+        let sel = match self.doc.as_ref().and_then(|d| d.layers.get(layer)).map(|l| &l.kind) {
+            Some(LayerKind::Vector { paths }) => shapes::expand_groups(paths, &sel),
+            _ => Vec::new(),
+        };
+        // The picks are on the active layer: picking makes their layer it.
+        if !sel.is_empty()
+            && let Some(d) = self.doc.as_mut()
+        {
+            d.active = layer;
+        }
+        self.sel_layer = layer;
+        self.sel_shapes = sel;
+        self.sel_box = None;
+        let first = self.selected_shapes().first().and_then(|&i| self.active_paths()?.get(i).cloned());
+        if let Some(p) = first {
+            if let Some(f) = &p.fill {
+                let (style, a, b) = shapes::style_of(f);
+                self.fill_style = style;
+                self.color = a;
+                self.fill2 = b;
+            }
+            if let Some(s) = &p.stroke {
+                self.color2 = s.color;
+                self.stroke_width = s.width;
+            }
+        }
+    }
+
+    pub(crate) fn clear_shape_selection(&mut self) {
+        self.sel_shapes.clear();
+        self.sel_box = None;
+    }
+
+    /// The picked shapes' box, canvas space. Kept until the shapes change.
+    fn selection_box(&mut self) -> Option<(f32, f32, f32, f32)> {
+        if self.sel_box.is_none() {
+            let sel = self.selected_shapes();
+            self.sel_box = self.active_paths().and_then(|p| shapes::bounds(p, &sel));
+        }
+        self.sel_box
+    }
+
+    /// The corners of the select tool's box: the live transform's while one
+    /// is under way, else the picked shapes' box.
+    pub(crate) fn select_corners(&mut self) -> Option<[(f32, f32); 4]> {
+        if self.xform.is_some() {
+            return self.xform_corners();
+        }
+        let r = box_rect(self.selection_box())?;
+        let (x0, y0, x1, y1) = (r.x as f32, r.y as f32, r.right() as f32, r.bottom() as f32);
+        Some([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+    }
+
+    /// The topmost shape under (x, y) on any visible, unlocked vector layer,
+    /// as (layer, shape). The active layer is not asked first: a click picks
+    /// what you see on top, wherever it lives.
+    pub(crate) fn hit_any_shape(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let doc = self.doc.as_ref()?;
+        let tol = (4.0 / self.zoom).max(0.5);
+        doc.layers.iter().enumerate().rev().find_map(|(li, l)| match &l.kind {
+            LayerKind::Vector { paths } if l.visible && !l.locked => {
+                floptle_image::vector::hit_shape(paths, x - l.offset.0 as f32, y - l.offset.1 as f32, tol)
+                    .map(|i| (li, i))
+            }
+            _ => None,
+        })
+    }
+
+    /// A press (or a click, `drag` false) with the select tool.
+    ///
+    /// A handle of the picked shapes' box grabs it; a shape picks it (and its
+    /// group) and, dragged, moves everything picked; Shift adds or takes
+    /// away; inside the box moves what is picked; anywhere else starts a box
+    /// to pick with, or with a bare click drops the pick.
+    fn select_press(&mut self, x: f32, y: f32, shift: bool, drag: bool) {
+        if drag && !self.selected_shapes().is_empty() && self.xform.is_none() && self.begin_vector_transform() {
+            if self.grab_transform_part(x, y, false) {
+                self.drag = Some(Drag::Shapes);
+                return;
+            }
+            // Nothing grabbed: nothing moved either, so the session just goes.
+            self.xform = None;
+        }
+        match self.hit_any_shape(x, y) {
+            Some((layer, i)) => {
+                if self.doc.as_ref().is_some_and(|d| d.active != layer) {
+                    self.commit_live();
+                    if let Some(d) = self.doc.as_mut() {
+                        d.active = layer;
+                    }
+                    self.sel_node = None;
+                    self.sel_nodes.clear();
+                    self.clear_shape_selection();
+                    self.invalidate_all();
+                }
+                let picked = self.selected_shapes();
+                let group = self.active_paths().map_or(vec![i], |p| shapes::expand_groups(p, &[i]));
+                let sel = if shift {
+                    if group.iter().all(|g| picked.contains(g)) {
+                        picked.into_iter().filter(|g| !group.contains(g)).collect()
+                    } else {
+                        [picked, group].concat()
+                    }
+                } else if picked.contains(&i) {
+                    picked
+                } else {
+                    group
+                };
+                let mut sel = sel;
+                sel.sort_unstable();
+                sel.dedup();
+                self.set_shape_selection(layer, sel);
+                if drag && !self.selected_shapes().is_empty() && self.begin_vector_transform() {
+                    self.grab_transform_part(x, y, true);
+                    self.drag = Some(Drag::Shapes);
+                }
+            }
+            None => {
+                let inside = self.select_corners().is_some_and(|c| point_in_quad((x, y), &c));
+                if drag && inside && !shift && self.begin_vector_transform() {
+                    self.grab_transform_part(x, y, true);
+                    self.drag = Some(Drag::Shapes);
+                    return;
+                }
+                if !shift {
+                    self.clear_shape_selection();
+                }
+                if drag {
+                    self.drag = Some(Drag::Marquee { from: (x, y) });
+                }
+            }
+        }
+    }
+
+    /// The box a marquee was dragged out to: pick every shape it touches on
+    /// the active layer (Shift adds to what was picked).
+    fn marquee_shapes(&mut self, from: (f32, f32), to: (f32, f32), shift: bool) {
+        let (x0, y0, x1, y1) = (from.0.min(to.0), from.1.min(to.1), from.0.max(to.0), from.1.max(to.1));
+        let Some(doc) = self.doc.as_ref() else { return };
+        // The active layer when it holds shapes, else the topmost that does.
+        let layer = if doc.layers.get(doc.active).is_some_and(|l| l.kind.is_vector()) {
+            doc.active
+        } else {
+            match doc.layers.iter().rposition(|l| l.kind.is_vector() && l.visible) {
+                Some(i) => i,
+                None => return,
+            }
+        };
+        let LayerKind::Vector { paths } = &doc.layers[layer].kind else { return };
+        let off = doc.layers[layer].offset;
+        let mut sel: Vec<usize> = paths
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                p.extent().is_some_and(|e| {
+                    e.0 + off.0 as f32 <= x1 && e.2 + off.0 as f32 >= x0 && e.1 + off.1 as f32 <= y1 && e.3 + off.1 as f32 >= y0
+                })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if shift && layer == self.sel_layer {
+            sel.extend(self.selected_shapes());
+        }
+        sel.sort_unstable();
+        sel.dedup();
+        if let Some(d) = self.doc.as_mut() {
+            d.active = layer;
+        }
+        self.set_shape_selection(layer, sel);
+    }
+
+    /// Remove the picked shapes. False when nothing was picked.
+    pub(crate) fn delete_shapes(&mut self) -> bool {
+        let mut sel = self.selected_shapes();
+        if sel.is_empty() {
+            return false;
+        }
+        self.commit_live();
+        self.push_undo();
+        sel.sort_unstable();
+        if let Some(paths) = self.active_paths_mut() {
+            for &i in sel.iter().rev() {
+                paths.remove(i);
+            }
+        }
+        self.clear_shape_selection();
+        self.sel_node = None;
+        self.sel_nodes.clear();
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Copy (or cut) the picked shapes. False when nothing was picked.
+    pub(crate) fn copy_shapes(&mut self, cut: bool) -> bool {
+        let sel = self.selected_shapes();
+        let Some(paths) = self.active_paths() else { return false };
+        if sel.is_empty() {
+            return false;
+        }
+        let n = sel.len();
+        self.shape_clip = Some(sel.iter().map(|&i| paths[i].clone()).collect());
+        self.clip_shapes = true;
+        if cut {
+            self.delete_shapes();
+        }
+        self.toast(format!("{} {n} shape{}", if cut { "cut" } else { "copied" }, if n == 1 { "" } else { "s" }));
+        true
+    }
+
+    /// Add `new` shapes on top of the active vector layer (or a new one) and
+    /// pick them.
+    fn add_shapes(&mut self, new: Vec<VPath>) {
+        self.commit_live();
+        self.push_undo();
+        if self.active_paths().is_none()
+            && let Some(doc) = self.doc.as_mut()
+        {
+            doc.add_layer(floptle_image::doc::Layer::vector("Shapes"));
+        }
+        let Some(paths) = self.active_paths_mut() else { return };
+        // A pasted group stays a group, but a group of its own: the copy is
+        // not part of the original.
+        let mut renumber: Vec<(u32, u32)> = Vec::new();
+        let mut next = paths.iter().map(|p| p.group).max().unwrap_or(0);
+        let start = paths.len();
+        for mut p in new {
+            if p.group != 0 {
+                p.group = match renumber.iter().find(|(old, _)| *old == p.group) {
+                    Some((_, n)) => *n,
+                    None => {
+                        next += 1;
+                        renumber.push((p.group, next));
+                        next
+                    }
+                };
+            }
+            paths.push(p);
+        }
+        let end = paths.len();
+        let layer = self.doc.as_ref().map_or(0, |d| d.active);
+        self.set_shape_selection(layer, (start..end).collect());
+        self.invalidate_vectors();
+    }
+
+    /// Paste copied shapes, a little down and right of where they were, so
+    /// the copy is visibly a copy. Pasting again steps again.
+    pub(crate) fn paste_shapes(&mut self) -> bool {
+        let Some(mut clip) = self.shape_clip.clone() else { return false };
+        for p in clip.iter_mut() {
+            p.translate(10.0, 10.0);
+        }
+        self.shape_clip = Some(clip.clone());
+        self.add_shapes(clip);
+        self.tool = ImgTool::Select;
+        true
+    }
+
+    /// Duplicate the picked shapes, offset like a paste, without touching
+    /// the clipboard. False when nothing was picked.
+    pub(crate) fn duplicate_shapes(&mut self) -> bool {
+        let sel = self.selected_shapes();
+        let Some(paths) = self.active_paths() else { return false };
+        if sel.is_empty() {
+            return false;
+        }
+        let copies: Vec<VPath> = sel
+            .iter()
+            .map(|&i| {
+                let mut p = paths[i].clone();
+                p.translate(10.0, 10.0);
+                p
+            })
+            .collect();
+        self.add_shapes(copies);
+        true
+    }
+
+    /// Group the picked shapes (or, `ungroup`, take them out of their groups).
+    pub(crate) fn group_shapes(&mut self, ungroup: bool) -> bool {
+        let sel = self.selected_shapes();
+        if sel.is_empty() || (!ungroup && sel.len() < 2) {
+            return false;
+        }
+        self.commit_live();
+        self.push_undo();
+        if let Some(paths) = self.active_paths_mut() {
+            if ungroup {
+                shapes::ungroup(paths, &sel);
+            } else {
+                shapes::group(paths, &sel);
+            }
+        }
+        self.toast(if ungroup { "ungrouped" } else { "grouped" });
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Restack the picked shapes.
+    pub(crate) fn arrange_shapes(&mut self, how: Arrange) -> bool {
+        let sel = self.selected_shapes();
+        if sel.is_empty() {
+            return false;
+        }
+        self.commit_live();
+        self.push_undo();
+        let moved = self.active_paths_mut().map(|paths| shapes::arrange(paths, &sel, how));
+        if let Some(moved) = moved {
+            self.sel_shapes = moved;
+        }
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Mirror the picked shapes in place.
+    pub(crate) fn flip_shapes(&mut self, horizontal: bool) -> bool {
+        let sel = self.selected_shapes();
+        if sel.is_empty() {
+            return false;
+        }
+        self.commit_live();
+        self.push_undo();
+        if let Some(paths) = self.active_paths_mut() {
+            shapes::flip(paths, &sel, horizontal);
+        }
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Give the picked shapes the toolbar's fill. Call `begin_edit` first (a
+    /// dragged slider is one undo step).
+    pub(crate) fn fill_selection(&mut self) {
+        let sel = self.selected_shapes();
+        let (style, a, b) = (self.fill_style, self.stroke_color(), self.locked_color(self.fill2));
+        if let Some(paths) = self.active_paths_mut() {
+            for i in sel {
+                let p = &mut paths[i];
+                // A line has nothing to fill.
+                if p.fill.is_some() || p.closed {
+                    p.fill = Some(shapes::paint_for(p, style, a, b));
+                }
+            }
+        }
+        self.invalidate_vectors();
+    }
+
+    /// Give the picked shapes the toolbar's outline; width 0 takes it off.
+    pub(crate) fn outline_selection(&mut self) {
+        let sel = self.selected_shapes();
+        let (color, width) = (self.stroke_color2(), self.stroke_width);
+        if let Some(paths) = self.active_paths_mut() {
+            for i in sel {
+                let p = &mut paths[i];
+                if width <= 0.0 {
+                    p.stroke = None;
+                } else {
+                    let s = p.stroke.get_or_insert_with(VStroke::default);
+                    s.color = color;
+                    s.width = width;
+                }
+            }
+        }
+        self.invalidate_vectors();
+    }
+
+    /// The fill bucket on a shape: the shape under the click, on any layer,
+    /// takes the fill colour (or gradient). False when no shape was there.
+    fn fill_shape_at(&mut self, x: f32, y: f32) -> bool {
+        let Some((layer, i)) = self.hit_any_shape(x, y) else { return false };
+        self.push_undo();
+        let (style, a, b) = (self.fill_style, self.stroke_color(), self.locked_color(self.fill2));
+        if let Some(LayerKind::Vector { paths }) = self.doc.as_mut().and_then(|d| d.layers.get_mut(layer)).map(|l| &mut l.kind)
+            && let Some(p) = paths.get_mut(i)
+        {
+            shapes::fill_shape(p, style, a, b);
+        }
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Delete the nodes picked with the reshape tool. A shape left with too
+    /// few to be a shape goes. False when no node was picked.
+    pub(crate) fn delete_nodes(&mut self) -> bool {
+        let mut picked = self.sel_nodes.clone();
+        if let Some(n) = self.sel_node
+            && !picked.contains(&n)
+        {
+            picked.push(n);
+        }
+        if picked.is_empty() || self.active_paths().is_none() {
+            return false;
+        }
+        self.push_undo();
+        picked.sort_unstable();
+        let mut gone: Vec<usize> = Vec::new();
+        if let Some(paths) = self.active_paths_mut() {
+            let mut i = 0;
+            while i < picked.len() {
+                let pi = picked[i].0;
+                let nodes: Vec<usize> = picked.iter().filter(|(p, _)| *p == pi).map(|(_, n)| *n).collect();
+                i += nodes.len();
+                if let Some(p) = paths.get_mut(pi)
+                    && !shapes::delete_nodes(p, &nodes)
+                {
+                    gone.push(pi);
+                }
+            }
+            for &pi in gone.iter().rev() {
+                paths.remove(pi);
+            }
+        }
+        self.sel_node = None;
+        self.sel_nodes.clear();
+        self.clear_shape_selection();
+        self.invalidate_vectors();
+        true
+    }
+
+    /// Finish a brush stroke on a vector layer as a shape.
+    fn commit_vector_brush(&mut self) {
+        let pts = std::mem::take(&mut self.lasso);
+        let width = (self.brush.radius * 2.0).max(1.0);
+        let Some(mut p) = shapes::brush_path(&pts, width, self.stroke_color()) else { return };
+        if self.fill_style != FillStyle::Solid {
+            p.fill = Some(shapes::paint_for(&p, self.fill_style, self.stroke_color(), self.locked_color(self.fill2)));
+        }
+        self.push_undo();
+        if let Some(paths) = self.active_paths_mut() {
+            paths.push(p);
+        }
+        self.invalidate_vectors();
+    }
+
+    /// Whether brush strokes become shapes: the active layer holds shapes.
+    fn brush_makes_shapes(&self) -> bool {
+        self.tool != ImgTool::Eraser
+            && self.doc.as_ref().and_then(|d| d.layers.get(d.active)).is_some_and(|l| l.kind.is_vector() && !l.locked && l.visible)
     }
 
     // --- destructive filters, with a live preview ---------------------------
@@ -2209,32 +2935,38 @@ impl ImageEditState {
             grab: None,
             lift: true,
             vector: None,
+            shapes: Vec::new(),
         });
         self.apply_xform_preview();
         true
     }
 
-    /// A transform session over vector shapes: the selected shape, or every
-    /// shape on the layer when none is selected.
+    /// A transform session over vector shapes: the shapes picked with the
+    /// select tool, else the reshape tool's shape, else every shape on the layer.
     fn begin_vector_transform(&mut self) -> bool {
+        let picked = self.selected_shapes();
+        let picked = if !picked.is_empty() {
+            picked
+        } else {
+            let n = self.active_paths().map_or(0, |p| p.len());
+            match self.sel_node {
+                Some((pi, _)) if pi < n => vec![pi],
+                _ => (0..n).collect(),
+            }
+        };
+        self.begin_vector_transform_of(picked)
+    }
+
+    /// A transform session over the shapes at `picked` on the active layer.
+    fn begin_vector_transform_of(&mut self, picked: Vec<usize>) -> bool {
         let Some(doc) = self.doc.as_ref() else { return false };
         let Some(LayerKind::Vector { paths }) = doc.layers.get(doc.active).map(|l| &l.kind) else { return false };
-        let picked: Vec<usize> = match self.sel_node {
-            Some((pi, _)) if pi < paths.len() => vec![pi],
-            _ => (0..paths.len()).collect(),
-        };
-        let mut ext: Option<(f32, f32, f32, f32)> = None;
-        for &i in &picked {
-            if let Some((a, b, c, d)) = paths[i].extent() {
-                ext = Some(ext.map_or((a, b, c, d), |e| (e.0.min(a), e.1.min(b), e.2.max(c), e.3.max(d))));
-            }
-        }
-        let Some((x0, y0, x1, y1)) = ext else {
+        let picked: Vec<usize> = picked.into_iter().filter(|&i| i < paths.len()).collect();
+        let Some(rect) = box_rect(shapes::bounds(paths, &picked)) else {
             self.toast("nothing to transform on this layer");
             return false;
         };
-        let (rx, ry) = (x0.floor() as i32, y0.floor() as i32);
-        let rect = Rect::new(rx, ry, (x1.ceil() as i32 - rx).max(1) as u32, (y1.ceil() as i32 - ry).max(1) as u32);
+        let originals = picked.iter().map(|&i| paths[i].clone()).collect();
         self.xform = Some(XformSession {
             base: doc.clone(),
             src: Vec::new(),
@@ -2246,6 +2978,7 @@ impl ImageEditState {
             grab: None,
             lift: true,
             vector: Some(picked),
+            shapes: originals,
         });
         true
     }
@@ -2266,18 +2999,18 @@ impl ImageEditState {
 
     /// Where the rotate handle sits (above the top edge).
     pub(crate) fn xform_rotate_handle(&self) -> Option<(f32, f32)> {
-        let c = self.xform_corners()?;
-        let mid = ((c[0].0 + c[1].0) * 0.5, (c[0].1 + c[1].1) * 0.5);
-        let bot = ((c[3].0 + c[2].0) * 0.5, (c[3].1 + c[2].1) * 0.5);
-        let (dx, dy) = (mid.0 - bot.0, mid.1 - bot.1);
-        let len = (dx * dx + dy * dy).sqrt().max(1e-3);
-        let reach = (22.0 / self.zoom.max(0.05)).max(4.0);
-        Some((mid.0 + dx / len * reach, mid.1 + dy / len * reach))
+        Some(rotate_handle_of(&self.xform_corners()?, self.zoom))
     }
 
     /// Decide what a press at (x, y) grabs. Returns false if it fell outside,
     /// which the caller treats as "commit and move on".
     fn grab_transform(&mut self, x: f32, y: f32) -> bool {
+        self.grab_transform_part(x, y, true)
+    }
+
+    /// [`Self::grab_transform`], with `body` false grabbing only the handles
+    /// (the corners and the rotate knob), not the inside of the box.
+    fn grab_transform_part(&mut self, x: f32, y: f32, body: bool) -> bool {
         let tol = (9.0 / self.zoom.max(0.05)).max(1.5);
         let corners = match self.xform_corners() {
             Some(c) => c,
@@ -2308,7 +3041,7 @@ impl ImageEditState {
                 return true;
             }
         }
-        if point_in_quad((x, y), &corners) {
+        if body && point_in_quad((x, y), &corners) {
             s.grab = Some(XformGrab::Move { from: (x, y), translate: s.xf.translate });
             return true;
         }
@@ -2362,15 +3095,19 @@ impl ImageEditState {
     }
 
     fn apply_xform_preview(&mut self) {
-        let Some(sess) = self.xform.clone() else { return };
-        self.doc = Some(sess.base.clone());
-        if let Some(picked) = &sess.vector {
+        if let Some(s) = self.xform.as_ref()
+            && let Some(picked) = s.vector.clone()
+        {
             // The shapes go through the box's transform as shapes: sharp at
-            // any scale, and still made of nodes you can reshape after.
-            let m = floptle_image::vector::Affine::from_xform(&sess.xf);
+            // any scale, and still made of nodes you can reshape after. Only
+            // the picked shapes are redrawn from their originals; the rest of
+            // the document is never touched, so a drag costs the shapes in hand.
+            let m = floptle_image::vector::Affine::from_xform(&s.xf);
+            let originals = s.shapes.clone();
             if let Some(paths) = self.active_paths_mut() {
-                for &i in picked {
+                for (&i, orig) in picked.iter().zip(originals) {
                     if let Some(p) = paths.get_mut(i) {
+                        *p = orig;
                         p.transform(&m);
                     }
                 }
@@ -2378,6 +3115,8 @@ impl ImageEditState {
             self.invalidate_vectors();
             return;
         }
+        let Some(sess) = self.xform.clone() else { return };
+        self.doc = Some(sess.base.clone());
         let frame = self.frame;
         let nearest = self.pixel_mode();
         let Some(doc) = self.doc.as_mut() else { return };
@@ -2622,6 +3361,12 @@ impl ImageEditState {
     fn sync_texture(&mut self, ctx: &egui::Context) {
         let Some(doc) = &self.doc else { return };
         let (w, h) = (doc.w, doc.h);
+        // Zoomed in on a vector document the screen-sized view is drawn
+        // instead (sync_view_texture); this one catches up when it is next
+        // shown, from whatever piled up meanwhile.
+        if self.tex.is_some() && self.view_tex_wanted(ctx) {
+            return;
+        }
         let nearest = doc.mode == Mode::Pixel || self.zoom >= 1.0;
         let opts = if nearest { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
         // A resize or a sampler change rebuilds the whole texture.
@@ -2647,6 +3392,13 @@ impl ImageEditState {
         if !self.onion && self.onion_tex.is_some() {
             self.onion_tex = None;
         }
+        if self.vec_dirty {
+            self.vec_dirty = false;
+            let d = self.vcache.refresh(doc, w, h).intersect(doc.bounds());
+            if !d.is_empty() {
+                self.pending = Some(self.pending.map_or(d, |p| p.union(d)));
+            }
+        }
         let Some(mut r) = self.pending.take() else { return };
         // Floyd–Steinberg (and anything else canvas-wide) can't be redrawn a
         // rect at a time — widen rather than tear.
@@ -2664,15 +3416,23 @@ impl ImageEditState {
         }
     }
 
+    /// Whether the canvas shows a vector document at the screen's own
+    /// resolution ([`Self::view_tex`]) rather than its own pixels.
+    fn view_tex_wanted(&self, ctx: &egui::Context) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.mode == Mode::Vector)
+            && !self.tiled_view
+            && self.zoom * ctx.pixels_per_point() > 1.0
+    }
+
     /// Keep [`Self::view_tex`] in step with the document and the view.
     fn sync_view_texture(&mut self, ctx: &egui::Context, view: ERect) {
-        let Some(doc) = &self.doc else { return };
-        let ppp = ctx.pixels_per_point();
-        let scale = self.zoom * ppp;
-        if doc.mode != Mode::Vector || self.tiled_view || scale <= 1.0 {
+        if !self.view_tex_wanted(ctx) {
             self.view_tex = None;
             return;
         }
+        let Some(doc) = &self.doc else { return };
+        let ppp = ctx.pixels_per_point();
+        let scale = self.zoom * ppp;
         // The part of the document in view, in whole document pixels.
         let (x0, y0) = self.to_canvas(view, view.min);
         let (x1, y1) = self.to_canvas(view, view.max);
@@ -2685,25 +3445,43 @@ impl ImageEditState {
         let fresh = |t: &ViewTex| {
             t.zoom == self.zoom && t.ppp == ppp && t.frame == self.frame && t.region.contains_rect(seen)
         };
-        if !self.view_stale && self.view_tex.as_ref().is_some_and(fresh) {
+        let still_fits = self.view_tex.as_ref().is_some_and(fresh);
+        if !self.view_stale && still_fits {
             return;
         }
-        // Half a view of margin each side, within the document, and no
+        // An edit keeps the region already drawn, so only what the edit
+        // touched is drawn again. A pan or zoom past it picks a new one:
+        // half a view of margin each side, within the document, and no
         // texture past 4096 a side (the region shrinks to the seen part first).
-        let (mx, my) = (seen.w as i32 / 2, seen.h as i32 / 2);
-        let mut region = Rect::new(seen.x - mx, seen.y - my, seen.w + 2 * mx as u32, seen.h + 2 * my as u32)
-            .intersect(doc.bounds());
-        if region.w as f32 * scale > 4096.0 || region.h as f32 * scale > 4096.0 {
-            region = seen;
-        }
+        let region = match &self.view_tex {
+            Some(t) if still_fits => t.region,
+            _ => {
+                let (mx, my) = (seen.w as i32 / 2, seen.h as i32 / 2);
+                let mut region = Rect::new(seen.x - mx, seen.y - my, seen.w + 2 * mx as u32, seen.h + 2 * my as u32)
+                    .intersect(doc.bounds());
+                if region.w as f32 * scale > 4096.0 || region.h as f32 * scale > 4096.0 {
+                    region = seen;
+                }
+                region
+            }
+        };
         let s = scale.min(4096.0 / region.w.max(1) as f32).min(4096.0 / region.h.max(1) as f32);
         let (w, h) = (((region.w as f32 * s).ceil() as u32).max(1), ((region.h as f32 * s).ceil() as u32).max(1));
-        let shown = doc.view_of(self.frame, region, w, h);
-        let px = composite::flatten(&shown, 0);
-        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px);
+        let (px, dirty) = self.view_render.render(doc, self.frame, region, w, h);
         match &mut self.view_tex {
-            Some(t) if t.size == (w, h) => t.tex.set(img, egui::TextureOptions::LINEAR),
+            Some(t) if t.size == (w, h) => {
+                if !dirty.is_empty() {
+                    let mut sub = Vec::with_capacity(dirty.w as usize * dirty.h as usize * 4);
+                    for y in dirty.y as usize..dirty.bottom() as usize {
+                        let o = (y * w as usize + dirty.x as usize) * 4;
+                        sub.extend_from_slice(&px[o..o + dirty.w as usize * 4]);
+                    }
+                    let img = egui::ColorImage::from_rgba_unmultiplied([dirty.w as usize, dirty.h as usize], &sub);
+                    t.tex.set_partial([dirty.x as usize, dirty.y as usize], img, egui::TextureOptions::LINEAR);
+                }
+            }
             _ => {
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], px);
                 self.view_tex = Some(ViewTex {
                     tex: ctx.load_texture("flimg-view", img, egui::TextureOptions::LINEAR),
                     size: (w, h),
@@ -2914,23 +3692,33 @@ impl ImageEditState {
         if matches!(self.tool, ImgTool::Reshape | ImgTool::Pen)
             && let Some(paths) = self.active_paths()
         {
-            let sel = self.sel_node;
+            let shown = self.reshape_paths();
             for (pi, path) in paths.iter().enumerate() {
                 // The outline, so a path with no fill is still grabbable.
-                let flat = path.flatten();
                 let col = Color32::from_rgb(120, 190, 255).gamma_multiply(0.7);
-                for i in 0..flat.len().saturating_sub(usize::from(!path.closed)) {
-                    let a = flat[i];
-                    let b = flat[(i + 1) % flat.len()];
-                    p.line_segment(
-                        [self.to_screen(view, a.0, a.1), self.to_screen(view, b.0, b.1)],
-                        EStroke::new(1.0, col),
-                    );
+                outline_path(&p, path, |x, y| self.to_screen(view, x, y), EStroke::new(1.0, col));
+                let handles = shown.contains(&pi);
+                for n in &path.nodes {
+                    let s = self.to_screen(view, n.p[0], n.p[1]);
+                    // A picked shape shows every curve handle it has, so a
+                    // curve can be bent without hunting for the node first.
+                    if handles && n.kind == NodeKind::Curve {
+                        for h in [n.h_in, n.h_out] {
+                            if h == [0.0, 0.0] {
+                                continue;
+                            }
+                            let hs = self.to_screen(view, n.p[0] + h[0], n.p[1] + h[1]);
+                            p.line_segment([s, hs], EStroke::new(1.0, Color32::from_white_alpha(140)));
+                            p.circle(hs, 3.0, Color32::WHITE, EStroke::new(1.0, Color32::BLACK));
+                        }
+                    }
                 }
                 for (ni, n) in path.nodes.iter().enumerate() {
                     let s = self.to_screen(view, n.p[0], n.p[1]);
-                    let selected = sel == Some((pi, ni));
-                    let fill = if n.kind == NodeKind::Curve {
+                    let picked = self.sel_nodes.contains(&(pi, ni)) || self.sel_node == Some((pi, ni));
+                    let fill = if picked {
+                        Color32::WHITE
+                    } else if n.kind == NodeKind::Curve {
                         Color32::from_rgb(120, 210, 255)
                     } else {
                         Color32::from_rgb(255, 210, 120)
@@ -2939,19 +3727,41 @@ impl ImageEditState {
                         p.circle(s, 4.0, fill, EStroke::new(1.0, Color32::BLACK));
                     } else {
                         p.rect_filled(ERect::from_center_size(s, Vec2::splat(7.0)), 1.0, fill);
+                        p.rect_stroke(ERect::from_center_size(s, Vec2::splat(7.0)), 1.0, EStroke::new(1.0, Color32::BLACK), egui::StrokeKind::Outside);
                     }
-                    if selected {
-                        p.circle_stroke(s, 7.0, EStroke::new(1.5, Color32::WHITE));
-                        if n.kind == NodeKind::Curve {
-                            for h in [n.h_in, n.h_out] {
-                                let hs = self.to_screen(view, n.p[0] + h[0], n.p[1] + h[1]);
-                                p.line_segment([s, hs], EStroke::new(1.0, Color32::from_white_alpha(140)));
-                                p.circle_filled(hs, 3.0, Color32::WHITE);
-                            }
-                        }
+                    if picked {
+                        p.circle_stroke(s, 7.0, EStroke::new(1.5, Color32::from_rgb(80, 160, 255)));
                     }
                 }
             }
+        }
+        // --- the select tool: what is picked, and its box ---
+        if self.tool == ImgTool::Select {
+            let sel = self.selected_shapes();
+            let col = Color32::from_rgb(80, 160, 255);
+            if let Some(paths) = self.active_paths() {
+                for &i in &sel {
+                    outline_path(&p, &paths[i], |x, y| self.to_screen(view, x, y), EStroke::new(1.0, col));
+                }
+            }
+            if self.xform.is_none()
+                && !sel.is_empty()
+                && let Some(c) = self.select_corners()
+            {
+                draw_handle_box(&p, &c, rotate_handle_of(&c, self.zoom), |x, y| self.to_screen(view, x, y));
+            }
+        }
+        if let (Some(Drag::Marquee { from }), Some(cur)) = (&self.drag, self.cursor) {
+            let r = ERect::from_two_pos(self.to_screen(view, from.0, from.1), self.to_screen(view, cur.0, cur.1));
+            let col = Color32::from_rgb(80, 160, 255);
+            p.rect_filled(r, 0.0, col.gamma_multiply(0.12));
+            p.rect_stroke(r, 0.0, EStroke::new(1.0, col), egui::StrokeKind::Inside);
+        }
+        // A vector brush stroke, as it goes.
+        if matches!(self.drag, Some(Drag::VectorBrush)) && self.lasso.len() > 1 {
+            let c = self.color;
+            let pts: Vec<Pos2> = self.lasso.iter().map(|&(x, y)| self.to_screen(view, x, y)).collect();
+            p.add(egui::Shape::line(pts, EStroke::new((self.brush.radius * 2.0 * self.zoom).max(1.0), Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]))));
         }
         // The pen's in-progress path.
         if let Some(pen) = &self.pen {
@@ -2981,27 +3791,7 @@ impl ImageEditState {
 
         // --- free transform box ---
         if let Some(corners) = self.xform_corners() {
-            let col = Color32::from_rgb(120, 190, 255);
-            let pts: Vec<Pos2> =
-                corners.iter().map(|c| self.to_screen(view, c.0, c.1)).collect();
-            for i in 0..4 {
-                p.line_segment([pts[i], pts[(i + 1) % 4]], EStroke::new(1.5, col));
-            }
-            for q in &pts {
-                p.rect_filled(ERect::from_center_size(*q, Vec2::splat(8.0)), 1.0, col);
-                p.rect_stroke(
-                    ERect::from_center_size(*q, Vec2::splat(8.0)),
-                    1.0,
-                    EStroke::new(1.0, Color32::BLACK),
-                    egui::StrokeKind::Inside,
-                );
-            }
-            if let Some(r) = self.xform_rotate_handle() {
-                let rs = self.to_screen(view, r.0, r.1);
-                let mid = Pos2::new((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
-                p.line_segment([mid, rs], EStroke::new(1.0, col));
-                p.circle(rs, 5.0, col, EStroke::new(1.0, Color32::BLACK));
-            }
+            draw_handle_box(&p, &corners, rotate_handle_of(&corners, self.zoom), |x, y| self.to_screen(view, x, y));
         }
 
         // --- text block ---
@@ -3289,7 +4079,7 @@ pub(crate) fn image_key(
         K::KeyM => Some(if shift { ImgTool::SelectEllipse } else { ImgTool::SelectRect }),
         K::KeyQ => Some(ImgTool::Lasso),
         K::KeyW => Some(ImgTool::Wand),
-        K::KeyV => Some(ImgTool::Move),
+        K::KeyV => Some(if shift { ImgTool::Move } else { ImgTool::Select }),
         K::KeyI => Some(ImgTool::Eyedropper),
         K::KeyA => Some(ImgTool::Reshape),
         K::KeyP => Some(ImgTool::Pen),
@@ -3328,8 +4118,12 @@ pub(crate) fn image_key(
             st.step_brush_size(true);
             true
         }
+        // Delete takes what is picked: nodes with the reshape tool, shapes
+        // with the select tool, else the pixels of the selection.
         K::Delete | K::Backspace => {
-            st.delete_selection();
+            if !(st.tool == ImgTool::Reshape && st.delete_nodes()) && !st.delete_shapes() {
+                st.delete_selection();
+            }
             true
         }
         // Nudge: the floating transform if one is up, else the active layer.
@@ -3362,6 +4156,36 @@ pub(crate) fn image_key(
             } else if st.text.is_some() {
                 st.commit_text();
             }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The Image tab's Ctrl chords that act on shapes. True when the chord was
+/// taken; false hands it on to the tab's pixel meaning (copy pixels, clear
+/// the selection, …). Shift is held for the second meaning of a chord.
+pub(crate) fn image_ctrl_key(st: &mut ImageEditState, code: winit::keyboard::KeyCode, shift: bool) -> bool {
+    use winit::keyboard::KeyCode as K;
+    if st.text.is_some() {
+        return false;
+    }
+    let picked = !st.selected_shapes().is_empty();
+    match code {
+        K::KeyC if picked => st.copy_shapes(false),
+        K::KeyX if picked => st.copy_shapes(true),
+        // The newer of the two clipboards: shapes, if shapes were copied last.
+        K::KeyV if st.clip_shapes && st.shape_clip.is_some() => st.paste_shapes(),
+        K::KeyD if picked => st.duplicate_shapes(),
+        K::KeyG if picked => st.group_shapes(shift),
+        // Ctrl+] / Ctrl+[ restack one place; with Shift, to the front or back.
+        K::BracketRight if picked => st.arrange_shapes(if shift { Arrange::Front } else { Arrange::Forward }),
+        K::BracketLeft if picked => st.arrange_shapes(if shift { Arrange::Back } else { Arrange::Backward }),
+        // Select all, with the select tool on a layer of shapes.
+        K::KeyA if st.tool == ImgTool::Select && st.active_paths().is_some() => {
+            let n = st.active_paths().map_or(0, |p| p.len());
+            let layer = st.doc.as_ref().map_or(0, |d| d.active);
+            st.set_shape_selection(layer, (0..n).collect());
             true
         }
         _ => false,
@@ -3415,6 +4239,56 @@ fn sample_bilinear(buf: &[u8], w: u32, h: u32, x: f32, y: f32) -> [u8; 4] {
 }
 
 /// Is the point inside the (possibly rotated, possibly mirrored) quad?
+/// A shape's outline, drawn over the canvas.
+fn outline_path(p: &egui::Painter, path: &VPath, to_screen: impl Fn(f32, f32) -> Pos2, stroke: EStroke) {
+    for ring in path.rings().iter().enumerate().map(|(i, r)| (i > 0 || path.closed, r)) {
+        let (closed, pts) = ring;
+        let mut screen: Vec<Pos2> = pts.iter().map(|&(x, y)| to_screen(x, y)).collect();
+        if closed && let Some(f) = screen.first().copied() {
+            screen.push(f);
+        }
+        if screen.len() > 1 {
+            p.add(egui::Shape::line(screen, stroke));
+        }
+    }
+}
+
+/// A transform box: the outline, a square handle on each corner, and the
+/// round rotate handle on its stalk.
+fn draw_handle_box(p: &egui::Painter, corners: &[(f32, f32); 4], rotate: (f32, f32), to_screen: impl Fn(f32, f32) -> Pos2) {
+    let col = Color32::from_rgb(120, 190, 255);
+    let pts: Vec<Pos2> = corners.iter().map(|c| to_screen(c.0, c.1)).collect();
+    for i in 0..4 {
+        p.line_segment([pts[i], pts[(i + 1) % 4]], EStroke::new(1.5, col));
+    }
+    for q in &pts {
+        p.rect_filled(ERect::from_center_size(*q, Vec2::splat(8.0)), 1.0, col);
+        p.rect_stroke(ERect::from_center_size(*q, Vec2::splat(8.0)), 1.0, EStroke::new(1.0, Color32::BLACK), egui::StrokeKind::Inside);
+    }
+    let rs = to_screen(rotate.0, rotate.1);
+    let mid = Pos2::new((pts[0].x + pts[1].x) * 0.5, (pts[0].y + pts[1].y) * 0.5);
+    p.line_segment([mid, rs], EStroke::new(1.0, col));
+    p.circle(rs, 5.0, col, EStroke::new(1.0, Color32::BLACK));
+}
+
+/// Where a box's rotate handle sits: above the middle of its top edge, a
+/// fixed distance on screen whatever the zoom.
+fn rotate_handle_of(c: &[(f32, f32); 4], zoom: f32) -> (f32, f32) {
+    let mid = ((c[0].0 + c[1].0) * 0.5, (c[0].1 + c[1].1) * 0.5);
+    let bot = ((c[3].0 + c[2].0) * 0.5, (c[3].1 + c[2].1) * 0.5);
+    let (dx, dy) = (mid.0 - bot.0, mid.1 - bot.1);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    let reach = (22.0 / zoom.max(0.05)).max(4.0);
+    (mid.0 + dx / len * reach, mid.1 + dy / len * reach)
+}
+
+/// A float box as the whole-pixel rect round it, at least a pixel each way.
+fn box_rect(b: Option<(f32, f32, f32, f32)>) -> Option<Rect> {
+    let (x0, y0, x1, y1) = b?;
+    let (rx, ry) = (x0.floor() as i32, y0.floor() as i32);
+    Some(Rect::new(rx, ry, (x1.ceil() as i32 - rx).max(1) as u32, (y1.ceil() as i32 - ry).max(1) as u32))
+}
+
 fn point_in_quad(p: (f32, f32), q: &[(f32, f32); 4]) -> bool {
     // Two triangles, barycentric sign test — robust to any winding.
     let tri = |a: (f32, f32), b: (f32, f32), c: (f32, f32)| {

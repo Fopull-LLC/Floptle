@@ -198,6 +198,15 @@ pub(crate) fn draw_tool_icon(p: &Painter, r: Rect, tool: ImgTool, col: Color32) 
             shade((0.22, 0.38), (0.36, 0.22), (0.48, 0.32), (0.34, 0.48), 0.6);
             tri((0.3, 0.44), (0.46, 0.3), (0.88, 0.88));
         }
+        // Select: the arrow pointer, Scratch's and every vector editor's.
+        ImgTool::Select => {
+            p.add(egui::Shape::convex_polygon(
+                vec![u(0.24, 0.08), u(0.24, 0.80), u(0.42, 0.64), u(0.74, 0.62)],
+                col,
+                Stroke::NONE,
+            ));
+            quad((0.40, 0.60), (0.50, 0.56), (0.66, 0.90), (0.56, 0.94));
+        }
         // Reshape: a curve with grabbable nodes.
         ImgTool::Reshape => {
             let pts: Vec<Pos2> = (0..=12)

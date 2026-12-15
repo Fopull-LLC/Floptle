@@ -249,7 +249,7 @@ impl EditorTabViewer<'_> {
             if terrain_brush.tex_slot < 0 {
                 ui.horizontal(|ui| {
                     ui.label("color");
-                    ui.color_edit_button_rgb(&mut terrain_brush.color);
+                    crate::eyedropper::rgb(ui, &mut terrain_brush.color);
                     if !materials.is_empty() {
                         ui.menu_button("from material", |ui| {
                             for (name, doc) in materials {

@@ -277,8 +277,7 @@ impl EditorTabViewer<'_> {
             ui.toggle_value(&mut self.ui_design.outline_panel, "☰")
                 .on_hover_text("the element outline panel");
             let mut bg = self.ui_design.backdrop;
-            if ui
-                .color_edit_button_rgb(&mut bg)
+            if crate::eyedropper::rgb(ui, &mut bg)
                 .on_hover_text("what's behind the layer — design against your game's actual background")
                 .changed()
             {

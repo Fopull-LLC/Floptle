@@ -184,7 +184,7 @@ impl EditorTabViewer<'_> {
         if !matches!(brush.mode, PaintMode::Smooth | PaintMode::Erase) {
             ui.horizontal(|ui| {
                 ui.label("color");
-                ui.color_edit_button_rgb(&mut brush.color);
+                crate::eyedropper::rgb(ui, &mut brush.color);
                 if ui.button("⬜").on_hover_text("white — the identity (erases paint)").clicked() {
                     brush.color = [1.0, 1.0, 1.0];
                 }

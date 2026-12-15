@@ -27,6 +27,8 @@ pub mod filter;
 pub mod io;
 pub mod palette;
 pub mod select;
+pub mod shape_cache;
+pub mod shapes;
 pub mod sheet;
 pub mod svg;
 pub mod tiles;

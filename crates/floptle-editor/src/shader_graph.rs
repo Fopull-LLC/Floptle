@@ -2086,7 +2086,7 @@ impl EditorTabViewer<'_> {
                 ui.add(egui::Label::new(egui::RichText::new("=").small()).selectable(false));
                 if uni.is_color {
                     let mut c = uni.default;
-                    if ui.color_edit_button_rgba_unmultiplied(&mut c).changed() {
+                    if crate::eyedropper::rgba_unmultiplied(ui, &mut c).changed() {
                         acts.push(Act::Live(Box::new(move |ir| {
                             ir.uniforms.get_mut(u).ok_or("stale uniform")?.default = c;
                             Ok(())
@@ -2168,7 +2168,7 @@ impl EditorTabViewer<'_> {
             }
             InlineVal::Color(c) => {
                 let mut c = *c;
-                if ui.color_edit_button_rgba_unmultiplied(&mut c).changed() {
+                if crate::eyedropper::rgba_unmultiplied(ui, &mut c).changed() {
                     acts.push(Act::Live(Box::new(move |ir| {
                         graph::set_inline(ir, site, &InlineVal::Color(c))
                     })));

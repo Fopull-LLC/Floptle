@@ -39,7 +39,7 @@ fn pair32(ui: &mut egui::Ui, label: &str, v: &mut [f32; 2], hover: &str) -> bool
 fn colour(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], hover: &str) -> bool {
     ui.horizontal_wrapped(|ui| {
         ui.label(label);
-        ui.color_edit_button_rgb(v).on_hover_text(hover).changed()
+        crate::eyedropper::rgb(ui, v).on_hover_text(hover).changed()
     })
     .inner
 }

@@ -493,7 +493,7 @@ fn bind_entry<'scope, 'env: 'scope>(
         scope.create_function(move |lua, (r, g, b): (f64, f64, f64)| {
             let out = with(slot, |ui| {
                 let mut c = [r as f32, g as f32, b as f32];
-                ui.color_edit_button_rgb(&mut c);
+                crate::eyedropper::rgb(ui, &mut c);
                 c
             })?;
             let t = lua.create_table()?;

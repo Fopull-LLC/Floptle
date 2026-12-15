@@ -163,9 +163,11 @@ untouched).
 | `B` | Pencil ⇄ Brush (toggles) | | `M` | Select box (`Shift+M` ellipse) |
 | `E` | Eraser | | `Q` | Lasso |
 | `G` | Fill (`Shift+G` gradient) | | `W` | Magic wand |
-| `L` | Line | | `V` | Move layer |
+| `L` | Line | | `V` | Select shapes (`Shift+V` move layer) |
 | `U` | Rectangle (`Shift+U` ellipse) | | `I` | Eyedropper |
 | `A` | Reshape (vector) | | `P` | Pen (vector) |
+| `Ctrl+D` | Duplicate the picked shapes | | `Ctrl+G` / `Ctrl+Shift+G` | Group / ungroup |
+| `Ctrl+]` / `Ctrl+[` | Forward / backward (`Shift` = to front / back) | | `Esc` | Put the eyedropper down |
 | `T` | Text | | `Ctrl+T` | Free transform |
 | `X` | Swap colours | | `[` `]` | Brush size |
 | `Delete` | Erase the selection | | `Ctrl+Z` / `Ctrl+Y` | Undo / redo |
@@ -307,6 +309,59 @@ than pen-tool handle etiquette:
 Vectors stay vectors in the file and rasterize at composite and export, so a logo
 re-exports crisply at any size.
 
+### Picking and arranging shapes
+
+**Select (`V`)** is Scratch's arrow. Click any shape on the canvas to pick it,
+whatever layer it is on: the layer it lives on becomes the active one, so there
+is no hunting through the layer list. Then:
+
+- **Drag** it to move it. A **corner** scales it about its middle (`Shift` keeps its proportions)
+  and the **knob above** the box turns it (`Shift` = 15° steps). Each drag is one
+  undo step.
+- **Shift-click** adds a shape to the pick or takes it out; **drag a box** from
+  empty canvas to pick everything it touches. `Ctrl+A` picks every shape on the
+  layer.
+- `Delete` removes the picked shapes; `Ctrl+C` / `X` / `V` copy, cut and paste
+  them (a paste lands a little down and to the right, picked, ready to drag);
+  `Ctrl+D` duplicates. The arrow keys nudge them.
+- **Group** (`Ctrl+G`) makes shapes pick and move as one; **Ungroup**
+  (`Ctrl+Shift+G`) takes them apart. Groups are saved in the `.flimg`.
+
+The bar above a vector canvas holds the rest:
+
+- **Fill** and **Outline** swatches. Each opens hue, saturation and brightness
+  sliders, and each has an eyedropper beside it. The fill also offers **none,
+  horizontal, vertical and radial** gradients with a second colour and a swap
+  button. The outline has a width (0 takes the outline off).
+  The swatches apply to the picked shapes at once, and to every shape you draw
+  next. Picking a shape shows its colours in them.
+- **Forward**, **Backward**, **To front** and **To back** move the picked shapes
+  through the stacking order; **Flip H** and **Flip V** mirror them in place.
+
+**The Fill bucket (`G`) works on shapes**, in a vector drawing or an opened
+`.svg` alike: click a shape and it takes the fill colour (or gradient). Clicked on
+an open line it colours the line instead. On a pixel layer it floods pixels as
+before.
+
+**Brush and Pencil on a vector layer draw shapes.** A freehand stroke becomes
+one smooth filled shape of a few curve nodes, as wide as the brush, that you can
+reshape, recolour and move like any other. `Ctrl+Z` takes the whole stroke back.
+
+**Reshape (`A`)** shows every node and handle of the picked path all the time.
+`Shift`-click picks several nodes, or drag a box over them; dragging one drags
+them all, and `Delete` removes them (a shape keeps at least two).
+
+### The eyedropper button
+
+Every colour picker in the editor (the Image tab's swatches, the Inspector, the
+terrain, cloud, VFX and UI panels) has an eyedropper button beside it. Click it,
+then click **anywhere in the editor window**: the canvas, the Scene view, a
+thumbnail, a panel. The colour under the cursor goes into the picker that asked.
+A magnifier follows the cursor while it is armed; `Esc` or a right click puts it
+down without picking. It reads the picture that is on screen, so it costs
+nothing until you arm it. (Right-dragging on the Image canvas still picks the
+document's own colour, as before.)
+
 ### Vector drawings and SVG
 
 A document whose way of working is **Vector** is a vector drawing, and it
@@ -325,6 +380,8 @@ behaves like one:
   come in; masks, filters, pattern fills, embedded pictures and text do not (the
   Console lists what was left out, and saving writes the SVG without them, so
   convert text to outlines before you open it).
+- **Editing stays fast on big drawings.** Each shape keeps its own rendered tile,
+  so moving one redraws only that shape and the area it left, not the drawing.
 - **Free transform (`T`)** on a vector layer moves, scales and rotates the
   selected shape (or all of them) as shapes: they stay sharp and keep their
   nodes. The arrow keys nudge the selected shape.

@@ -368,6 +368,12 @@ impl Editor {
             self.ui_new_terrain_prompt(ui, &mut out);
             self.ui_open_scene_prompt(ui, &mut out);
             self.ui_who_has_the_pointer(ui, player_mode, playing);
+            // The theme editor's pickers get the eyedropper too.
+            floptle_theme::ui::set_color_button(|ui, c| {
+                crate::eyedropper::srgba(ui, c, egui::color_picker::Alpha::BlendOrAdditive)
+            });
+            // Last, so the eyedropper's shield sits over every panel.
+            crate::eyedropper::overlay(ui.ctx());
         });
         let (Some(gpu), Some(raster), Some(raymarch), Some(retro), Some(post), Some(egui)) = (
             self.gpu.as_mut(),
@@ -2127,7 +2133,7 @@ impl Editor {
                         egui::Color32::from_rgb(self.play_tint[0], self.play_tint[1], self.play_tint[2]);
                     ui.horizontal(|ui| {
                         ui.label("tint amount");
-                        if ui.color_edit_button_srgba(&mut col).changed() {
+                        if crate::eyedropper::srgba(ui, &mut col, egui::color_picker::Alpha::BlendOrAdditive).changed() {
                             self.play_tint = [col.r(), col.g(), col.b()];
                             tint_changed = true;
                         }
@@ -2262,7 +2268,7 @@ impl Editor {
                 changed |= ui.add(egui::Slider::new(&mut self.grid.alpha, 0.0..=1.0).text("opacity")).changed();
                 ui.horizontal(|ui| {
                     ui.label("color");
-                    changed |= ui.color_edit_button_rgb(&mut self.grid.color).changed();
+                    changed |= crate::eyedropper::rgb(ui, &mut self.grid.color).changed();
                 });
                 if ui.small_button("Reset to defaults").clicked() {
                     self.grid = GridConfig::default();
@@ -2979,7 +2985,7 @@ impl Editor {
                     ));
                     ui.horizontal(|ui| {
                         ui.label("color");
-                        ui.color_edit_button_rgb(&mut cfg.color);
+                        crate::eyedropper::rgb(ui, &mut cfg.color);
                     });
                     ui.label("texture (optional — paints the whole slab)");
                     let mut tex_list = Vec::new();

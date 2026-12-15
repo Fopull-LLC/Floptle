@@ -283,7 +283,7 @@ pub(crate) fn shader_uniform_rows(
         let mut v = params.get(&u.name).copied().unwrap_or(u.default);
         let mut ch = false;
         if u.is_color {
-            ch |= ui.color_edit_button_rgba_unmultiplied(&mut v).changed();
+            ch |= crate::eyedropper::rgba_unmultiplied(ui, &mut v).changed();
         } else {
             match u.ty {
                 floptle_shader::Ty::Float => {
@@ -573,7 +573,7 @@ fn str_param_row(
         if pm.is_some_and(|m| m.color) {
             // `#rrggbb` in the script, a swatch in the Inspector.
             let mut rgb = hex_rgb(v);
-            if ui.color_edit_button_srgb(&mut rgb).changed() {
+            if crate::eyedropper::srgb(ui, &mut rgb).changed() {
                 *v = format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
                 changed = true;
             }
@@ -788,7 +788,7 @@ fn mat_base_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut Ma
 
     crate::responsive::grid(ui, "mat_top", |ui| {
         ui.label("base color");
-        r.changed |= ui.color_edit_button_rgb(&mut m.color).changed();
+        r.changed |= crate::eyedropper::rgb(ui, &mut m.color).changed();
         ui.end_row();
         ui.label("texture");
         let cur = m
@@ -855,7 +855,7 @@ fn mat_base_ui(ui: &mut egui::Ui, ctx: &mut MatCtx, m: &mut Material, r: &mut Ma
         ui.end_row();
         ui.label("emissive");
         ui.horizontal_wrapped(|ui| {
-            r.changed |= ui.color_edit_button_rgb(&mut m.emissive).changed();
+            r.changed |= crate::eyedropper::rgb(ui, &mut m.emissive).changed();
             r.changed |= ui
                 .add(egui::DragValue::new(&mut m.emissive_strength).speed(0.02).range(0.0..=20.0).prefix("×"))
                 .on_hover_text("emissive strength")
@@ -1433,7 +1433,7 @@ fn mat_classic_ui(ui: &mut egui::Ui, m: &mut Material, r: &mut MatEditResult) {
         crate::responsive::grid(ui, "mat_lit", |ui| {
             ui.label("specular");
             ui.horizontal_wrapped(|ui| {
-                r.changed |= ui.color_edit_button_rgb(&mut m.specular).changed();
+                r.changed |= crate::eyedropper::rgb(ui, &mut m.specular).changed();
                 r.changed |= ui
                     .add(egui::DragValue::new(&mut m.specular_strength).speed(0.02).range(0.0..=8.0).prefix("×"))
                     .on_hover_text("specular strength")
@@ -1455,7 +1455,7 @@ fn mat_rim_ui(ui: &mut egui::Ui, m: &mut Material, r: &mut MatEditResult) {
         crate::responsive::grid(ui, "mat_common", |ui| {
             ui.label("rim");
             ui.horizontal_wrapped(|ui| {
-                r.changed |= ui.color_edit_button_rgb(&mut m.rim).changed();
+                r.changed |= crate::eyedropper::rgb(ui, &mut m.rim).changed();
                 r.changed |= ui
                     .add(egui::DragValue::new(&mut m.rim_strength).speed(0.02).range(0.0..=8.0).prefix("×"))
                     .on_hover_text("rim / fresnel strength")
@@ -2266,7 +2266,7 @@ fn camera_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
                 changed = true;
             }
             if let Some(c) = draws.clear.as_mut().filter(|c| **c != [0.0; 4]) {
-                changed |= ui.color_edit_button_rgba_unmultiplied(c).changed();
+                changed |= crate::eyedropper::rgba_unmultiplied(ui, c).changed();
             }
             if changed {
                 ctx.cmd.inspector_changed = true;
@@ -2320,7 +2320,7 @@ fn point_light_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.label("color");
-        cmd.inspector_changed |= ui.color_edit_button_rgb(color).changed();
+        cmd.inspector_changed |= crate::eyedropper::rgb(ui, color).changed();
     });
     cmd.inspector_changed |=
         crate::responsive::slider(ui, egui::Slider::new(intensity, 0.0..=20.0), "intensity").changed();
@@ -2547,7 +2547,7 @@ fn water_volume_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
     ui.horizontal_wrapped(|ui| {
         ui.label("underwater tint");
         cmd.inspector_changed |=
-            ui.color_edit_button_rgb(tint).changed();
+            crate::eyedropper::rgb(ui, tint).changed();
     });
     cmd.inspector_changed |= crate::responsive::slider(ui, egui::Slider::new(visibility, 1.0..=500.0)
                 .logarithmic(true),
@@ -2730,7 +2730,7 @@ fn skybox_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
     if !textured {
         ui.horizontal_wrapped(|ui| {
             ui.label("color");
-            cmd.inspector_changed |= ui.color_edit_button_rgb(color).changed();
+            cmd.inspector_changed |= crate::eyedropper::rgb(ui, color).changed();
         });
     } else {
         let tree = ctx.asset_tree;
@@ -2758,7 +2758,7 @@ fn skybox_type_ui(ui: &mut egui::Ui, ctx: &mut TypeCtx, m: &mut Matter) {
         ui.small("an equirectangular (2:1) image, wrapped seamlessly around the sky.");
         ui.horizontal_wrapped(|ui| {
             ui.label("tint");
-            cmd.inspector_changed |= ui.color_edit_button_rgb(tint).changed();
+            cmd.inspector_changed |= crate::eyedropper::rgb(ui, tint).changed();
         });
     }
     cmd.inspector_changed |= crate::responsive::slider(ui, egui::Slider::new(size, 10.0..=5000.0).logarithmic(true), "size (radius)")
@@ -5023,9 +5023,9 @@ impl EditorTabViewer<'_> {
             }
             ui.horizontal_wrapped(|ui| {
                 ui.label("light");
-                cmd.inspector_changed |= ui.color_edit_button_rgb(&mut l.color).changed();
+                cmd.inspector_changed |= crate::eyedropper::rgb(ui, &mut l.color).changed();
                 ui.label("ambient");
-                cmd.inspector_changed |= ui.color_edit_button_rgb(&mut l.ambient).changed();
+                cmd.inspector_changed |= crate::eyedropper::rgb(ui, &mut l.ambient).changed();
             });
             // The 2D half, next to its 3D twin so the pair is obvious.
             // Without a row here the only way to find out that a flat
@@ -5034,7 +5034,7 @@ impl EditorTabViewer<'_> {
             ui.horizontal_wrapped(|ui| {
                 ui.label("2D base light");
                 cmd.inspector_changed |=
-                    ui.color_edit_button_rgb(&mut l.ambient_2d).changed();
+                    crate::eyedropper::rgb(ui, &mut l.ambient_2d).changed();
                 ui.small(if l.ambient_2d == [1.0, 1.0, 1.0] {
                     "full — 2D lights only add"
                 } else {
@@ -5130,8 +5130,7 @@ impl EditorTabViewer<'_> {
                     .changed();
                 ui.horizontal_wrapped(|ui| {
                     ui.label("tint");
-                    cmd.inspector_changed |= ui
-                        .color_edit_button_rgb(&mut l.shadow_tint)
+                    cmd.inspector_changed |= crate::eyedropper::rgb(ui, &mut l.shadow_tint)
                         .on_hover_text("shadows darken toward this color — black is neutral; try purple dusk or sepia")
                         .changed();
                     ui.label("quantize");
@@ -5367,8 +5366,7 @@ impl EditorTabViewer<'_> {
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("color");
-                    cmd.inspector_changed |= ui
-                        .color_edit_button_rgb(&mut l.fog_color)
+                    cmd.inspector_changed |= crate::eyedropper::rgb(ui, &mut l.fog_color)
                         .on_hover_text("match the horizon / background so no seam shows at the skybox")
                         .changed();
                 });
@@ -5997,7 +5995,7 @@ impl EditorTabViewer<'_> {
                         });
                         ui.horizontal_wrapped(|ui| {
                             ui.label("color");
-                            cmd.inspector_changed |= ui.color_edit_button_rgb(color).changed();
+                            cmd.inspector_changed |= crate::eyedropper::rgb(ui, color).changed();
                             ui.small("(base color — add a Material below for emissive, specular, …)");
                         });
                     }
@@ -6381,7 +6379,7 @@ impl EditorTabViewer<'_> {
                     // second would push sixty snapshots of the scene and
                     // need sixty undos to get back.
                     let mut set = None;
-                    if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                    if crate::eyedropper::rgba_unmultiplied(ui, &mut rgba).changed() {
                         set = Some(rgba);
                     }
                     if !cur.is_identity()
@@ -6430,7 +6428,7 @@ impl EditorTabViewer<'_> {
                              models apart in motion. Strength 0 is no rim, and \
                              leaves the node's own material's rim alone.",
                         );
-                        if ui.color_edit_button_rgba_unmultiplied(&mut rim).changed() {
+                        if crate::eyedropper::rgba_unmultiplied(ui, &mut rim).changed() {
                             next.rim = [rim[0], rim[1], rim[2]];
                             // Picking a colour for a rim nobody has
                             // turned on means turning it on: a swatch
@@ -7435,8 +7433,7 @@ impl EditorTabViewer<'_> {
                     ui.small("atmosphere (S8; height 0 = airless):");
                     ui.horizontal_wrapped(|ui| {
                         ui.label("sky color");
-                        ch |= ui
-                            .color_edit_button_rgb(&mut cb.atmo_color)
+                        ch |= crate::eyedropper::rgb(ui, &mut cb.atmo_color)
                             .on_hover_text("the sky seen from inside the atmosphere")
                             .changed();
                     });
@@ -7455,8 +7452,7 @@ impl EditorTabViewer<'_> {
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("cloud colour");
-                        ch |= ui
-                            .color_edit_button_rgb(&mut cb.cloud_color)
+                        ch |= crate::eyedropper::rgb(ui, &mut cb.cloud_color)
                             .on_hover_text("the deck's colour in full daylight (white = as it has always been)")
                             .changed();
                         ui.label("darkness");
@@ -7489,7 +7485,7 @@ impl EditorTabViewer<'_> {
                             )
                             .changed();
                         ui.label("color");
-                        ch |= ui.color_edit_button_rgb(&mut cb.star_color).changed();
+                        ch |= crate::eyedropper::rgb(ui, &mut cb.star_color).changed();
                     });
                     if ch {
                         cmd.inspector_changed = true;
@@ -9080,8 +9076,7 @@ fn camera_2d_section(
                     .add(egui::DragValue::new(&mut next.transition_seconds).speed(0.01).range(0.0..=30.0).suffix(" s"))
                     .on_hover_text("seconds the transition takes")
                     .changed();
-                changed |= ui
-                    .color_edit_button_rgba_unmultiplied(&mut next.transition_color)
+                changed |= crate::eyedropper::rgba_unmultiplied(ui, &mut next.transition_color)
                     .on_hover_text("the colour a cover or reveal fills the screen with")
                     .changed();
             });

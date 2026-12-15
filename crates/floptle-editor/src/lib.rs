@@ -155,6 +155,8 @@ mod ide;
 #[cfg(feature = "editor-ui")]
 mod layout;
 #[cfg(feature = "editor-ui")]
+mod eyedropper;
+#[cfg(feature = "editor-ui")]
 mod image_edit;
 #[cfg(feature = "editor-ui")]
 mod image_icons;
@@ -5574,7 +5576,14 @@ impl Editor {
                 // out — else Ctrl+Z respawns the World (breaking the rig you
                 // selected) and Delete removes the node you're animating.
                 let posing_bone = self.bone_selection.is_some();
-                if self.ctrl {
+                // Shapes picked in the 🖼 tab take the chords that mean
+                // something for shapes (copy, paste, duplicate, group,
+                // arrange) before the tab's pixel meanings below.
+                if self.ctrl
+                    && in_image
+                    && crate::image_edit::image_ctrl_key(&mut self.image, code, self.shift)
+                {
+                } else if self.ctrl {
                     match code {
                         KeyCode::KeyZ if posing_bone => {
                             if crate::anim_ui::clip_undo_redo(&mut self.anim_ui, false) {

@@ -17,7 +17,8 @@ use crate::effect::Effect;
 use crate::palette::Palette;
 use crate::select::Mask;
 use crate::tiles::TileGrid;
-use crate::vector::VPath;
+use crate::shape_cache::LayerRaster;
+use crate::vector::{Affine, VPath};
 use crate::{Blend, Rect};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -171,7 +172,9 @@ impl Layer {
     }
 
     /// Render this layer's own pixels for `rect` (canvas space) into a fresh
-    /// buffer. Adjustment layers render nothing.
+    /// buffer. Adjustment layers render nothing. `slot` is the layer's place
+    /// in the stack, which is how `vcache` keeps one layer's shapes apart
+    /// from another's.
     pub fn render_rect(
         &self,
         rect: Rect,
@@ -179,6 +182,7 @@ impl Layer {
         canvas: (u32, u32),
         aa: bool,
         vcache: &mut VectorCache,
+        slot: usize,
     ) -> Vec<u8> {
         let mut out = vec![0u8; rect.w as usize * rect.h as usize * 4];
         match &self.kind {
@@ -189,19 +193,23 @@ impl Layer {
                 }
             }
             LayerKind::Vector { paths } => {
-                let full = vcache.get(paths, canvas.0, canvas.1, aa);
+                let (full, off) = vcache.pixels(slot, paths, self.offset, canvas.0, canvas.1, aa);
                 // Crop the cached full-canvas render (plus the layer offset).
                 for y in 0..rect.h as i32 {
-                    for x in 0..rect.w as i32 {
-                        let sx = rect.x + x - self.offset.0;
-                        let sy = rect.y + y - self.offset.1;
-                        if sx < 0 || sy < 0 || sx >= canvas.0 as i32 || sy >= canvas.1 as i32 {
-                            continue;
-                        }
-                        let so = (sy as usize * canvas.0 as usize + sx as usize) * 4;
-                        let o = (y as usize * rect.w as usize + x as usize) * 4;
-                        out[o..o + 4].copy_from_slice(&full[so..so + 4]);
+                    let sy = rect.y + y - off.1;
+                    if sy < 0 || sy >= canvas.1 as i32 {
+                        continue;
                     }
+                    // The run of this row that lands on the cached canvas.
+                    let x0 = (off.0 - rect.x).max(0);
+                    let x1 = (canvas.0 as i32 + off.0 - rect.x).min(rect.w as i32);
+                    if x0 >= x1 {
+                        continue;
+                    }
+                    let so = (sy as usize * canvas.0 as usize + (rect.x + x0 - off.0) as usize) * 4;
+                    let o = (y as usize * rect.w as usize + x0 as usize) * 4;
+                    let n = (x1 - x0) as usize * 4;
+                    out[o..o + n].copy_from_slice(&full[so..so + n]);
                 }
             }
             LayerKind::Adjust(_) => {}
@@ -214,36 +222,190 @@ impl Layer {
 /// size it was rendered for, and the pixels.
 type VectorEntry = (Vec<VPath>, bool, u32, u32, std::sync::Arc<Vec<u8>>);
 
-/// Full-canvas renders of vector layers, keyed by the paths themselves.
+/// Renders of vector layers, kept between composites.
 ///
-/// Comparing the path list (a handful of nodes) is cheaper than re-rasterizing
-/// and — unlike a revision counter — cannot go stale when some new edit path
-/// forgets to bump it.
+/// Two ways of keeping them. The default keeps whole-canvas renders keyed by
+/// the paths themselves: right for a one-off composite (an export, a
+/// thumbnail). [`VectorCache::incremental`] keeps every shape of every layer
+/// as a tile of its own ([`LayerRaster`]), so an edit redraws the shapes it
+/// touched and nothing else: what the canvas wants while you work.
+///
+/// Either way, an entry is matched by comparing the shapes rather than by a
+/// revision counter, which cannot go stale when some new edit path forgets to
+/// bump it.
 #[derive(Default)]
 pub struct VectorCache {
     entries: Vec<VectorEntry>,
+    /// One per layer slot, when incremental.
+    layers: Option<Vec<LayerRaster>>,
+    /// Canvas → target, when the target is a view of the canvas rather than
+    /// the canvas itself (see [`ViewRender`]). Layer offsets are drawn into
+    /// the shapes then, instead of being cropped out afterwards.
+    view: Option<Affine>,
 }
 
 impl VectorCache {
-    pub fn get(&mut self, paths: &[VPath], w: u32, h: u32, aa: bool) -> std::sync::Arc<Vec<u8>> {
-        if let Some((_, _, _, _, buf)) = self
-            .entries
-            .iter()
-            .find(|(p, a, cw, ch, _)| p == paths && *a == aa && *cw == w && *ch == h)
-        {
-            return buf.clone();
+    /// A cache that keeps each shape's pixels and redraws only what changed.
+    pub fn incremental() -> Self {
+        VectorCache { layers: Some(Vec::new()), ..Default::default() }
+    }
+
+    /// The full-target pixels of the vector layer at `slot`, and the offset
+    /// still to apply when cropping them (the layer's own offset, or none
+    /// when it is already drawn in).
+    pub fn pixels(
+        &mut self,
+        slot: usize,
+        paths: &[VPath],
+        offset: (i32, i32),
+        w: u32,
+        h: u32,
+        aa: bool,
+    ) -> (&[u8], (i32, i32)) {
+        if let Some(layers) = self.layers.as_mut() {
+            if layers.len() <= slot {
+                layers.resize_with(slot + 1, LayerRaster::default);
+            }
+            let (m, off) = match self.view {
+                Some(v) => (v.then_after(&Affine::translate(offset.0 as f32, offset.1 as f32)), (0, 0)),
+                None => (Affine::IDENTITY, offset),
+            };
+            layers[slot].update(paths, m, w, h, aa);
+            return (layers[slot].pixels(), off);
         }
-        let buf = std::sync::Arc::new(crate::vector::render(paths, w, h, aa));
-        self.entries.push((paths.to_vec(), aa, w, h, buf.clone()));
-        // A handful of vector layers is the realistic case; keep the newest few.
-        if self.entries.len() > 8 {
-            self.entries.remove(0);
+        let i = match self.entries.iter().position(|(p, a, cw, ch, _)| p == paths && *a == aa && *cw == w && *ch == h) {
+            Some(i) => i,
+            None => {
+                let buf = std::sync::Arc::new(crate::vector::render(paths, w, h, aa));
+                self.entries.push((paths.to_vec(), aa, w, h, buf));
+                // A handful of vector layers is the realistic case; keep the newest few.
+                if self.entries.len() > 8 {
+                    self.entries.remove(0);
+                }
+                self.entries.len() - 1
+            }
+        };
+        (&self.entries[i].4[..], offset)
+    }
+
+    /// Bring every visible vector layer of `img` up to date and say which
+    /// part of the target changed: the rect to composite again. Only an
+    /// incremental cache can tell; the default says everything.
+    pub fn refresh(&mut self, img: &Image, w: u32, h: u32) -> Rect {
+        if self.layers.is_none() {
+            return Rect::size(w, h);
         }
-        buf
+        let aa = img.mode.antialias();
+        let view = self.view;
+        let layers = self.layers.as_mut().expect("incremental");
+        if layers.len() < img.layers.len() {
+            layers.resize_with(img.layers.len(), LayerRaster::default);
+        }
+        layers.truncate(img.layers.len());
+        let mut dirty = Rect::EMPTY;
+        for (slot, l) in img.layers.iter().enumerate() {
+            let LayerKind::Vector { paths } = &l.kind else { continue };
+            if !l.visible {
+                continue;
+            }
+            let (m, off) = match view {
+                Some(v) => (v.then_after(&Affine::translate(l.offset.0 as f32, l.offset.1 as f32)), (0, 0)),
+                None => (Affine::IDENTITY, l.offset),
+            };
+            let d = layers[slot].update(paths, m, w, h, aa);
+            if !d.is_empty() {
+                dirty = dirty.union(Rect::new(d.x + off.0, d.y + off.1, d.w, d.h));
+            }
+        }
+        // A layer's effects reach past its own pixels.
+        let margin = img.layers.iter().map(|l| l.effect_margin()).max().unwrap_or(0) as i32;
+        dirty.expand(margin)
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        if let Some(l) = self.layers.as_mut() {
+            l.clear();
+        }
+    }
+}
+
+/// What a layer looks like in the stack apart from its contents: when any of
+/// it changes, a view of the document is drawn again from scratch.
+#[derive(Clone, PartialEq)]
+struct LayerLook {
+    visible: bool,
+    opacity: f32,
+    blend: Blend,
+    clip_below: bool,
+    effects: Vec<Effect>,
+    offset: (i32, i32),
+    vector: bool,
+}
+
+/// A region of the document drawn at a size of its own: what the canvas shows
+/// of a vector document zoomed in, every shape drawn again at the screen's
+/// resolution. Kept between frames, so after an edit only the shapes that
+/// changed are drawn and only the pixels they cross are composited.
+///
+/// A document with a visible pixel layer, a layer mask or an adjustment that
+/// needs the whole canvas is drawn whole every time, through
+/// [`Image::view_of`]; those are rare in vector work, and each would need a
+/// resampled copy of its own kept in step.
+#[derive(Default)]
+pub struct ViewRender {
+    cache: VectorCache,
+    key: Option<(Rect, u32, u32)>,
+    looks: Vec<LayerLook>,
+    buf: Vec<u8>,
+}
+
+impl ViewRender {
+    /// The view's pixels (straight RGBA, `w`×`h`) and the part of them that
+    /// changed since the last call.
+    pub fn render(&mut self, img: &Image, frame: usize, region: Rect, w: u32, h: u32) -> (&[u8], Rect) {
+        let (w, h) = (w.max(1), h.max(1));
+        let all = Rect::size(w, h);
+        let simple = !crate::composite::needs_full_canvas(img)
+            && img.layers.iter().all(|l| !l.visible || ((l.kind.is_vector() || l.kind.is_adjust()) && !(l.mask_enabled && l.mask.is_some())));
+        if !simple {
+            self.key = None;
+            self.buf = crate::composite::flatten(&img.view_of(frame, region, w, h), 0);
+            return (&self.buf, all);
+        }
+        let (rw, rh) = (region.w.max(1), region.h.max(1));
+        let view = Affine::scaling(w as f32 / rw as f32, h as f32 / rh as f32)
+            .then_after(&Affine::translate(-region.x as f32, -region.y as f32));
+        let looks: Vec<LayerLook> = img
+            .layers
+            .iter()
+            .map(|l| LayerLook {
+                visible: l.visible,
+                opacity: l.opacity,
+                blend: l.blend,
+                clip_below: l.clip_below,
+                effects: l.effects.clone(),
+                offset: l.offset,
+                vector: l.kind.is_vector(),
+            })
+            .collect();
+        let fresh = self.key == Some((region, w, h)) && self.looks == looks && self.cache.layers.is_some();
+        if !fresh {
+            self.cache = VectorCache { view: Some(view), ..VectorCache::incremental() };
+            self.key = Some((region, w, h));
+            self.looks = looks;
+            self.buf = vec![0u8; w as usize * h as usize * 4];
+        }
+        let dirty = if fresh { self.cache.refresh(img, w, h).intersect(all) } else { all };
+        if !dirty.is_empty() {
+            let px = crate::composite::composite_in(img, frame, dirty, (w, h), &mut self.cache);
+            for y in 0..dirty.h as usize {
+                let o = ((dirty.y as usize + y) * w as usize + dirty.x as usize) * 4;
+                let n = dirty.w as usize * 4;
+                self.buf[o..o + n].copy_from_slice(&px[y * n..y * n + n]);
+            }
+        }
+        (&self.buf, dirty)
     }
 }
 
@@ -930,6 +1092,44 @@ fn rot_vec(v: [f32; 2], t: i32) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A zoomed view redraws only what moved.** Dragging one shape of many
+    /// recomposites the strip it crossed, an untouched frame recomposites
+    /// nothing, and the result matches the view drawn from scratch.
+    #[test]
+    fn a_zoomed_view_redraws_only_the_shape_that_moved() {
+        use crate::vector::{Paint, VPath};
+        let mut img = Image::new(64, 64, Mode::Vector);
+        let mut back = Layer::vector("back");
+        let mut front = Layer::vector("front");
+        let mut paths = Vec::new();
+        for i in 0..12 {
+            let mut p = VPath::ellipse(6.0 + (i % 4) as f32 * 16.0, 8.0 + (i / 4) as f32 * 18.0, 6.0, 5.0);
+            p.fill = Some(Paint::Solid([40 * (i % 6) as u8, 200, 90, 200]));
+            paths.push(p);
+        }
+        back.kind = LayerKind::Vector { paths: paths.clone() };
+        front.kind = LayerKind::Vector { paths: vec![VPath::rect(20.0, 20.0, 12.0, 30.0)] };
+        front.opacity = 0.7;
+        img.layers = vec![back, front];
+        let region = Rect { x: 8, y: 4, w: 48, h: 40 };
+        let (w, h) = (192, 160);
+        let mut vr = ViewRender::default();
+        let (_, first) = vr.render(&img, 0, region, w, h);
+        assert_eq!(first, Rect::size(w, h), "the first frame is drawn whole");
+        let (_, still) = vr.render(&img, 0, region, w, h);
+        assert!(still.is_empty(), "nothing changed, nothing drawn: {still:?}");
+        // Drag one shape a little, the way a drag does frame by frame.
+        if let LayerKind::Vector { paths } = &mut img.layers[0].kind {
+            paths[5].transform(&crate::vector::Affine::translate(3.0, 2.0));
+        }
+        let (px, dirty) = vr.render(&img, 0, region, w, h);
+        let px = px.to_vec();
+        assert!(!dirty.is_empty() && (dirty.w as u64 * dirty.h as u64) * 4 < (w as u64 * h as u64), "{dirty:?} is a small part");
+        let fresh = crate::composite::flatten(&img.view_of(0, region, w, h), 0);
+        let off = px.iter().zip(&fresh).filter(|(a, b)| a.abs_diff(**b) > 2).count();
+        assert!(off <= 4, "{off} channels differ from a fresh render");
+    }
 
     /// **A zoomed view of a vector document is drawn, not magnified.** A
     /// circle 10 pixels across, viewed eight times larger, has an edge one

@@ -1427,6 +1427,13 @@ impl Editor {
                     egui.renderer.free_texture(id);
                 }
                 wait("editorUiDraw", egui_t);
+                // An armed eyedropper picks from the window as presented, read
+                // back once when it is armed (see `eyedropper.rs`).
+                if crate::eyedropper::wants_capture(&ctx) {
+                    let tex = &frame.surface.texture;
+                    let picture = crate::offscreen::read_back_frame(gpu, tex).map(|px| (tex.width(), tex.height(), px));
+                    crate::eyedropper::deliver(&ctx, picture);
+                }
                 dump_presented_frame(gpu, &frame.surface.texture, self.frame_no, "frame");
                 let present_t = floptle_core::profile::Span::new();
                 frame.present();

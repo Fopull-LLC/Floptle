@@ -245,7 +245,7 @@ fn const_editor(ui: &mut egui::Ui, v: &mut VfxValueDoc, width: f32) -> bool {
             }
         }
         VfxValueDoc::Rgba(rgba) => {
-            changed |= ui.color_edit_button_rgba_unmultiplied(rgba).changed();
+            changed |= crate::eyedropper::rgba_unmultiplied(ui, rgba).changed();
         }
     }
     changed
