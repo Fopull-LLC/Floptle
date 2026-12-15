@@ -6466,11 +6466,13 @@ impl Raster {
         // nearest one behind the front layer — what an anti-aliased edge or a
         // translucent sprite lets through, so its share of the pixel is lit
         // too. Surfaces only: an occluder marks where light stops, and that
-        // is read from the front layer.
-        {
-            let Some((back_albedo, back_surface, back_depth, front)) = self.light2d.back() else { return };
+        // is read from the front layer. Then the third, the nearest behind the
+        // second, the same way: where two soft edges overlap — the parts of a
+        // character stacked on one layer — the background under both is that.
+        for (label, layer) in [("light2d-fill-back", self.light2d.back()), ("light2d-fill-third", self.light2d.third())] {
+            let Some((back_albedo, back_surface, back_depth, front)) = layer else { return };
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("light2d-fill-back"),
+                label: Some(label),
                 color_attachments: &[attach(back_albedo), attach(back_surface)],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: back_depth,

@@ -310,13 +310,18 @@ struct Lights {
 @group(1) @binding(1) var g_surface: texture_2d<f32>;
 @group(1) @binding(2) var g_depth: texture_2d<f32>; // the depth, bound as a float: GLSL cannot fetch from a depth sampler
 // The second layer (`fs_fill_back`): the nearest surface behind each pixel's
-// front one, in the same three shapes.
+// front one, in the same three shapes. `fs_fill_back` also fills the third,
+// peeled against this one's depth instead of the front's.
 @group(1) @binding(3) var b_albedo: texture_2d<f32>;
 @group(1) @binding(4) var b_surface: texture_2d<f32>;
 @group(1) @binding(5) var b_depth: texture_2d<f32>;
 // The `others` caster under each pixel, at any depth: (rank + 1) / 64 of the
 // latest layer's, 0 for none (`fs_others`).
 @group(1) @binding(6) var g_others: texture_2d<f32>;
+// The third layer: the nearest surface behind the second, the same peel again.
+@group(1) @binding(7) var c_albedo: texture_2d<f32>;
+@group(1) @binding(8) var c_surface: texture_2d<f32>;
+@group(1) @binding(9) var c_depth: texture_2d<f32>;
 // Which sorting ranks have a caster anywhere in each BLOCK × BLOCK square of
 // the frame, as a 64-bit set — written by `fs_casters` from `g_surface`, read
 // by the march to step over whole squares nothing in can stop the light.
@@ -729,6 +734,20 @@ fn shade(in: FullOut) -> Delta {
             // casts, the trace leaves it first, as a caster leaves its own body.
             let bacc = light_on(in.clip.xy, in.uv, back_surf, textureLoad(b_depth, px, 0).x, vec2<u32>(0u), surf.a > 0.25);
             rgb = rgb + back.rgb * back_cov * (1.0 - cov) * (bacc - vec3<f32>(1.0));
+            // And what the back surface lets through in turn. Two soft edges
+            // overlapping over a background — the parts of a character on one
+            // layer — leave most of the pixel to the background, and lit for
+            // only two of the three shares the background kept its unlit
+            // colour there, a bright speck in the dark. Only these pixels pay
+            // for the third light.
+            if (back_cov < 0.996) {
+                let third = textureLoad(c_albedo, px, 0);
+                let third_cov = coverage(third.a);
+                if (third_cov >= 0.004) {
+                    let cacc = light_on(in.clip.xy, in.uv, textureLoad(c_surface, px, 0), textureLoad(c_depth, px, 0).x, vec2<u32>(0u), surf.a > 0.25 || back_surf.a > 0.25);
+                    rgb = rgb + third.rgb * third_cov * (1.0 - back_cov) * (1.0 - cov) * (cacc - vec3<f32>(1.0));
+                }
+            }
         }
     }
     out.rgb = rgb;

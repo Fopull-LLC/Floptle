@@ -1131,6 +1131,9 @@ impl Editor {
                 for d in &mut skin_draws[tint_from.2..] {
                     fill(&mut d.instance);
                 }
+                for (_, _, lit) in &mut flat2d[tint_from.3..] {
+                    lit.fill_ext_index(node_ext);
+                }
             }
         }
 

@@ -2345,8 +2345,11 @@ impl Editor {
                 for d in &mut skin_draws[ext_from.2..] {
                     fill(&mut d.instance);
                 }
-                // `flat2d` is absent: the 2D lit pass has its own
-                // shader and its own instance type, and none of this reaches it.
+                // …and their 2D lighting twins, which read from the extras
+                // whether the raster pass blended the surface or cut it out.
+                for (_, _, lit) in &mut flat2d[ext_from.3..] {
+                    lit.fill_ext_index(node_ext);
+                }
             }
         }
 

@@ -115,6 +115,23 @@ impl Light2dInstance {
         self.meta[3] > 0.5
     }
 
+    /// The surface extras index `ext` the raster pass draws this surface
+    /// with, where none is set yet: [`crate::set_ext_index`] for the G-buffer
+    /// twin of an instance.
+    ///
+    /// The extras say whether a surface blends and where a solid one is cut,
+    /// which is what share of a soft edge the raster pass put on screen. A
+    /// node's extras are stamped on its instances after they are built, so
+    /// its twin here has to take the same stamp; without it a blended sprite
+    /// was lit as if cut out at half, and every soft edge of one over a lit
+    /// background carried a dark line just outside it with a sliver of unlit
+    /// background between.
+    pub fn fill_ext_index(&mut self, ext: u32) {
+        if !self.is_occluder() && self.meta[3] == -1.0 {
+            self.meta[3] = -1.0 - ext as f32;
+        }
+    }
+
     /// Whether this surface casts `others` ([`Casts2d::OntoOthers`]).
     pub fn casts_others(&self) -> bool {
         (self.meta[1] - Casts2d::OntoOthers.flag()).abs() < 0.125
@@ -342,6 +359,11 @@ struct Targets {
     back_albedo: wgpu::TextureView,
     back_surface: wgpu::TextureView,
     back_depth: wgpu::TextureView,
+    /// The third: the nearest surface behind the second. Where two soft
+    /// edges overlap over a background, the background is this one.
+    third_albedo: wgpu::TextureView,
+    third_surface: wgpu::TextureView,
+    third_depth: wgpu::TextureView,
     others: wgpu::TextureView,
     casters: wgpu::TextureView,
     casters_far: wgpu::TextureView,
@@ -349,6 +371,8 @@ struct Targets {
     read: wgpu::BindGroup,
     /// group(2) for the back fill: the front layer's depth.
     front: wgpu::BindGroup,
+    /// group(2) for the third fill: the back layer's depth.
+    behind_back: wgpu::BindGroup,
     /// group(2) for the accumulation: the caster maps.
     casters_read: wgpu::BindGroup,
     /// group(2) for building the far map: the near one.
@@ -449,10 +473,10 @@ impl Light2d {
             count: None,
         };
         // 0..2 the front layer's albedo, surface and depth; 3..5 the back's;
-        // 6 the `others` casters under each pixel.
+        // 6 the `others` casters under each pixel; 7..9 the third layer's.
         let read_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light2d-gbuffer"),
-            entries: &[0, 1, 2, 3, 4, 5, 6].map(gbuffer_entry),
+            entries: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(gbuffer_entry),
         });
         let front_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("light2d-front-depth"),
@@ -824,6 +848,9 @@ impl Light2d {
         let back_albedo = make("light2d-back-albedo", ALBEDO_FORMAT);
         let back_surface = make("light2d-back-surface", SURFACE_FORMAT);
         let back_depth = make("light2d-back-depth", Gpu::DEPTH_FORMAT);
+        let third_albedo = make("light2d-third-albedo", ALBEDO_FORMAT);
+        let third_surface = make("light2d-third-surface", SURFACE_FORMAT);
+        let third_depth = make("light2d-third-depth", Gpu::DEPTH_FORMAT);
         let others = make("light2d-others", OTHERS_FORMAT);
         let map = |label: &str, side: u32| {
             gpu.device
@@ -869,12 +896,20 @@ impl Light2d {
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&back_surface) },
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&back_depth) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&others) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&third_albedo) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&third_surface) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&third_depth) },
             ],
         });
         let front = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("light2d-front-depth"),
             layout: &self.front_layout,
             entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&depth) }],
+        });
+        let behind_back = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("light2d-back-depth"),
+            layout: &self.front_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&back_depth) }],
         });
         self.targets = Some(Targets {
             width: w,
@@ -885,11 +920,15 @@ impl Light2d {
             back_albedo,
             back_surface,
             back_depth,
+            third_albedo,
+            third_surface,
+            third_depth,
             others,
             casters,
             casters_far,
             read,
             front,
+            behind_back,
             casters_read,
             near_read,
         });
@@ -942,6 +981,14 @@ impl Light2d {
         &self,
     ) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::BindGroup)> {
         self.targets.as_ref().map(|t| (&t.back_albedo, &t.back_surface, &t.back_depth, &t.front))
+    }
+
+    /// The third layer's targets, and the back depth it is peeled against.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn third(
+        &self,
+    ) -> Option<(&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::BindGroup)> {
+        self.targets.as_ref().map(|t| (&t.third_albedo, &t.third_surface, &t.third_depth, &t.behind_back))
     }
 
     /// The `others` footprint target.
