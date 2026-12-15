@@ -1,5 +1,11 @@
 ## Just shipped
 
+**v0.122.0-rc1 — "Open Studio"** (beta). The Image tab edits vector
+drawings like Scratch, every colour picker gains an eyedropper, asset
+fields in the Inspector show their file in Assets or open it, long music
+streams and fades, and Floptle Cloud games can list sessions to join
+without a code.
+
 **v0.121.0 — "Cloud Cover"**. Planets and flat worlds can wear real
 clouds you can fly through. 2D games gain a ready-made platformer
 character, camera sections with transitions between rooms, sharp SVG
