@@ -196,3 +196,52 @@ fn a_switched_off_collider_rides_its_world_while_it_is_away() {
         assert!((back - want).length() < 1e-6, "carried by {}: the floor came back at {back:?}, its world is at {want:?}", if ride { "the ride" } else { "a shift" });
     }
 }
+
+/// A kinematic box swept through a dynamic one, ignored or not: how far the
+/// dynamic box ends up from where it started.
+fn kinematic_sweep(ignore: bool) -> f64 {
+    let mut ecs = World::default();
+    let mover = ecs.spawn();
+    ecs.insert(mover, Transform::from_translation(DVec3::new(-3.0, 0.0, 0.0)));
+    ecs.insert(
+        mover,
+        RigidBody {
+            kind: BodyKind::Box,
+            mode: floptle_core::BodyMode::Kinematic,
+            half_extents: [0.5, 0.5, 0.5],
+            gravity: false,
+            ..Default::default()
+        },
+    );
+    let pushed = ecs.spawn();
+    ecs.insert(pushed, Transform::from_translation(DVec3::ZERO));
+    ecs.insert(
+        pushed,
+        RigidBody { kind: BodyKind::Box, half_extents: [0.5, 0.5, 0.5], gravity: false, ..Default::default() },
+    );
+    let mut sim = build(&ecs, 0.0);
+    if ignore {
+        assert!(sim.ignore_pair(mover.index(), pushed.index(), None));
+    }
+    let start = sim.body_snapshot(pushed.index()).unwrap().pos;
+    for i in 0..60 {
+        let x = -3.0 + 6.0 * (i + 1) as f64 / 60.0;
+        ecs.insert(mover, Transform::from_translation(DVec3::new(x, 0.0, 0.0)));
+        sim.sync_dynamic_params(&ecs);
+        sim.step_tick(DT, None);
+    }
+    (sim.body_snapshot(pushed.index()).unwrap().pos - start).length()
+}
+
+/// **A kinematic body passes through a dynamic one it ignores.** Kinematic
+/// bodies push dynamic ones as moving geometry, not in the pair pass, so
+/// `ignore_pair` was asked only there and a kinematic boss swept its player
+/// through the arena wall. The same sweep without the ignore pushes, so the
+/// test can tell.
+#[test]
+fn a_kinematic_body_passes_through_a_dynamic_body_it_ignores() {
+    let shoved = kinematic_sweep(false);
+    assert!(shoved > 1.0, "the sweep should push a body it does not ignore (moved {shoved:.3})");
+    let ignored = kinematic_sweep(true);
+    assert!(ignored < 1e-3, "an ignored kinematic body pushed the dynamic one {ignored:.3} m");
+}

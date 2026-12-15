@@ -3509,7 +3509,7 @@ impl PhysicsWorld {
                 }
             }
             for (hi, hull) in self.kin_hulls.iter().enumerate() {
-                if (row >> hull.layer) & 1 == 0 {
+                if (row >> hull.layer) & 1 == 0 || self.hull_ignored(bi, hull) {
                     continue;
                 }
                 let d = hull.distance(p);
@@ -4161,7 +4161,7 @@ impl PhysicsWorld {
             self.cand = cand;
             for hi in 0..self.kin_hulls.len() {
                 let hull = self.kin_hulls[hi];
-                if (row >> hull.layer) & 1 == 0 {
+                if (row >> hull.layer) & 1 == 0 || self.hull_ignored(bi, &hull) {
                     continue;
                 }
                 let (_, n_c, _) = self.samples_against(bi, |p| hull.distance(p));
@@ -4708,7 +4708,7 @@ impl PhysicsWorld {
                 // and kinematic bodies skip the step, so nothing self-hits).
                 for hi in 0..self.kin_hulls.len() {
                     let hull = self.kin_hulls[hi];
-                    if (row >> hull.layer) & 1 == 0 {
+                    if (row >> hull.layer) & 1 == 0 || self.hull_ignored(bi, &hull) {
                         continue;
                     }
                     let (centers, n_c, radius) = self.samples_against(bi, |p| hull.distance(p));
@@ -4876,8 +4876,17 @@ impl PhysicsWorld {
         let (centers, n_c, radius) = self.bodies[bi].sample_centers();
         self.kin_hulls.iter().any(|hull| {
             (row >> hull.layer) & 1 != 0
+                && !self.hull_ignored(bi, hull)
                 && centers[..n_c].iter().any(|&c| hull.distance(c) < radius)
         })
+    }
+
+    /// Whether body `bi` and a kinematic body's hull were told to pass
+    /// through each other with `ignore_pair`. Kinematic bodies are no pair in
+    /// the pair pass: they push dynamic ones from here, as moving geometry,
+    /// so the pair they make has to be asked about here too.
+    fn hull_ignored(&self, bi: usize, hull: &BodyHull) -> bool {
+        !self.ignored_pairs.is_empty() && self.pair_ignored(self.bodies[bi].owner, hull.owner)
     }
 
     /// What [`Self::step_body`]'s sleeping branch calls instead of the
