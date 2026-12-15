@@ -1,5 +1,13 @@
 ## Just shipped
 
+**v0.121.0 — "Cloud Cover"**. Planets and flat worlds can wear real
+clouds you can fly through. 2D games gain a ready-made platformer
+character, camera sections with transitions between rooms, sharp SVG
+sprites, sunlight through windows, and 2D sun shadows that cost about what
+a lamp's do. Vector drawings in the Image tab stay sharp and save as SVG,
+opening a project shows its progress, and the Linux build runs on Ubuntu
+22.04 and newer again.
+
 **v0.121.0-rc4 — "Cloud Cover"** (beta). A 2D sun's shadows cost about
 what a lamp's do, soft edges lose their rims, sunlight falls through
 windows in 2D, script shapes can wear a material, and a picture that will
