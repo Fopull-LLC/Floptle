@@ -51,6 +51,19 @@ interactive (`draw.*`, a shader, your own hit-testing).
 > did not release it either, because that is a separate lock owner. Its own
 > menus were unclickable for the rest of the session.
 
+### A game aimed with the cursor
+
+If your game is played with the cursor itself (aiming a spell or a bow at it,
+twin-stick shooting, point-and-click, strategy), set **Project Settings ▸
+Game ▸ Cursor in play** to **confine**. A click into the Game view then keeps
+the cursor visible, keeps `input.mouse()` following it, and holds it inside the
+Game view so it can't wander onto the editor's panels. Escape still gives it
+back. **free** never takes the cursor at all. **trap**, the default, hides and
+holds it, which suits mouse-look.
+
+The setting only changes the editor's click. A build never takes the cursor
+on a click; there only `input.setMouseLocked` does.
+
 ### Escape always wins
 
 While a game holds the cursor, **Escape gives it back to you** and the game

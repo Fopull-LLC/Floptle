@@ -965,6 +965,37 @@ fn digit_of(code: KeyCode) -> Option<u32> {
     }
 }
 
+/// Where a cursor at `cursor` (physical pixels) must be put back to stay
+/// inside `rect` (points), or `None` when it's already inside. One pixel in
+/// from the edge, so the next move still lands in the rect.
+#[cfg(feature = "editor-ui")]
+fn confine_point(cursor: Vec2, rect: egui::Rect, ppp: f32) -> Option<Vec2> {
+    let (lo, hi) = (Vec2::new(rect.min.x, rect.min.y) * ppp, Vec2::new(rect.max.x, rect.max.y) * ppp - Vec2::ONE);
+    if hi.x < lo.x || hi.y < lo.y {
+        return None;
+    }
+    let q = cursor.clamp(lo, hi);
+    (q != cursor).then_some(q)
+}
+
+#[cfg(all(test, feature = "editor-ui"))]
+mod confine_tests {
+    use super::*;
+
+    /// A confined cursor that leaves the Game view is put back at its edge,
+    /// in physical pixels at any scale; one inside is left where it is.
+    #[test]
+    fn a_confined_cursor_is_held_inside_the_game_view() {
+        let rect = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(500.0, 350.0));
+        assert_eq!(confine_point(Vec2::new(300.0, 200.0), rect, 1.0), None);
+        assert_eq!(confine_point(Vec2::new(20.0, 200.0), rect, 1.0), Some(Vec2::new(100.0, 200.0)));
+        assert_eq!(confine_point(Vec2::new(900.0, 900.0), rect, 1.0), Some(Vec2::new(499.0, 349.0)));
+        // At 2x the rect is 200..1000 by 100..700 physical pixels.
+        assert_eq!(confine_point(Vec2::new(150.0, 400.0), rect, 2.0), Some(Vec2::new(200.0, 400.0)));
+        assert_eq!(confine_point(Vec2::new(600.0, 400.0), rect, 2.0), None);
+    }
+}
+
 /// True when the cursor (physical px) is over the bare Scene viewport — inside the
 /// Scene-tab rect and not under a *floating* egui area (toolbar, combo popup, the
 /// context menu). egui_dock paints the panels and the Scene tab alike in the
@@ -4970,6 +5001,21 @@ impl ApplicationHandler for Editor {
             // over-UI gate stay correct; device_event only gives deltas.
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = Some(Vec2::new(position.x as f32, position.y as f32));
+                // A cursor confined to the Game view (Project Settings ▸ Game ▸
+                // Cursor in play) is put back at its edge when it leaves: the
+                // OS can hold it in the window, but not in one panel of it.
+                #[cfg(feature = "editor-ui")]
+                if self.playing
+                    && self.game_trap
+                    && self.project.play_cursor_resolved() == floptle_scene::PlayCursorDoc::Confine
+                    && let (Some(p), Some(rect), Some(eg)) = (self.cursor, self.game_rect, self.egui.as_ref())
+                    && let Some(q) = confine_point(p, rect, eg.ctx.pixels_per_point())
+                {
+                    if let Some(window) = self.window.as_ref() {
+                        let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(q.x as f64, q.y as f64));
+                    }
+                    self.cursor = Some(q);
+                }
                 // Sculpting is driven each frame in `terrain_frame_update` (which
                 // spaces the dabs by cursor movement), so motion needs nothing here.
             }
@@ -5714,12 +5760,29 @@ impl Editor {
                 if self.click_hands_pointer_back(ui_interactive) {
                     self.set_cursor_freed(false);
                 }
-                if !self.game_trap && !self.cursor_freed && !ui_interactive {
+                // The project says what a click takes (Project Settings ▸
+                // Game ▸ Cursor in play): a game aimed with the cursor keeps
+                // it visible and read by `input.mouse()`, held inside the
+                // Game view; one that never wants it taken is left alone.
+                let mode = self.project.play_cursor_resolved();
+                if !self.game_trap
+                    && !self.cursor_freed
+                    && !ui_interactive
+                    && mode != floptle_scene::PlayCursorDoc::Free
+                {
                     self.game_trap = true;
-                    if let Some(window) = self.window.as_ref() {
-                        self.cursor_lock_soft = grab_cursor(window, true);
+                    if mode == floptle_scene::PlayCursorDoc::Confine {
+                        if let Some(window) = self.window.as_ref() {
+                            let _ = window.set_cursor_grab(CursorGrabMode::Confined);
+                            window.set_cursor_visible(true);
+                        }
+                        self.cursor_lock_soft = false;
+                    } else {
+                        if let Some(window) = self.window.as_ref() {
+                            self.cursor_lock_soft = grab_cursor(window, true);
+                        }
+                        self.cursor = None;
                     }
-                    self.cursor = None;
                 }
             }
             // In the Game view a left click is a game input only — never an editor

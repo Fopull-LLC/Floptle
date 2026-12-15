@@ -92,7 +92,8 @@ impl SettingsSection {
         match self {
             SettingsSection::Game => {
                 "title name entry scene boot build export ships tick overload slow motion \
-                 catch up budget physics fixed clock time simTime simulation timer"
+                 catch up budget physics fixed clock time simTime simulation timer \
+                 cursor mouse pointer trap confine hide aim"
             }
             SettingsSection::Scripting => {
                 "vec3 vector script scripts lua luau fast exact precision allocation"
@@ -642,6 +643,30 @@ impl<'a> SettingsCtx<'a> {
                 out.save_project = true;
             }
         });
+
+        row(
+            ui,
+            "Cursor in play",
+            Some("what a click into the Game view does to the mouse cursor while you play in the \
+                  editor. trap hides and holds it, for mouse-look; Escape gives it back. confine \
+                  keeps it visible and inside the Game view, for a game aimed or driven by the \
+                  cursor. free never takes it. A build never takes the cursor on a click: there \
+                  only input.setMouseLocked does"),
+            |ui| {
+                use floptle_scene::PlayCursorDoc as C;
+                let mut m = project.play_cursor_resolved();
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut m, C::Trap, "trap").on_hover_text("hidden and held; Escape frees it");
+                    ui.selectable_value(&mut m, C::Confine, "confine")
+                        .on_hover_text("visible, kept inside the Game view, read by input.mouse()");
+                    ui.selectable_value(&mut m, C::Free, "free").on_hover_text("never taken");
+                });
+                if m != project.play_cursor_resolved() {
+                    project.play_cursor = Some(m);
+                    out.save_project = true;
+                }
+            },
+        );
 
         let stem = |s: &str| {
             std::path::Path::new(s)

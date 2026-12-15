@@ -2017,6 +2017,24 @@ pub enum ModelTextureFilterDoc {
     Smooth,
 }
 
+/// What a click into the Game view does to the mouse cursor while playing in
+/// the editor. A build never takes the cursor on a click: there the game
+/// alone decides, through `input.setMouseLocked`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PlayCursorDoc {
+    /// Hidden and held, so the mouse can't wander onto the editor's panels
+    /// while you play. Escape gives it back. Right for mouse-look games, and
+    /// how every project played before the setting.
+    #[default]
+    Trap,
+    /// Visible and kept inside the Game view, still read by `input.mouse()`.
+    /// For a game aimed or driven by the cursor: twin-stick aim, spell
+    /// targeting, point-and-click, strategy.
+    Confine,
+    /// Never taken: the cursor moves freely over the Game view and the editor.
+    Free,
+}
+
 /// How an imported model's own materials are drawn.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ImportedMaterialsDoc {
@@ -4043,6 +4061,11 @@ pub struct ProjectConfigDoc {
     /// to follow the sun always uses its shape, since it is newer than either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_lights_2d: Option<bool>,
+    /// What a click into the Game view does to the cursor while playing in
+    /// the editor; see [`PlayCursorDoc`]. Absent means [`PlayCursorDoc::Trap`],
+    /// how every project played before the setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_cursor: Option<PlayCursorDoc>,
     /// How glass bends the view through it, for every material that leaves it
     /// to the project; see [`floptle_core::Refraction`]. `None` means the file
     /// predates the setting: its glass bent the view once, as a solid, and
@@ -4190,6 +4213,7 @@ impl ProjectConfigDoc {
             model_texture_filter: Some(ModelTextureFilterDoc::AsFile),
             translucent_shadows_2d: Some(true),
             area_lights_2d: Some(true),
+            play_cursor: None,
             // A new project's glass reads its own shape: panes clear, balls lenses.
             glass_refraction: Some(RefractionDoc::Auto),
             imported_materials: Some(ImportedMaterialsDoc::AsFile),
@@ -4275,6 +4299,12 @@ impl ProjectConfigDoc {
     /// still does.
     pub fn area_lights_2d_resolved(&self) -> bool {
         self.area_lights_2d.unwrap_or(false)
+    }
+
+    /// What a click into the Game view does to the cursor while playing in the
+    /// editor, [`PlayCursorDoc::Trap`] when the project doesn't say.
+    pub fn play_cursor_resolved(&self) -> PlayCursorDoc {
+        self.play_cursor.unwrap_or_default()
     }
 
     /// How this project's wheels take their friction. A project file from
@@ -8461,6 +8491,26 @@ mod lighting_2d_shadow_tests {
         let back = ron::from_str::<LightDoc>(&text).unwrap().to_light();
         assert!(!back.shadows_2d, "off survives a save: {text}");
         assert_eq!(back.shadow_step_2d, 4.0, "and so does the step: {text}");
+    }
+}
+
+#[cfg(test)]
+mod play_cursor_tests {
+    use super::*;
+
+    /// A project from before the setting plays as it did, with a click
+    /// trapping the cursor; a new project says nothing and gets the same;
+    /// a chosen mode survives a save and a load.
+    #[test]
+    fn play_cursor_defaults_to_trap_and_round_trips() {
+        let old: ProjectConfigDoc = ron::from_str("(retro: true, retro_height: 240)").unwrap();
+        assert_eq!(old.play_cursor_resolved(), PlayCursorDoc::Trap);
+        assert_eq!(ProjectConfigDoc::for_new_project().play_cursor_resolved(), PlayCursorDoc::Trap);
+        let text = ron::to_string(&ProjectConfigDoc::for_new_project()).unwrap();
+        assert!(!text.contains("play_cursor"), "an unset play_cursor was written: {text}");
+        let chosen = ProjectConfigDoc { play_cursor: Some(PlayCursorDoc::Confine), ..Default::default() };
+        let back: ProjectConfigDoc = ron::from_str(&ron::to_string(&chosen).unwrap()).unwrap();
+        assert_eq!(back.play_cursor_resolved(), PlayCursorDoc::Confine);
     }
 }
 
