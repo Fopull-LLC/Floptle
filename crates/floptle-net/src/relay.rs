@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::quic::{QuicClient, QuicServer, ServerCertificate};
-use crate::relay_wire::{channel_tag, tag_channel, RelayMsg, SeqState};
+use crate::relay_wire::{channel_tag, tag_channel, Listing, ListingStatus, RelayMsg, SeqState, MAX_LISTED_PLAYERS};
 pub use crate::relay_client::RelayClient;
 pub use crate::relay_wire::JOIN_RETRY_EVERY;
 use crate::transport::{Channel, Incoming, LinkStats, PeerId, Transport, SERVER};
@@ -344,7 +344,47 @@ pub trait RelayPolicy: Send {
     /// Called on every [`RelayServer::step`], so a policy can refresh its
     /// snapshot or flush a usage batch without owning a thread of its own.
     fn tick(&mut self) {}
+
+    /// **A lobby's host asked to be in the session directory**, with a
+    /// listing the relay has already checked against the directory's limits.
+    /// Called again whenever the host changes it, and when a host that
+    /// dropped comes back to a listed lobby.
+    ///
+    /// The answer goes straight back to the host. A policy that publishes
+    /// somewhere says [`ListingStatus::Pending`] and reports the outcome later
+    /// through [`RelayPolicy::take_listing_states`]. The default refuses: a
+    /// relay with no directory must not let a game believe it is findable.
+    fn lobby_listed(&mut self, _code: &str, _listing: &Listing, _deployment: Option<&str>) -> ListingStatus {
+        ListingStatus::Refused(NO_DIRECTORY.into())
+    }
+
+    /// **A lobby left the directory**: its host withdrew the listing, its
+    /// host dropped (it comes back with the host), or the lobby ended.
+    fn lobby_unlisted(&mut self, _code: &str) {}
+
+    /// The round trip to a listed lobby's host, in milliseconds, about once
+    /// a second — what a finder sees as `hostPing`.
+    fn host_rtt(&mut self, _code: &str, _rtt_ms: u32) {}
+
+    /// Listing outcomes to push to hosts, drained each step: `(code, status)`.
+    /// The same seam as [`RelayPolicy::take_host_notices`], for the same
+    /// reason — the policy knows codes, the relay knows connections.
+    fn take_listing_states(&mut self) -> Vec<(String, ListingStatus)> {
+        Vec::new()
+    }
 }
+
+/// What a host is told when it lists a lobby on a relay that keeps no
+/// session directory — every self-hosted relay.
+pub const NO_DIRECTORY: &str =
+    "this relay keeps no session directory, so the lobby cannot be listed. Floptle Cloud's \
+     relays do: net.host{ relay = \"cloud\" }";
+
+/// How often one lobby's listing may change. Faster changes are held, and the
+/// latest is applied when the interval is up, so a game that updates its
+/// listing every frame costs the relay one change a second and still ends on
+/// what it said last.
+pub const LISTING_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a keyed host waits before trying the keyless message as well, in
 /// 5 ms polls — see [`RelayHost::host_keyed`]. Long enough that a managed
@@ -414,6 +454,15 @@ struct Lobby {
     deployment: Option<String>,
     /// The secret its host was given ([`RelayMsg::ReclaimToken`]).
     token: [u8; 16],
+    /// What the host asked to show in the session directory, checked.
+    /// Kept while the host is away, so a host that comes back is listed again
+    /// without asking.
+    listing: Option<Listing>,
+    /// When the listing last changed, for [`LISTING_MIN_INTERVAL`].
+    listing_at: Option<Instant>,
+    /// A change that arrived too soon after the last one, applied when the
+    /// interval is up. `Some(None)` is a withdrawal waiting its turn.
+    held_listing: Option<Option<Listing>>,
 }
 
 /// Sixteen bytes nobody else can predict. Not the lobby-code generator: that
@@ -468,6 +517,8 @@ pub struct RelayServer {
     /// Messages the limits refused, cumulative. Not a proxy for anything: each
     /// one is a message a connection sent that the relay chose not to carry.
     limit_drops: u64,
+    /// When listed lobbies' host round trips were last handed to the policy.
+    last_rtt_report: Instant,
 }
 
 /// One connection's spend inside the current window.
@@ -573,6 +624,7 @@ impl RelayServer {
             ingress: HashMap::new(),
             address_rates: HashMap::new(),
             limit_drops: 0,
+            last_rtt_report: Instant::now(),
         })
     }
 
@@ -640,6 +692,18 @@ impl RelayServer {
                 self.send(host, Channel::Reliable, &RelayMsg::Notice { text });
             }
         }
+        // Listing outcomes, routed to hosts the same way.
+        let states = self.policy.as_mut().map(|p| p.take_listing_states()).unwrap_or_default();
+        for (code, st) in states {
+            if let Some(l) = self.lobbies.get(&code)
+                && l.host_lost_at.is_none()
+            {
+                let host = l.host;
+                self.send(host, Channel::Reliable, &st.to_wire());
+            }
+        }
+        self.apply_held_listings();
+        self.report_host_rtts();
         self.retry_parked_hosts();
         let mut moved = 0;
         for inc in self.transport.poll() {
@@ -700,6 +764,19 @@ impl RelayServer {
                 if matches!(self.conns.get(&from), Some(Role::Fresh) | None) {
                     self.tokens.insert(from, token);
                 }
+            }
+            // **Only a lobby's host is heard.** A client — or a modified client
+            // pretending to be a host — listing somebody else's lobby is
+            // ignored, not answered: there is nothing it is owed.
+            RelayMsg::Listing { listing } => {
+                let Some(Role::Host { code }) = self.conns.get(&from) else { return };
+                let code = code.clone();
+                let Some(l) = self.lobbies.get_mut(&code) else { return };
+                if l.listing_at.is_some_and(|t| t.elapsed() < LISTING_MIN_INTERVAL) {
+                    l.held_listing = Some(listing);
+                    return;
+                }
+                self.apply_listing(&code, listing);
             }
             RelayMsg::Host => self.open_lobby(from, None, None),
             RelayMsg::HostKeyed { key, build } => {
@@ -970,7 +1047,19 @@ impl RelayServer {
                 self.send(from, Channel::Reliable, &RelayMsg::PeerJoined { peer });
             }
             self.send(from, Channel::Reliable, &RelayMsg::Hosted { code: c.clone() });
-            self.send(from, Channel::Reliable, &RelayMsg::ReclaimToken { code: c, token });
+            self.send(from, Channel::Reliable, &RelayMsg::ReclaimToken { code: c.clone(), token });
+            // **Listed again as it was.** The lobby left the directory when
+            // its host dropped, so players were never sent to a host that was
+            // not there; it is back, so the lobby is findable again without
+            // the game having to ask.
+            if let Some(listing) = self.lobbies.get(&c).and_then(|l| l.listing.clone()) {
+                let deployment = self.lobbies.get(&c).and_then(|l| l.deployment.clone());
+                let st = match self.policy.as_mut() {
+                    Some(p) => p.lobby_listed(&c, &listing, deployment.as_deref()),
+                    None => ListingStatus::Refused(NO_DIRECTORY.into()),
+                };
+                self.send(from, Channel::Reliable, &st.to_wire());
+            }
             // The old connection hosts nothing now. Forget its role first, so
             // closing it does not mark the lobby host-less all over again.
             if let Some(old) = stale {
@@ -1018,6 +1107,9 @@ impl RelayServer {
                 key: key.map(str::to_string),
                 deployment,
                 token: reclaim_token(),
+                listing: None,
+                listing_at: None,
+                held_listing: None,
             },
         );
         self.conns.insert(from, Role::Host { code: code.clone() });
@@ -1033,6 +1125,92 @@ impl RelayServer {
         self.send(from, Channel::Reliable, &RelayMsg::Hosted { code: code.clone() });
         if let Some(token) = token {
             self.send(from, Channel::Reliable, &RelayMsg::ReclaimToken { code, token });
+        }
+    }
+
+    /// Apply a host's listing, or its withdrawal, and tell the host what
+    /// became of it.
+    ///
+    /// The relay checks the listing itself rather than trusting the host's
+    /// engine to have: the host is a program on somebody else's computer, and
+    /// a row the directory drops should be refused here, with a sentence, not
+    /// discovered missing later.
+    fn apply_listing(&mut self, code: &str, listing: Option<Listing>) {
+        let Some(l) = self.lobbies.get_mut(code) else { return };
+        l.listing_at = Some(Instant::now());
+        l.held_listing = None;
+        let host = l.host;
+        let was_listed = l.listing.take().is_some();
+        let deployment = l.deployment.clone();
+        let st = match listing {
+            None => ListingStatus::None,
+            Some(mut li) => {
+                li.max = li.max.min(MAX_LISTED_PLAYERS);
+                match li.check() {
+                    Err(why) => {
+                        self.limit_drops += 1;
+                        self.note_limit_drop();
+                        ListingStatus::Refused(why)
+                    }
+                    Ok(()) => {
+                        let st = match self.policy.as_mut() {
+                            Some(p) => p.lobby_listed(code, &li, deployment.as_deref()),
+                            None => ListingStatus::Refused(NO_DIRECTORY.into()),
+                        };
+                        if !matches!(st, ListingStatus::Refused(_))
+                            && let Some(l) = self.lobbies.get_mut(code)
+                        {
+                            l.listing = Some(li);
+                        }
+                        st
+                    }
+                }
+            }
+        };
+        // Whatever was listed before is gone unless it was just replaced.
+        let now_listed = self.lobbies.get(code).is_some_and(|l| l.listing.is_some());
+        if was_listed
+            && !now_listed
+            && let Some(p) = self.policy.as_mut()
+        {
+            p.lobby_unlisted(code);
+        }
+        self.send(host, Channel::Reliable, &st.to_wire());
+    }
+
+    /// Listing changes that arrived too fast, applied once their lobby's
+    /// interval is up.
+    fn apply_held_listings(&mut self) {
+        let due: Vec<String> = self
+            .lobbies
+            .iter()
+            .filter(|(_, l)| {
+                // A host that is away is not listed: its change waits for it.
+                l.held_listing.is_some()
+                    && l.host_lost_at.is_none()
+                    && l.listing_at.is_none_or(|t| t.elapsed() >= LISTING_MIN_INTERVAL)
+            })
+            .map(|(c, _)| c.clone())
+            .collect();
+        for code in due {
+            if let Some(held) = self.lobbies.get_mut(&code).and_then(|l| l.held_listing.take()) {
+                self.apply_listing(&code, held);
+            }
+        }
+    }
+
+    /// Each listed lobby's host round trip, to the policy, once a second.
+    fn report_host_rtts(&mut self) {
+        if self.last_rtt_report.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_rtt_report = Instant::now();
+        let Some(p) = self.policy.as_mut() else { return };
+        for (code, l) in &self.lobbies {
+            if l.listing.is_some() && l.host_lost_at.is_none() {
+                let rtt = self.transport.stats(l.host).rtt_ms;
+                p.host_rtt(code, rtt.max(0.0).round() as u32);
+            }
         }
     }
 
@@ -1075,6 +1253,9 @@ impl RelayServer {
         let Some(lobby) = self.lobbies.remove(code) else { return };
         self.retired.insert(code.to_string(), Instant::now());
         if let Some(p) = self.policy.as_mut() {
+            if lobby.listing.is_some() {
+                p.lobby_unlisted(code);
+            }
             p.lobby_ended(code, why);
             p.lobby_closed(code);
         }
@@ -1109,8 +1290,16 @@ impl RelayServer {
                 // a reason.
                 if let Some(l) = self.lobbies.get_mut(&code) {
                     l.host_lost_at = Some(Instant::now());
+                    let listed = l.listing.is_some();
                     if let Some(p) = self.policy.as_mut() {
                         p.lobby_host_lost(&code);
+                        // ⚠ **Out of the directory while its host is away.**
+                        // A finder sent here now would be held in a lobby with
+                        // nobody running it. The listing itself is kept, and
+                        // goes back up when the host does.
+                        if listed {
+                            p.lobby_unlisted(&code);
+                        }
                     }
                 }
             }
@@ -1355,6 +1544,11 @@ pub struct RelayHost {
     /// nobody will remember.
     retry_at: Option<Instant>,
     backoff: Duration,
+    /// What this host asked to show in the session directory, sent again
+    /// whenever the relay hands it a lobby it did not already have listed.
+    listing: Option<Listing>,
+    /// Where that listing stands, as the relay last said.
+    listing_status: ListingStatus,
 }
 
 /// First wait after losing the relay, and the ceiling the backoff climbs to.
@@ -1540,6 +1734,8 @@ impl RelayHost {
                 ask: ask.clone(),
                 retry_at: None,
                 backoff: RELAY_RETRY_MIN,
+                listing: None,
+                listing_status: ListingStatus::None,
             };
         let mut fallback = fallback;
         for i in 0..600 {
@@ -1593,8 +1789,38 @@ impl RelayHost {
         self.code.is_some()
     }
 
+    /// Put this lobby in the relay's session directory, or take it out.
+    ///
+    /// Remembered as well as sent: a relay that restarts loses every lobby,
+    /// and the listing goes again with the lobby the re-host is given. A
+    /// listing the directory would refuse is refused here, at once, with the
+    /// reason.
+    pub fn set_listing(&mut self, listing: Option<Listing>) {
+        if let Some(l) = &listing
+            && let Err(why) = l.check()
+        {
+            self.listing = None;
+            self.listing_status = ListingStatus::Refused(why);
+            // Whatever was listed before must not stay up looking current.
+            if self.code.is_some() {
+                self.inner.send(SERVER, Channel::Reliable, &RelayMsg::Listing { listing: None }.encode());
+            }
+            return;
+        }
+        self.listing_status = if listing.is_some() { ListingStatus::Pending } else { ListingStatus::None };
+        self.listing = listing.clone();
+        if self.code.is_some() {
+            self.inner.send(SERVER, Channel::Reliable, &RelayMsg::Listing { listing }.encode());
+        }
+    }
+
     /// The relay went away. Forget the lobby and start trying to get it back.
     fn lost_the_relay(&mut self) {
+        // Not findable while there is no lobby to find; the listing goes up
+        // again with the re-host.
+        if self.listing.is_some() {
+            self.listing_status = ListingStatus::Pending;
+        }
         let had = self.code.take();
         if let (Some(c), Some(t)) = (&had, self.token.take()) {
             self.lost = Some((c.clone(), t));
@@ -1666,6 +1892,15 @@ impl Transport for RelayHost {
         self.code.clone()
     }
 
+    fn set_listing(&mut self, listing: Option<Listing>) -> Result<(), String> {
+        RelayHost::set_listing(self, listing);
+        Ok(())
+    }
+
+    fn listing_status(&self) -> ListingStatus {
+        self.listing_status.clone()
+    }
+
     fn poll(&mut self) -> Vec<Incoming> {
         // Before reading: if the relay went away, this is where getting it back
         // is attempted. Every host drains its transport every tick, so the
@@ -1706,6 +1941,19 @@ impl Transport for RelayHost {
                     // out loud because a developer who read the old one to a
                     // friend needs to know it changed under them.
                     let kept = self.lost.take().is_some_and(|(c, _)| c == code);
+                    // **A new lobby is listed afresh; a reclaimed one already
+                    // is.** The relay keeps a held lobby's listing and puts it
+                    // back up when its host returns, so sending it again there
+                    // would only be noise. A relay that restarted has no
+                    // listing for anybody, and needs it.
+                    if !kept && let Some(l) = &self.listing {
+                        self.inner.send(
+                            SERVER,
+                            Channel::Reliable,
+                            &RelayMsg::Listing { listing: Some(l.clone()) }.encode(),
+                        );
+                        self.listing_status = ListingStatus::Pending;
+                    }
                     if self.retry_at.is_some() {
                         self.notices.push(if kept {
                             format!(
@@ -1740,6 +1988,14 @@ impl Transport for RelayHost {
                     // a session that treated it as either would be wrong about
                     // both.
                     Some(RelayMsg::Notice { text }) => self.notices.push(text),
+                    Some(RelayMsg::ListingState { state, why }) => {
+                        // A word about a listing this host has since
+                        // withdrawn is about nothing: withdrawing already said
+                        // "none", or why the new one was refused.
+                        if self.listing.is_some() {
+                            self.listing_status = ListingStatus::from_wire(&state, why);
+                        }
+                    }
                     Some(RelayMsg::PeerJoined { peer }) => out.push(Incoming::Connected(peer)),
                     Some(RelayMsg::PeerLeft { peer }) => out.push(Incoming::dropped(peer)),
                     Some(RelayMsg::FromPeer { peer, channel, seq, bytes })
@@ -1819,6 +2075,27 @@ mod tests {
         assert_eq!(index(&RelayMsg::Deployment { id: String::new() }), 16);
         assert_eq!(index(&RelayMsg::ReclaimToken { code: String::new(), token: [0; 16] }), 17);
         assert_eq!(index(&RelayMsg::Reclaim { token: [0; 16] }), 18);
+        assert_eq!(index(&RelayMsg::Listing { listing: None }), 19);
+        assert_eq!(index(&RelayMsg::ListingState { state: String::new(), why: None }), 20);
+    }
+
+    /// **A listing's own shape is pinned too.** `Listing` rides inside
+    /// `RelayMsg::Listing`, so a field moved or a value kind inserted ahead
+    /// of another is the same silent wire break one level down. These are the
+    /// bytes the first build to list sends.
+    #[test]
+    fn a_listing_keeps_the_bytes_it_shipped_with() {
+        use crate::relay_wire::ListingValue as V;
+        let l = Listing {
+            tags: vec!["pvp".into()],
+            data: vec![("a".into(), V::Text("x".into())), ("n".into(), V::Number(0.0)), ("f".into(), V::Flag(true))],
+            max: 4,
+        };
+        let bytes = RelayMsg::Listing { listing: Some(l) }.encode();
+        assert_eq!(
+            bytes,
+            [19, 1, 1, 3, b'p', b'v', b'p', 3, 1, b'a', 0, 1, b'x', 1, b'n', 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, b'f', 2, 1, 4]
+        );
     }
 
     /// **A closed lobby's code is not handed out again for ten minutes.**
@@ -1846,6 +2123,9 @@ mod tests {
                 key: None,
                 deployment: None,
                 token: [0; 16],
+                listing: None,
+                listing_at: None,
+                held_listing: None,
             },
         );
         relay.end_lobby(&first, LobbyEnd::Idle);
@@ -1909,6 +2189,9 @@ mod tests {
         primed: bool,
         /// The byte budget every lobby's key is granted, if any.
         budget: Option<u64>,
+        /// The session directory this policy keeps: code → listing. Shared,
+        /// so a test can read it while the relay owns the policy.
+        listed: Arc<Mutex<HashMap<String, Listing>>>,
     }
 
     impl TablePolicy {
@@ -1923,7 +2206,13 @@ mod tests {
                 reserved: HashMap::new(),
                 primed: true,
                 budget: None,
+                listed: Arc::new(Mutex::new(HashMap::new())),
             }
+        }
+
+        /// A handle on the directory this policy keeps.
+        pub(super) fn directory(&self) -> Arc<Mutex<HashMap<String, Listing>>> {
+            self.listed.clone()
         }
 
         /// Grant every lobby this byte budget per connection.
@@ -1972,6 +2261,13 @@ mod tests {
         }
         fn host_is_dedicated(&mut self, code: &str) {
             self.dedicated.lock().unwrap().push(code.to_string());
+        }
+        fn lobby_listed(&mut self, code: &str, listing: &Listing, _deployment: Option<&str>) -> ListingStatus {
+            self.listed.lock().unwrap().insert(code.to_string(), listing.clone());
+            ListingStatus::Listed
+        }
+        fn lobby_unlisted(&mut self, code: &str) {
+            self.listed.lock().unwrap().remove(code);
         }
 
         fn admit_host(&mut self, key: Option<&str>, _build: Option<&str>) -> HostAdmission {
@@ -2060,6 +2356,13 @@ mod tests {
         /// like from a host's point of view.
         pub(super) fn restart_on(port: u16) -> Self {
             let relay = RelayServer::bind(port).expect("the old relay's port is free again");
+            Self::run(relay)
+        }
+
+        /// [`Self::restart_on`] for a managed relay.
+        pub(super) fn managed_on(port: u16, policy: TablePolicy) -> Self {
+            let mut relay = RelayServer::bind(port).expect("the old relay's port is free again");
+            relay.set_policy(Box::new(policy));
             Self::run(relay)
         }
 
@@ -3215,6 +3518,196 @@ mod managed_tests {
 /// lobby may do on any relay, the open one included. Each cap is tripped by
 /// exactly one and the refusal or drop asserted; the byte budget asserts the
 /// count moved, not merely that nothing arrived.
+#[cfg(test)]
+mod listing_tests {
+    use super::tests::*;
+    use super::*;
+    use crate::relay_wire::ListingValue;
+
+    const KEY: &str = "fk_live_ATESTKEYTHATISNOTREAL0000000";
+
+    fn level(n: f64) -> Listing {
+        Listing {
+            tags: vec!["invaders".into()],
+            data: vec![("area".into(), ListingValue::Text("Sorrowful Fields".into())), ("level".into(), ListingValue::Number(n))],
+            max: 4,
+        }
+    }
+
+    /// Poll `host` until its listing reads `want`, and return what it read.
+    fn listing_becomes(host: &mut RelayHost, want: &str) -> ListingStatus {
+        let mut last = ListingStatus::None;
+        for _ in 0..400 {
+            let _ = host.poll();
+            last = Transport::listing_status(host);
+            if last.as_str() == want {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the listing never became {want}; it is {last:?}");
+    }
+
+    /// Wait until the directory says `f`.
+    fn directory_until(dir: &Arc<Mutex<HashMap<String, Listing>>>, f: impl Fn(&HashMap<String, Listing>) -> bool) -> bool {
+        for _ in 0..400 {
+            if f(&dir.lock().unwrap()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    use std::sync::{Arc, Mutex};
+
+    /// **List, change, withdraw.** A host's listing reaches the directory as
+    /// it was sent, a change replaces it, and a withdrawal takes it out — with
+    /// the host told each time, since a lobby screen shows it.
+    #[test]
+    fn a_listing_reaches_the_directory_changes_and_comes_out() {
+        let policy = TablePolicy::with(KEY, 20);
+        let dir = policy.directory();
+        let relay = TestRelay::managed(policy);
+        let (mut host, code) = RelayHost::host_keyed(&relay.addr(), KEY, None).expect("hosts");
+
+        host.set_listing(Some(level(12.0)));
+        assert_eq!(listing_becomes(&mut host, "listed"), ListingStatus::Listed);
+        assert_eq!(dir.lock().unwrap().get(&code), Some(&level(12.0)));
+
+        // A second change inside a second is held, not lost: the directory
+        // ends on what the host said last.
+        host.set_listing(Some(level(13.0)));
+        host.set_listing(Some(level(14.0)));
+        assert!(
+            directory_until(&dir, |d| d.get(&code) == Some(&level(14.0))),
+            "the latest listing never landed: {:?}",
+            dir.lock().unwrap().get(&code)
+        );
+
+        host.set_listing(None);
+        assert!(directory_until(&dir, |d| d.is_empty()), "a withdrawn listing stayed up");
+        assert_eq!(Transport::listing_status(&host), ListingStatus::None);
+    }
+
+    /// **A lobby whose host has dropped is not findable, and a host that comes
+    /// back is listed again without asking.** A finder sent to a lobby whose
+    /// host is gone sits in a room nobody runs.
+    #[test]
+    fn a_host_that_drops_leaves_the_directory_and_its_reclaim_puts_it_back() {
+        let policy = TablePolicy::with(KEY, 20);
+        let dir = policy.directory();
+        let relay = TestRelay::managed_with_grace(policy, Duration::from_secs(30));
+        let (mut host, code) = RelayHost::host_keyed(&relay.addr(), KEY, None).expect("hosts");
+        let token = token_for(&mut host);
+        host.set_listing(Some(level(12.0)));
+        listing_becomes(&mut host, "listed");
+
+        drop(host);
+        assert!(directory_until(&dir, |d| d.is_empty()), "a lobby with no host stayed in the directory");
+
+        let (_again, back) =
+            RelayHost::host_reclaiming(&relay.addr(), Some(KEY), None, &code, token).expect("re-hosts");
+        assert_eq!(back, code);
+        assert!(
+            directory_until(&dir, |d| d.get(&code) == Some(&level(12.0))),
+            "the reclaimed lobby was not listed again"
+        );
+    }
+
+    /// **A relay that restarts has no listings; the host's comes back with
+    /// it.** The relay keeps nothing across a restart, so the host is the
+    /// only one that remembers.
+    #[test]
+    fn a_host_lists_again_on_the_relay_that_replaced_its_old_one() {
+        let relay = TestRelay::managed(TablePolicy::with(KEY, 20));
+        let port = relay.port;
+        let (mut host, _) = RelayHost::host_keyed(&relay.addr(), KEY, None).expect("hosts");
+        host.set_listing(Some(level(12.0)));
+        listing_becomes(&mut host, "listed");
+        drop(relay);
+        listing_becomes(&mut host, "pending");
+
+        let policy = TablePolicy::with(KEY, 20);
+        let dir = policy.directory();
+        let _relay = TestRelay::managed_on(port, policy);
+        listing_becomes(&mut host, "listed");
+        let code = host.lobby_code().expect("re-hosted");
+        assert_eq!(dir.lock().unwrap().get(&code), Some(&level(12.0)));
+    }
+
+    /// **Only the host lists its lobby.** A client sending the host's message
+    /// is ignored: the directory is unchanged and nothing is said back.
+    #[test]
+    fn a_clients_listing_is_ignored() {
+        let policy = TablePolicy::with(KEY, 20);
+        let dir = policy.directory();
+        let relay = TestRelay::managed(policy);
+        let (mut host, code) = RelayHost::host_keyed(&relay.addr(), KEY, None).expect("hosts");
+        let mut raw = QuicClient::connect(&relay.addr()).expect("connects");
+        raw.send(SERVER, Channel::Reliable, &RelayMsg::Join { code: code.clone() }.encode());
+        raw.send(SERVER, Channel::Reliable, &RelayMsg::Listing { listing: Some(level(12.0)) }.encode());
+        let mut answered = false;
+        for _ in 0..100 {
+            let _ = host.poll();
+            for inc in raw.poll() {
+                if let Incoming::Message(_, _, b) = inc
+                    && matches!(RelayMsg::decode(&b), Some(RelayMsg::ListingState { .. }))
+                {
+                    answered = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dir.lock().unwrap().is_empty(), "a client listed somebody else's lobby");
+        assert!(!answered, "a client was answered about a listing it has no say in");
+    }
+
+    /// **The relay checks a listing itself.** The host's engine checks too,
+    /// but the host is somebody else's computer; a listing over the limits is
+    /// refused at the relay with the reason, and never reaches the directory.
+    #[test]
+    fn an_oversize_listing_is_refused_with_the_reason() {
+        let policy = TablePolicy::with(KEY, 20);
+        let dir = policy.directory();
+        let relay = TestRelay::managed(policy);
+        let (mut host, _) = RelayHost::host_keyed(&relay.addr(), KEY, None).expect("hosts");
+        let mut big = level(12.0);
+        big.tags = (0..9).map(|i| format!("t{i}")).collect();
+        // Around the host's own check, the way a modified build would be.
+        host.listing = Some(big.clone());
+        host.inner.send(SERVER, Channel::Reliable, &RelayMsg::Listing { listing: Some(big) }.encode());
+        let st = listing_becomes(&mut host, "refused");
+        assert!(st.why().is_some_and(|w| w.contains("at most 8 tags")), "{st:?}");
+        assert!(dir.lock().unwrap().is_empty(), "an oversize listing reached the directory");
+        // And the host's own check says the same before anything is sent.
+        host.set_listing(Some(Listing { data: vec![("x".into(), ListingValue::Text("y".repeat(129)))], ..level(1.0) }));
+        assert!(Transport::listing_status(&host).why().is_some_and(|w| w.contains("at most 128")));
+    }
+
+    /// **A relay with no directory says so.** A self-hosted relay must not let
+    /// a game believe it can be found.
+    #[test]
+    fn an_open_relay_refuses_a_listing_and_says_where_to_list() {
+        let relay = TestRelay::start();
+        let (mut host, _) = RelayHost::host(&relay.addr()).expect("hosts");
+        host.set_listing(Some(level(12.0)));
+        let st = listing_becomes(&mut host, "refused");
+        assert_eq!(st.why(), Some(NO_DIRECTORY));
+    }
+
+    fn token_for(host: &mut RelayHost) -> [u8; 16] {
+        for _ in 0..400 {
+            let _ = host.poll();
+            if let Some(t) = host.reclaim_token() {
+                return t;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no reclaim token");
+    }
+}
+
 #[cfg(test)]
 mod limit_tests {
     use super::tests::TestRelay;

@@ -703,6 +703,17 @@ impl NetSession {
         self.transport.lobby_code()
     }
 
+    /// Put this session in the directory, or take it out — see
+    /// [`Transport::set_listing`].
+    pub fn set_listing(&mut self, listing: Option<crate::Listing>) -> Result<(), String> {
+        self.transport.set_listing(listing)
+    }
+
+    /// Where this session's listing stands — see [`Transport::listing_status`].
+    pub fn listing_status(&self) -> crate::ListingStatus {
+        self.transport.listing_status()
+    }
+
     pub fn server(transport: Box<dyn Transport>, input_map_hash: u64) -> Self {
         let mut s = Self::new(NetRole::Server, transport);
         s.input_map_hash = input_map_hash;

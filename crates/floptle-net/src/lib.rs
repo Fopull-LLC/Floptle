@@ -54,9 +54,14 @@ pub use quic::{QuicClient, QuicServer, ServerCertificate, SocketBuffers};
 #[cfg(not(target_arch = "wasm32"))]
 pub use relay::{
     HostAdmission, JoinAdmission, LobbyEnd, RelayHost, RelayLimits, RelayPolicy,
-    RelayServer, HOST_DECISION_DEADLINE, HOST_GRACE, MAX_CLIENT_RELIABLE, MAX_HOST_RELIABLE,
+    RelayServer, HOST_DECISION_DEADLINE, HOST_GRACE, LISTING_MIN_INTERVAL, MAX_CLIENT_RELIABLE,
+    MAX_HOST_RELIABLE, NO_DIRECTORY,
 };
 pub use relay_client::RelayClient;
+pub use relay_wire::{
+    Listing, ListingStatus, ListingValue, LISTING_NEEDS_A_RELAY, MAX_LISTED_PLAYERS, MAX_LISTING_DATA,
+    MAX_LISTING_JSON, MAX_LISTING_TAGS, MAX_LISTING_TEXT,
+};
 pub use predict::{PredictedState, Predictor, DEFAULT_EPSILON};
 pub use replay::{InputLog, LogEntry, LogError};
 pub use rollback::{

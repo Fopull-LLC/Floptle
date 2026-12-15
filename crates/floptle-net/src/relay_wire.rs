@@ -168,6 +168,23 @@ pub(crate) enum RelayMsg {
     /// Appended last: a relay that has never heard of it skips it, and the
     /// host is minted a fresh code as it always was.
     Reclaim { token: [u8; 16] },
+    /// Host → relay: put this lobby in the session directory, or take it out
+    /// (`None`).
+    ///
+    /// Only a lobby's host is heard; the same message from a client is
+    /// ignored. The relay checks it against the directory's limits before it
+    /// goes anywhere, and answers with [`RelayMsg::ListingState`].
+    ///
+    /// Appended last: a relay that has never heard of it skips it, and the
+    /// host's listing stays "pending" rather than anything breaking.
+    Listing { listing: Option<Listing> },
+    /// Relay → host: what became of this lobby's listing — `state` is one of
+    /// the words `net.listing()` returns, `why` the reason when it was
+    /// refused.
+    ///
+    /// A word rather than an enum, so a relay that learns a new state cannot
+    /// make an older host fail to decode the message at all. Appended last.
+    ListingState { state: String, why: Option<String> },
 }
 
 impl RelayMsg {
@@ -179,6 +196,222 @@ impl RelayMsg {
         postcard::from_bytes(bytes).ok()
     }
 }
+
+/// What a host publishes about its lobby in the session directory: tags to
+/// filter on, a few named values, and how many players it takes.
+///
+/// The relay adds everything a host could lie about — the code, the game key,
+/// how many players are really in it — so this carries only what the game
+/// alone knows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub tags: Vec<String>,
+    /// Named values, in the order the game gave them. Keys are unique.
+    pub data: Vec<(String, ListingValue)>,
+    /// The most players the session takes, host included: `maxPlayers`.
+    pub max: u32,
+}
+
+/// One value in a listing's `data`. A directory filters on these, so they are
+/// the three kinds it can compare: text, a number and a yes/no.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ListingValue {
+    Text(String),
+    Number(f64),
+    Flag(bool),
+}
+
+/// Most tags a listing may carry.
+pub const MAX_LISTING_TAGS: usize = 8;
+/// Most named values in a listing's `data`.
+pub const MAX_LISTING_DATA: usize = 16;
+/// Longest text value, in bytes.
+pub const MAX_LISTING_TEXT: usize = 128;
+/// Largest `{"tags":…,"data":…}`, as JSON. The directory allows a whole row a
+/// kilobyte; the relay adds the code, the key and the counts, and this leaves
+/// them room so a listing the engine accepts is never refused for size later.
+pub const MAX_LISTING_JSON: usize = 768;
+/// The most players a listed session may say it takes.
+pub const MAX_LISTED_PLAYERS: u32 = 1024;
+
+fn tag_ok(t: &str) -> bool {
+    (1..=32).contains(&t.len())
+        && t.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b':' | b'-'))
+}
+
+fn data_key_ok(k: &str) -> bool {
+    let b = k.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_alphabetic()
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b':' | b'-'))
+}
+
+/// `s` as a JSON string literal.
+fn json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl ListingValue {
+    /// The value as JSON. A whole number is written without a fraction, so
+    /// `level = 12` reaches the directory as `12` and compares as one.
+    pub fn json(&self, out: &mut String) {
+        match self {
+            ListingValue::Text(s) => json_str(s, out),
+            ListingValue::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => {
+                out.push_str(&format!("{}", *n as i64))
+            }
+            ListingValue::Number(n) => out.push_str(&format!("{n}")),
+            ListingValue::Flag(b) => out.push_str(if *b { "true" } else { "false" }),
+        }
+    }
+}
+
+impl Listing {
+    /// `{"tags":[…],"data":{…}}` — what the size limit is measured on.
+    pub fn json(&self) -> String {
+        let mut out = String::from("{\"tags\":[");
+        for (i, t) in self.tags.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_str(t, &mut out);
+        }
+        out.push_str("],\"data\":{");
+        for (i, (k, v)) in self.data.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            json_str(k, &mut out);
+            out.push(':');
+            v.json(&mut out);
+        }
+        out.push_str("}}");
+        out
+    }
+
+    /// Whether the directory would take this listing, and if not, a sentence
+    /// naming what is wrong. The same rules the directory applies itself, so a
+    /// refusal is said here, at the call, rather than as a dropped row later.
+    pub fn check(&self) -> Result<(), String> {
+        if self.tags.len() > MAX_LISTING_TAGS {
+            return Err(format!(
+                "a listing takes at most {MAX_LISTING_TAGS} tags, and this one has {}",
+                self.tags.len()
+            ));
+        }
+        if let Some(t) = self.tags.iter().find(|t| !tag_ok(t)) {
+            return Err(format!(
+                "the tag \"{t}\" is not one a listing can carry: 1 to 32 of a-z, 0-9, _ . : -"
+            ));
+        }
+        if self.data.len() > MAX_LISTING_DATA {
+            return Err(format!(
+                "a listing's data takes at most {MAX_LISTING_DATA} values, and this one has {}",
+                self.data.len()
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (k, v) in &self.data {
+            if !data_key_ok(k) {
+                return Err(format!(
+                    "\"{k}\" is not a name a listing's data can use: a letter, then up to 63 of \
+                     letters, digits, _ . : -"
+                ));
+            }
+            if !seen.insert(k.as_str()) {
+                return Err(format!("\"{k}\" appears twice in the listing's data"));
+            }
+            match v {
+                ListingValue::Text(s) if s.len() > MAX_LISTING_TEXT => {
+                    return Err(format!(
+                        "data.{k} is {} bytes long; a listing's text values take at most {MAX_LISTING_TEXT}",
+                        s.len()
+                    ));
+                }
+                ListingValue::Number(n) if !n.is_finite() => {
+                    return Err(format!("data.{k} is not a finite number"));
+                }
+                _ => {}
+            }
+        }
+        let n = self.json().len();
+        if n > MAX_LISTING_JSON {
+            return Err(format!(
+                "the listing is {n} bytes as JSON; the directory takes at most {MAX_LISTING_JSON}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Where a host's listing stands: what `net.listing()` reports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ListingStatus {
+    /// Not listed, and not asked to be.
+    #[default]
+    None,
+    /// Asked for, and not confirmed yet: on its way to the directory, or
+    /// waiting for the relay to come back.
+    Pending,
+    /// In the directory: a finder can see it.
+    Listed,
+    /// Turned away, with the reason.
+    Refused(String),
+}
+
+impl ListingStatus {
+    /// The word `net.listing()` returns.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ListingStatus::None => "none",
+            ListingStatus::Pending => "pending",
+            ListingStatus::Listed => "listed",
+            ListingStatus::Refused(_) => "refused",
+        }
+    }
+
+    /// Why it was refused, when it was.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            ListingStatus::Refused(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn to_wire(&self) -> RelayMsg {
+        RelayMsg::ListingState { state: self.as_str().into(), why: self.why().map(str::to_string) }
+    }
+
+    /// A state word from the relay. One this build has never heard of reads
+    /// as "pending": the listing is somewhere on its way, and nothing here
+    /// knows better.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_wire(state: &str, why: Option<String>) -> Self {
+        match state {
+            "none" => ListingStatus::None,
+            "listed" => ListingStatus::Listed,
+            "refused" => ListingStatus::Refused(why.unwrap_or_else(|| "the relay refused it".into())),
+            _ => ListingStatus::Pending,
+        }
+    }
+}
+
+/// What a transport that is not a relay host says to a listing.
+pub const LISTING_NEEDS_A_RELAY: &str =
+    "only a session hosted on a Floptle Cloud relay can be listed: net.host{ relay = \"cloud\" }";
 
 /// **How often a joiner asks again while a server wakes**.
 ///

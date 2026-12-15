@@ -122,6 +122,21 @@ pub trait Transport: Send {
     fn lobby_code(&self) -> Option<String> {
         None
     }
+
+    /// Put this session in the directory, or take it out (`None`).
+    ///
+    /// `Err` with a sentence for every transport but a relay host: a direct or
+    /// LAN host has no directory to be in. A relay host answers through
+    /// [`Transport::listing_status`], since the relay decides.
+    fn set_listing(&mut self, _listing: Option<crate::relay_wire::Listing>) -> Result<(), String> {
+        Err(crate::relay_wire::LISTING_NEEDS_A_RELAY.into())
+    }
+
+    /// Where this session's listing stands. "none" for every transport but a
+    /// relay host.
+    fn listing_status(&self) -> crate::relay_wire::ListingStatus {
+        crate::relay_wire::ListingStatus::None
+    }
 }
 
 /// A boxed transport is a transport — what lets a wrapper such as
@@ -138,6 +153,12 @@ impl Transport for Box<dyn Transport> {
     }
     fn lobby_code(&self) -> Option<String> {
         (**self).lobby_code()
+    }
+    fn set_listing(&mut self, listing: Option<crate::relay_wire::Listing>) -> Result<(), String> {
+        (**self).set_listing(listing)
+    }
+    fn listing_status(&self) -> crate::relay_wire::ListingStatus {
+        (**self).listing_status()
     }
     fn poll(&mut self) -> Vec<Incoming> {
         (**self).poll()

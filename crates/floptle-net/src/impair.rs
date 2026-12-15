@@ -193,6 +193,14 @@ impl<T: Transport> Transport for Impaired<T> {
         self.inner.lobby_code()
     }
 
+    fn set_listing(&mut self, listing: Option<crate::Listing>) -> Result<(), String> {
+        self.inner.set_listing(listing)
+    }
+
+    fn listing_status(&self) -> crate::ListingStatus {
+        self.inner.listing_status()
+    }
+
     fn stats(&self, peer: PeerId) -> LinkStats {
         let mut s = self.inner.stats(peer);
         let imp = self.knob.get();
