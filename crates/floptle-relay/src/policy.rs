@@ -30,11 +30,11 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use floptle_net::{HostAdmission, JoinAdmission, RelayPolicy};
+use floptle_net::{HostAdmission, JoinAdmission, Listing, ListingStatus, RelayPolicy};
 
 use crate::boxstats::{self, RelayBox};
-use crate::control::{ControlError, ControlPlane, HostAddress, KeyRow, KeyState, KeyTable, UsageSample,
-                     FREE_TIER_CCU};
+use crate::control::{ControlError, ControlPlane, HostAddress, KeyRow, KeyState, KeyTable, ListingRow,
+                     ListingsReply, UsageSample, FREE_TIER_CCU};
 
 /// How often the key snapshot refreshes. Revocation propagates within this,
 /// comfortably inside the contract's 60 s.
@@ -52,6 +52,20 @@ pub const FAIL_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// keeps a running sample and flushes on this timer: **send the batch, not the
 /// event.**
 pub const USAGE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The soonest a changed listing set is sent again after the last PUT. The
+/// directory's contract: on change, at most every two seconds.
+pub const LISTING_PUT_MIN: Duration = Duration::from_secs(2);
+/// How often the set is sent even when nothing changed. The directory forgets
+/// a box's listings 45 s after its last PUT, so this keeps them alive with two
+/// misses to spare.
+pub const LISTING_HEARTBEAT: Duration = Duration::from_secs(15);
+
+/// A lobby in the directory, as this relay holds it.
+struct Listed {
+    listing: Listing,
+    deployment: Option<String>,
+}
 
 /// A cold-path lookup that has not come back yet.
 struct InFlight {
@@ -83,6 +97,8 @@ pub type StatusHandle = Arc<Mutex<Status>>;
 enum Done {
     Pulled(Result<crate::control::KeySnapshot, ControlError>),
     Authorized(String, Result<KeyRow, ControlError>),
+    /// A listings PUT came back: the codes it carried, and the answer.
+    Listed(Vec<String>, Result<ListingsReply, ControlError>),
 }
 
 /// Floptle Cloud's admission policy.
@@ -202,6 +218,29 @@ pub struct CloudPolicy {
     /// error, not an outage — and until a snapshot has ever landed it is the
     /// difference between a managed relay and an untracked one.
     denied: bool,
+    /// **The session directory, as this box publishes it**: code → listing.
+    /// Only lobbies whose host is here; a host that drops is taken out by the
+    /// relay and put back when it returns.
+    listings: HashMap<String, Listed>,
+    /// When each lobby was first listed, unix seconds — the finder's `age`.
+    /// Kept while its host is away and through changes; gone with the lobby.
+    listed_since: HashMap<String, u64>,
+    /// The relay's round trip to each listed lobby's host.
+    host_rtt: HashMap<String, u32>,
+    /// What each host was last told about its listing, so it is told again
+    /// only when that changes.
+    listing_told: HashMap<String, ListingStatus>,
+    /// Outcomes waiting to be pushed to hosts.
+    listing_out: Vec<(String, ListingStatus)>,
+    /// The set has changed since the last PUT. True at start: a relay that
+    /// restarted has no lobbies, and the directory should hear that now
+    /// rather than 45 s from now, when it would have sent players to codes
+    /// that are gone.
+    listings_dirty: bool,
+    last_listing_put: Option<Instant>,
+    listing_put_in_flight: bool,
+    /// The last PUT failed; said once, then again on recovery.
+    listing_put_failing: bool,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     /// What the operator sees, updated every tick.
@@ -256,6 +295,15 @@ impl CloudPolicy {
             host_notices: Vec::new(),
             warned: HashSet::new(),
             denied: false,
+            listings: HashMap::new(),
+            listed_since: HashMap::new(),
+            host_rtt: HashMap::new(),
+            listing_told: HashMap::new(),
+            listing_out: Vec::new(),
+            listings_dirty: true,
+            last_listing_put: None,
+            listing_put_in_flight: false,
+            listing_put_failing: false,
             tx,
             rx,
             status: Arc::new(Mutex::new(Status::default())),
@@ -387,6 +435,74 @@ impl CloudPolicy {
         });
     }
 
+    /// This box's listings as the directory wants them: one row per listed
+    /// lobby whose key is known, with the players the relay counts.
+    fn listing_rows(&self) -> Vec<ListingRow> {
+        let mut rows: Vec<ListingRow> = self
+            .listings
+            .iter()
+            .filter_map(|(code, l)| {
+                let key = self.of_lobby.get(code)?;
+                // Counted the one way `host_seat` defines, the same as the
+                // usage report: a dedicated server is not a player.
+                let players = (self.live.get(code).copied().unwrap_or(0) + self.host_seat(code))
+                    .min(floptle_net::MAX_LISTED_PLAYERS);
+                Some(ListingRow {
+                    code: code.clone(),
+                    key: key.clone(),
+                    players,
+                    // Never fewer than are in it: the directory drops a row
+                    // whose players exceed its max, and a lobby the relay let
+                    // one more into is still a real lobby.
+                    max: l.listing.max.clamp(players.max(1), floptle_net::MAX_LISTED_PLAYERS),
+                    dedicated: self.dedicated.contains(code),
+                    deployment_id: l.deployment.clone(),
+                    host_rtt_ms: self.host_rtt.get(code).copied(),
+                    listed_at: self.listed_since.get(code).copied().unwrap_or_else(unix_now),
+                    listing: l.listing.clone(),
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| a.code.cmp(&b.code));
+        rows
+    }
+
+    /// Send the listings when they are due: soon after a change, and on the
+    /// heartbeat while there are any.
+    fn maybe_put_listings(&mut self) {
+        if self.listing_put_in_flight {
+            return;
+        }
+        let due = match self.last_listing_put.map(|t| t.elapsed()) {
+            None => true,
+            Some(e) => {
+                (self.listings_dirty && e >= LISTING_PUT_MIN) || (!self.listings.is_empty() && e >= LISTING_HEARTBEAT)
+            }
+        };
+        if !due {
+            return;
+        }
+        let rows = self.listing_rows();
+        let codes: Vec<String> = rows.iter().map(|r| r.code.clone()).collect();
+        self.listings_dirty = false;
+        self.last_listing_put = Some(Instant::now());
+        self.listing_put_in_flight = true;
+        let (c, tx) = (self.control.clone(), self.tx.clone());
+        let at = unix_now();
+        std::thread::spawn(move || {
+            let r = c.put_listings(at, &rows);
+            let _ = tx.send(Done::Listed(codes, r));
+        });
+    }
+
+    /// Tell a host where its listing stands, when that changed.
+    fn tell_listing(&mut self, code: &str, st: ListingStatus) {
+        if self.listing_told.get(code) != Some(&st) {
+            self.listing_told.insert(code.to_string(), st.clone());
+            self.listing_out.push((code.to_string(), st));
+        }
+    }
+
     fn spawn_authorize(&mut self, key: &str) {
         if self.cold.contains_key(key) {
             return;
@@ -482,6 +598,44 @@ impl CloudPolicy {
                         self.say(format!(
                             "key snapshot: still failing ({e:?}) — serving the last one ({age_s}s old)"
                         ));
+                    }
+                }
+                Done::Listed(codes, Ok(reply)) => {
+                    self.listing_put_in_flight = false;
+                    if self.listing_put_failing {
+                        self.listing_put_failing = false;
+                        self.say("session directory: listings are reaching fopull.com again".into());
+                    }
+                    let dropped: HashMap<String, String> =
+                        reply.dropped.into_iter().map(|d| (d.code, d.reason)).collect();
+                    for code in codes {
+                        // Withdrawn while the PUT was out: nothing to say.
+                        if !self.listings.contains_key(&code) {
+                            continue;
+                        }
+                        let st = match dropped.get(&code) {
+                            Some(reason) => {
+                                if !matches!(self.listing_told.get(&code), Some(ListingStatus::Refused(_))) {
+                                    self.say(format!("lobby {code}: the directory dropped its listing ({reason})"));
+                                }
+                                ListingStatus::Refused(crate::control::dropped_listing_sentence(reason))
+                            }
+                            None => ListingStatus::Listed,
+                        };
+                        self.tell_listing(&code, st);
+                    }
+                }
+                Done::Listed(codes, Err(e)) => {
+                    self.listing_put_in_flight = false;
+                    // Sent again on the change cadence while there is
+                    // anything to say. The hosts stay "pending": nothing has
+                    // said they are findable. A clear that failed with nothing
+                    // listed is not retried; the directory forgets a silent
+                    // box on its own.
+                    self.listings_dirty |= !codes.is_empty() || !self.listings.is_empty();
+                    if !self.listing_put_failing {
+                        self.listing_put_failing = true;
+                        self.say(format!("session directory: could not publish listings ({e:?}); retrying"));
                     }
                 }
                 Done::Authorized(key, Ok(row)) => {
@@ -769,7 +923,48 @@ impl RelayPolicy for CloudPolicy {
         self.dedicated.insert(code.to_string());
     }
 
+    fn lobby_listed(&mut self, code: &str, listing: &Listing, deployment: Option<&str>) -> ListingStatus {
+        // The directory files a listing under its game key; a lobby with none
+        // could not be filed anywhere. A managed relay refuses a keyless host
+        // before it gets this far, so this is belt and braces.
+        if !self.of_lobby.contains_key(code) {
+            return ListingStatus::Refused("only a lobby hosted with a game key can be listed".into());
+        }
+        self.listings.insert(
+            code.to_string(),
+            Listed { listing: listing.clone(), deployment: deployment.map(str::to_string) },
+        );
+        self.listed_since.entry(code.to_string()).or_insert_with(unix_now);
+        self.listings_dirty = true;
+        // Not "listed" until the directory has taken it; until then the host
+        // hears "pending". Forgetting what it was told makes the next answer
+        // reach it even if it is the same one it had before.
+        self.listing_told.insert(code.to_string(), ListingStatus::Pending);
+        ListingStatus::Pending
+    }
+
+    fn lobby_unlisted(&mut self, code: &str) {
+        if self.listings.remove(code).is_some() {
+            self.listings_dirty = true;
+        }
+        self.listing_told.remove(code);
+    }
+
+    fn host_rtt(&mut self, code: &str, rtt_ms: u32) {
+        self.host_rtt.insert(code.to_string(), rtt_ms);
+    }
+
+    fn take_listing_states(&mut self) -> Vec<(String, ListingStatus)> {
+        std::mem::take(&mut self.listing_out)
+    }
+
     fn lobby_closed(&mut self, code: &str) {
+        if self.listings.remove(code).is_some() {
+            self.listings_dirty = true;
+        }
+        self.listed_since.remove(code);
+        self.host_rtt.remove(code);
+        self.listing_told.remove(code);
         self.live.remove(code);
         self.dedicated.remove(code);
         self.host_of.remove(code);
@@ -827,6 +1022,7 @@ impl RelayPolicy for CloudPolicy {
         if due {
             self.spawn_pull();
         }
+        self.maybe_put_listings();
         if self.last_usage.elapsed() >= USAGE_INTERVAL {
             // How long this window actually was, before the clock is reset —
             // the rates below are per second and a hardcoded USAGE_INTERVAL
@@ -999,6 +1195,11 @@ pub fn host_at_cap_notice(ceiling: u32, tier: &str, game: &str) -> String {
     s
 }
 
+/// Seconds since 1970, for the directory's `at` and `listed_at`.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
 /// Bytes as an operator reads them.
 /// The 95th percentile of `v`, or `None` when there is nothing to take one of.
 ///
@@ -1073,6 +1274,10 @@ mod tests {
         wakes: Mutex<Vec<String>>,
         /// Make `wake` answer as an unreachable control plane.
         wake_fails: Mutex<bool>,
+        /// Every listings PUT: its `at`, and its rows.
+        listing_puts: Mutex<Vec<(u64, Vec<ListingRow>)>>,
+        /// Codes the directory drops, with the reason it gives.
+        drops: Mutex<HashMap<String, String>>,
     }
 
     fn row(key: &str, limit: u32) -> KeyRow {
@@ -1123,6 +1328,18 @@ mod tests {
             }
             self.wakes.lock().unwrap().push(code.to_string());
             Ok(crate::control::WakeOutcome::Woken)
+        }
+
+        fn put_listings(&self, at: u64, rows: &[ListingRow]) -> Result<ListingsReply, ControlError> {
+            self.listing_puts.lock().unwrap().push((at, rows.to_vec()));
+            let drops = self.drops.lock().unwrap();
+            let dropped: Vec<crate::control::DroppedListing> = rows
+                .iter()
+                .filter_map(|r| {
+                    drops.get(&r.code).map(|why| crate::control::DroppedListing { code: r.code.clone(), reason: why.clone() })
+                })
+                .collect();
+            Ok(ListingsReply { accepted: (rows.len() - dropped.len()) as u32, dropped })
         }
 
         fn report_usage(
@@ -1246,6 +1463,139 @@ mod tests {
         let posts = fake.usage_posts.lock().unwrap().clone();
         assert_eq!(posts.len(), 1, "one batch for the whole region, got {posts:?}");
         posts[0].clone()
+    }
+
+    fn listing(level: f64) -> Listing {
+        Listing {
+            tags: vec!["invaders".into()],
+            data: vec![
+                ("area".into(), floptle_net::ListingValue::Text("Sorrowful Fields".into())),
+                ("level".into(), floptle_net::ListingValue::Number(level)),
+            ],
+            max: 4,
+        }
+    }
+
+    /// Make the listings due now and return the PUT that goes out.
+    fn put_now(p: &mut CloudPolicy, fake: &Arc<Fake>) -> (u64, Vec<ListingRow>) {
+        // Whatever an earlier tick sent has to have come back first.
+        assert!(settle(p, |p| !p.listing_put_in_flight), "a listings PUT never came back");
+        fake.listing_puts.lock().unwrap().clear();
+        p.last_listing_put = Some(Instant::now() - LISTING_HEARTBEAT - Duration::from_millis(1));
+        p.listings_dirty = true;
+        assert!(settle(p, |_| !fake.listing_puts.lock().unwrap().is_empty()), "no listings PUT went out");
+        assert!(settle(p, |p| !p.listing_put_in_flight), "the PUT never came back");
+        let puts = fake.listing_puts.lock().unwrap().clone();
+        assert_eq!(puts.len(), 1, "one PUT for the whole box: {puts:?}");
+        puts[0].clone()
+    }
+
+    /// **The PUT is the contract's example, built from what the relay holds.**
+    /// The host said the tags, the data and the most players; the relay
+    /// supplied the code, the key, the players actually in it and the round
+    /// trip, and the body is the contract's golden JSON with only the key and
+    /// the timestamps changed. The host hears "pending" at once and "listed"
+    /// once the directory took it.
+    #[test]
+    fn a_listed_lobby_goes_out_as_the_contracts_row_and_its_host_hears_listed() {
+        let fake = Arc::new(Fake::default());
+        let mut p = lobby_with(&fake, 20, 1);
+        assert_eq!(p.lobby_listed("UABCDE", &listing(12.0), None), ListingStatus::Pending);
+        p.host_rtt("UABCDE", 38);
+        let (at, rows) = put_now(&mut p, &fake);
+        let golden: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"at":{at},"listings":[
+              {{"code":"UABCDE","key":"{KEY}","players":2,"max":4,"dedicated":false,
+               "deployment_id":null,"host_rtt_ms":38,"listed_at":{},
+               "tags":["invaders"],"data":{{"area":"Sorrowful Fields","level":12}}}}]}}"#,
+            rows[0].listed_at
+        ))
+        .unwrap();
+        assert_eq!(crate::control::listings_body(at, &rows), golden);
+        assert!(rows[0].listed_at <= at && at - rows[0].listed_at < 60, "listed_at is when it was listed");
+        assert_eq!(p.take_listing_states(), [("UABCDE".to_string(), ListingStatus::Listed)]);
+
+        // Counted: a second player is in the next PUT, and the host is not
+        // told "listed" again for it.
+        p.peer_joined("UABCDE");
+        let (_, rows) = put_now(&mut p, &fake);
+        assert_eq!(rows[0].players, 3);
+        assert!(p.take_listing_states().is_empty(), "the host was told the same thing twice");
+
+        // Unlisted: the next PUT is the empty set, which clears the box.
+        p.lobby_unlisted("UABCDE");
+        let (_, rows) = put_now(&mut p, &fake);
+        assert!(rows.is_empty(), "a withdrawn listing was sent again: {rows:?}");
+    }
+
+    /// **A row the directory dropped reaches the host as "refused", with the
+    /// reason** — the one place a developer can learn their key is not one
+    /// the directory knows.
+    #[test]
+    fn a_dropped_row_is_refused_to_its_host_with_the_reason() {
+        let fake = Arc::new(Fake::default());
+        let mut p = lobby_with(&fake, 20, 0);
+        fake.drops.lock().unwrap().insert("UABCDE".into(), "unknown_key".into());
+        p.lobby_listed("UABCDE", &listing(12.0), None);
+        let _ = put_now(&mut p, &fake);
+        let said = p.take_listing_states();
+        match said.as_slice() {
+            [(code, ListingStatus::Refused(why))] => {
+                assert_eq!(code, "UABCDE");
+                assert!(why.contains("does not know this game's key") && why.contains("unknown_key"), "{why}");
+            }
+            other => panic!("the host was not told its listing was refused: {other:?}"),
+        }
+    }
+
+    /// **Sent on change, and on the heartbeat while anything is listed**, and
+    /// never faster than every two seconds — the directory's contract. A
+    /// relay with nothing listed sends nothing on the heartbeat.
+    #[test]
+    fn listings_go_out_on_change_and_on_the_heartbeat_and_no_faster() {
+        let fake = Arc::new(Fake::default());
+        let mut p = lobby_with(&fake, 20, 0);
+        assert!(settle(&mut p, |p| !p.listing_put_in_flight && p.last_listing_put.is_some()));
+        // The first PUT clears whatever a previous process left behind.
+        assert!(fake.listing_puts.lock().unwrap().iter().any(|(_, r)| r.is_empty()), "a restarted relay did not clear its set");
+        fake.listing_puts.lock().unwrap().clear();
+        // Nothing listed: the heartbeat interval passes and nothing is sent.
+        p.last_listing_put = Some(Instant::now() - LISTING_HEARTBEAT - Duration::from_millis(1));
+        for _ in 0..20 {
+            p.tick();
+        }
+        // A PUT runs on a worker; let anything that was sent come back before
+        // asserting nothing was.
+        assert!(settle(&mut p, |p| !p.listing_put_in_flight));
+        assert!(fake.listing_puts.lock().unwrap().is_empty(), "an empty set went out on the heartbeat");
+        // A change inside two seconds of the last PUT waits.
+        p.last_listing_put = Some(Instant::now());
+        p.lobby_listed("UABCDE", &listing(12.0), None);
+        for _ in 0..20 {
+            p.tick();
+        }
+        assert!(settle(&mut p, |p| !p.listing_put_in_flight));
+        assert!(fake.listing_puts.lock().unwrap().is_empty(), "a change went out inside two seconds");
+        p.last_listing_put = Some(Instant::now() - LISTING_PUT_MIN);
+        assert!(settle(&mut p, |_| !fake.listing_puts.lock().unwrap().is_empty()), "the change never went out");
+        assert!(settle(&mut p, |p| !p.listing_put_in_flight));
+        // Unchanged, it goes again on the heartbeat, so the directory does not
+        // forget it.
+        fake.listing_puts.lock().unwrap().clear();
+        p.last_listing_put = Some(Instant::now() - LISTING_HEARTBEAT);
+        assert!(settle(&mut p, |_| !fake.listing_puts.lock().unwrap().is_empty()), "no heartbeat");
+    }
+
+    /// A dedicated server lists with nobody in it counted as a player.
+    #[test]
+    fn a_dedicated_server_lists_as_dedicated_with_no_seat_for_itself() {
+        let fake = Arc::new(Fake::default());
+        let mut p = lobby_with(&fake, 20, 0);
+        p.host_is_dedicated("UABCDE");
+        p.lobby_listed("UABCDE", &listing(12.0), Some("dep_1"));
+        let (_, rows) = put_now(&mut p, &fake);
+        assert_eq!((rows[0].players, rows[0].dedicated), (0, true));
+        assert_eq!(rows[0].deployment_id.as_deref(), Some("dep_1"));
     }
 
     /// Force a flush and hand back the `box` object that rode with it.

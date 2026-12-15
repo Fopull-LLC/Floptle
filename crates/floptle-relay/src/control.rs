@@ -498,6 +498,100 @@ mod box_tests {
     }
 }
 
+/// One lobby's row in the listings PUT: what the game said about itself, and
+/// what only the relay knows — the code, the key it was hosted with, and how
+/// many players are really in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListingRow {
+    pub code: String,
+    pub key: String,
+    pub players: u32,
+    pub max: u32,
+    pub dedicated: bool,
+    pub deployment_id: Option<String>,
+    /// The relay's round trip to the host. `None` until one has been measured,
+    /// which goes out as `null` rather than a made-up zero.
+    pub host_rtt_ms: Option<u32>,
+    /// Unix seconds, when this lobby was first listed.
+    pub listed_at: u64,
+    pub listing: floptle_net::Listing,
+}
+
+/// A listing value as JSON. A whole number goes as an integer, so `12` stays
+/// `12` for a finder comparing against `12`.
+pub(crate) fn listing_value(v: &floptle_net::ListingValue) -> serde_json::Value {
+    use floptle_net::ListingValue as V;
+    match v {
+        V::Text(s) => s.clone().into(),
+        V::Number(n) if n.fract() == 0.0 && n.abs() < 9.0e15 => (*n as i64).into(),
+        V::Number(n) => serde_json::Number::from_f64(*n).map(serde_json::Value::Number).unwrap_or_default(),
+        V::Flag(b) => (*b).into(),
+    }
+}
+
+/// One row of the listings PUT, under the names the contract gives them.
+fn listing_row(r: &ListingRow) -> serde_json::Value {
+    let data: serde_json::Map<String, serde_json::Value> =
+        r.listing.data.iter().map(|(k, v)| (k.clone(), listing_value(v))).collect();
+    serde_json::json!({
+        "code": r.code,
+        "key": r.key,
+        "players": r.players,
+        "max": r.max,
+        "dedicated": r.dedicated,
+        "deployment_id": r.deployment_id,
+        "host_rtt_ms": r.host_rtt_ms,
+        "listed_at": r.listed_at,
+        "tags": r.listing.tags,
+        "data": data,
+    })
+}
+
+/// The whole listings PUT: this box's complete set, which replaces whatever
+/// it said before. An empty set clears it.
+pub fn listings_body(at: u64, rows: &[ListingRow]) -> serde_json::Value {
+    serde_json::json!({
+        "at": at,
+        "listings": rows.iter().map(listing_row).collect::<Vec<_>>(),
+    })
+}
+
+/// What the directory said to a listings PUT: how many rows it took, and
+/// each one it dropped with the reason.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ListingsReply {
+    #[serde(default)]
+    pub accepted: u32,
+    #[serde(default)]
+    pub dropped: Vec<DroppedListing>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct DroppedListing {
+    pub code: String,
+    pub reason: String,
+}
+
+/// **What a host is told when the directory dropped its row**, by the
+/// directory's reason. The host reads this through `net.listing()`, so it is
+/// a sentence a developer can act on, with the directory's own word after it
+/// for searching.
+pub fn dropped_listing_sentence(reason: &str) -> String {
+    let say = match reason {
+        "unknown_key" => {
+            "Floptle Cloud does not know this game's key, so the session cannot be listed. Check \
+             project.ron, or connect the project at fopull.com/cloud"
+        }
+        "revoked_key" => {
+            "this game's key has been revoked, so the session cannot be listed. Connect the project \
+             again at fopull.com/cloud and ship a build with the new key"
+        }
+        "bad_code" | "bad_counts" => "the directory did not accept this relay's description of the session",
+        _ => "the directory refused this listing",
+    };
+    format!("{say} ({reason})")
+}
+
 /// Why a control-plane call did not answer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlError {
@@ -533,6 +627,17 @@ pub trait ControlPlane: Send + Sync {
     /// refusing is honest.
     fn wake(&self, _code: &str) -> Result<WakeOutcome, ControlError> {
         Err(ControlError::Unavailable("this control plane cannot wake".into()))
+    }
+
+    /// **Replace this box's listings in the session directory** with `rows`.
+    /// An empty set clears them. The directory judges rows one at a time and
+    /// says which it dropped.
+    ///
+    /// Defaulted to "no directory", so a control plane that predates it — and
+    /// every fake that does not care — keeps compiling and simply lists
+    /// nothing.
+    fn put_listings(&self, _at: u64, _rows: &[ListingRow]) -> Result<ListingsReply, ControlError> {
+        Err(ControlError::Unavailable("this control plane keeps no session directory".into()))
     }
 
     /// Report usage, and what this box looks like while carrying it.
@@ -579,6 +684,13 @@ impl HttpControl {
         let reply: AuthorizeReply =
             serde_json::from_str(body).map_err(|e| ControlError::Malformed(e.to_string()))?;
         Ok(reply.into_row(key))
+    }
+
+    /// The listings PUT's answer. A 200 whose body does not parse is
+    /// `Malformed`, never "everything accepted": a host must not be told it is
+    /// findable on the strength of an answer nobody could read.
+    fn parse_listings_reply(body: &str) -> Result<ListingsReply, ControlError> {
+        serde_json::from_str(body).map_err(|e| ControlError::Malformed(e.to_string()))
     }
 
     /// Turn a ureq outcome into our two-way split.
@@ -642,6 +754,18 @@ impl ControlPlane for HttpControl {
             v.get("woken").and_then(|w| w.as_bool()).unwrap_or(false),
             v.get("reason").and_then(|r| r.as_str()),
         ))
+    }
+
+    fn put_listings(&self, at: u64, rows: &[ListingRow]) -> Result<ListingsReply, ControlError> {
+        let body = Self::body(
+            self.agent()
+                .put(&self.url(&format!("/cloud/relay/{}/listings", self.region)))
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("Accept", "application/json")
+                .set("X-Floptle-Cloud", "1")
+                .send_json(listings_body(at, rows)),
+        )?;
+        Self::parse_listings_reply(&body)
     }
 
     fn report_usage(
@@ -813,6 +937,109 @@ mod shape_tests {
         let row: KeyRow =
             serde_json::from_str(r#"{"key":"fk_live_OLD","state":"deprecated"}"#).expect("parses");
         assert!(row.may_host(), "rotation has a grace window and this is it");
+    }
+
+    /// **The listings PUT is the contract's example, byte for byte in meaning.**
+    /// The body below is copied from `contracts/cloud-sessions.md` §1; the row
+    /// is built from the same facts the policy holds, and the two must be the
+    /// same JSON.
+    #[test]
+    fn the_listings_put_is_the_contracts_example() {
+        use floptle_net::{Listing, ListingValue as V};
+        let golden: serde_json::Value = serde_json::from_str(
+            r#"{"at":1765700000,"listings":[
+              {"code":"UABCDE","key":"fk_live_X","players":2,"max":4,"dedicated":false,
+               "deployment_id":null,"host_rtt_ms":38,"listed_at":1765699000,
+               "tags":["invaders"],"data":{"area":"Sorrowful Fields","level":12}}]}"#,
+        )
+        .unwrap();
+        let row = ListingRow {
+            code: "UABCDE".into(),
+            key: "fk_live_X".into(),
+            players: 2,
+            max: 4,
+            dedicated: false,
+            deployment_id: None,
+            host_rtt_ms: Some(38),
+            listed_at: 1765699000,
+            listing: Listing {
+                tags: vec!["invaders".into()],
+                data: vec![("area".into(), V::Text("Sorrowful Fields".into())), ("level".into(), V::Number(12.0))],
+                max: 4,
+            },
+        };
+        assert_eq!(listings_body(1765700000, &[row]), golden);
+        // A fractional number stays one, and an empty set is a clear.
+        let half = listing_value(&V::Number(0.5));
+        assert_eq!(half, serde_json::json!(0.5));
+        assert_eq!(listings_body(7, &[]), serde_json::json!({"at":7,"listings":[]}));
+    }
+
+    /// **The PUT goes where the contract says, as the relay.** Against a
+    /// local stand-in for fopull.com: the method, the path with the region,
+    /// the box token, the version header and the body are all as written, and
+    /// the answer comes back read.
+    #[test]
+    fn the_listings_put_reaches_the_regions_path_with_the_box_token() {
+        use std::io::{Read as _, Write as _};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
+        let seen = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Head and body may arrive in separate reads.
+            while !String::from_utf8_lossy(&req).contains("\"listings\"") {
+                let n = c.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let body = br#"{"accepted":0,"dropped":[{"code":"UABCDE","reason":"revoked_key"}]}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = c.write_all(head.as_bytes());
+            let _ = c.write_all(body);
+            String::from_utf8_lossy(&req).to_string()
+        });
+        let control = HttpControl::new(&base, "us-east", "fb_TOKEN", Duration::from_secs(5));
+        let row = ListingRow {
+            code: "UABCDE".into(),
+            key: "fk_live_X".into(),
+            players: 1,
+            max: 2,
+            dedicated: true,
+            deployment_id: Some("dep_9".into()),
+            host_rtt_ms: None,
+            listed_at: 5,
+            listing: floptle_net::Listing { tags: vec![], data: vec![], max: 2 },
+        };
+        let reply = control.put_listings(9, std::slice::from_ref(&row)).expect("an answer");
+        assert_eq!(reply.dropped[0].reason, "revoked_key");
+        let req = seen.join().unwrap();
+        let lower = req.to_ascii_lowercase();
+        assert!(req.starts_with("PUT /api/floptle/v1/cloud/relay/us-east/listings "), "{req}");
+        assert!(lower.contains("authorization: bearer fb_token"), "{req}");
+        assert!(lower.contains("x-floptle-cloud: 1"), "{req}");
+        let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body, listings_body(9, &[row]));
+        assert_eq!(body["listings"][0]["host_rtt_ms"], serde_json::Value::Null, "unmeasured is null, not zero");
+    }
+
+    /// The PUT's answer, from the contract: 200 with the rows it dropped and
+    /// why.
+    #[test]
+    fn the_listings_reply_carries_each_dropped_row_and_its_reason() {
+        let r = HttpControl::parse_listings_reply(r#"{"accepted":1,"dropped":[{"code":"UXXXXX","reason":"unknown_key"}]}"#)
+            .expect("the §1 answer");
+        assert_eq!(r.accepted, 1);
+        assert_eq!(r.dropped, [DroppedListing { code: "UXXXXX".into(), reason: "unknown_key".into() }]);
+        assert!(dropped_listing_sentence("unknown_key").contains("does not know this game's key"));
+        assert!(dropped_listing_sentence("something_new").ends_with("(something_new)"));
+        assert!(matches!(HttpControl::parse_listings_reply("<html>"), Err(ControlError::Malformed(_))));
     }
 
     /// The per-key byte budget is optional both ways: absent on every key the

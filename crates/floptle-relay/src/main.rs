@@ -15,6 +15,8 @@ mod boxstats;
 mod control;
 mod policy;
 mod tls;
+#[cfg(test)]
+mod directory_tests;
 
 use std::sync::Arc;
 use std::time::Duration;

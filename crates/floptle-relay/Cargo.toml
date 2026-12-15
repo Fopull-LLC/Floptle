@@ -18,5 +18,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# The engine's own directory search, for the end-to-end test that lists a
+# lobby here and finds it the way a game does.
+floptle-account = { path = "../floptle-account" }
 # Mints the certificate pairs the watch tests write to disk.
 rcgen = "0.13"

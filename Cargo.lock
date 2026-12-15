@@ -2027,6 +2027,7 @@ dependencies = [
 name = "floptle-relay"
 version = "0.121.0"
 dependencies = [
+ "floptle-account",
  "floptle-net",
  "rcgen",
  "serde",
