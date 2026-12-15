@@ -40,6 +40,8 @@ pub mod collections;
 /// The managed relay regions, and the letter each one's lobby codes start
 /// with. The one Cloud call that needs no account.
 pub mod regions;
+/// The session directory: finding a Floptle Cloud game to join without a code.
+pub mod sessions;
 // The browser sign-in (contract §6). Compiled everywhere so its protocol
 // tests run on the desktop; only its `fetch`/`location` layer is wasm-only.
 pub mod web_auth;
