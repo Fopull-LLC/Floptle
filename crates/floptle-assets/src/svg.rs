@@ -47,8 +47,21 @@ pub fn looks_like_svg(bytes: &[u8]) -> bool {
 }
 
 /// Parse an SVG document.
+///
+/// A well-formed document of no size (`width="0" height="0"`, or a zero
+/// `viewBox`) is an empty picture, not a broken one: Scratch exports a blank
+/// costume that way. It parses as one transparent pixel, so it draws nothing
+/// and nothing reports it. The parser itself refuses such a document, saying
+/// only that its size is invalid.
 pub fn parse(bytes: &[u8]) -> Result<usvg::Tree, String> {
-    usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default()).map_err(|e| e.to_string())
+    let opts = usvg::Options::default();
+    match usvg::Tree::from_data(bytes, &opts, &usvg::Resolvers::default()) {
+        Err(usvg::Error::InvalidSize) => {
+            const EMPTY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+            usvg::Tree::from_str(EMPTY, &opts, &usvg::Resolvers::default()).map_err(|e| e.to_string())
+        }
+        r => r.map_err(|e| e.to_string()),
+    }
 }
 
 /// The size `tree` was authored at, in whole pixels, at least one each way:
@@ -158,6 +171,17 @@ pub fn next_bucket(current: u32, want: f32, max: u32, below: &mut u32) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A blank Scratch costume, `width="0" height="0"`, parses as an empty
+    /// picture that draws nothing, where the parser alone refused it.
+    #[test]
+    fn a_zero_size_svg_is_an_empty_picture() {
+        let empty = r#"<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0,0,0,0"><g fill="none" stroke="none"/></svg>"#;
+        let tree = parse(empty.as_bytes()).expect("an empty costume was refused");
+        let t = rasterize(&tree, 4, 4);
+        assert!(t.pixels.chunks(4).all(|p| p[3] == 0), "an empty picture drew something");
+        assert!(parse(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><!-- a -- b --></svg>").is_err(), "a broken SVG parsed");
+    }
 
     fn px(t: &TextureData, x: u32, y: u32) -> [u8; 4] {
         let i = ((y * t.width + x) * 4) as usize;

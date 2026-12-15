@@ -1759,6 +1759,11 @@ mod tests {
         let good = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\"/></svg>";
         std::fs::write(d.join("sprites/good.svg"), good).unwrap();
         std::fs::write(d.join("sprites/bad.svg"), good.replace("<rect", "<!-- cell 0 -- roll --><rect")).unwrap();
+        // A blank Scratch costume: well-formed, of no size. An empty picture,
+        // not a broken one.
+        let empty = "<svg version=\"1.1\" xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\" \
+                     viewBox=\"0,0,0,0\"><g fill=\"none\" stroke=\"none\"/></svg>";
+        std::fs::write(d.join("sprites/empty.svg"), empty).unwrap();
         let r = examine(&d);
         let bad: Vec<&Finding> = r.findings.iter().filter(|f| f.file.as_deref() == Some("sprites/bad.svg")).collect();
         assert_eq!(bad.len(), 1, "the broken SVG was not reported once: {:?}", r.findings);
@@ -1766,6 +1771,11 @@ mod tests {
         assert!(
             !r.findings.iter().any(|f| f.file.as_deref() == Some("sprites/good.svg")),
             "the good SVG was reported: {:?}",
+            r.findings
+        );
+        assert!(
+            !r.findings.iter().any(|f| f.file.as_deref() == Some("sprites/empty.svg")),
+            "an empty 0x0 SVG was reported as broken: {:?}",
             r.findings
         );
         let _ = std::fs::remove_dir_all(&d);
