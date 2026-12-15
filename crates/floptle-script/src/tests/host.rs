@@ -1651,12 +1651,19 @@ fn scripts_that_each_use_most_of_the_budget_both_keep_running() {
     let mut host = ScriptHost::new();
     host.set_script_budget(budget);
     // Calibrate N to about 60% of the budget of this thread's CPU per script.
-    host.lua.globals().set("N", 100_000).unwrap();
-    host.run(&mut world, &dir, 1.0 / 60.0, 0.0);
-    let c0 = crate::budget::thread_cpu().expect("this platform has a thread clock");
-    host.run(&mut world, &dir, 1.0 / 60.0, 0.0);
-    let per = (crate::budget::thread_cpu().unwrap() - c0).as_secs_f64().max(1e-4) / 2.0;
-    let n = (100_000.0 * budget.as_secs_f64() * 0.6 / per) as i64;
+    // One short pass scaled up a hundredfold carried its noise with it: on a
+    // busy CI runner a script calibrated to 60% ran the whole budget. So
+    // measure passes a fifth of the budget long, and keep the slowest.
+    let pass_cpu = |host: &mut ScriptHost, world: &mut World, n: i64| {
+        host.lua.globals().set("N", n).unwrap();
+        let c0 = crate::budget::thread_cpu().expect("this platform has a thread clock");
+        host.run(world, &dir, 1.0 / 60.0, 0.0);
+        (crate::budget::thread_cpu().unwrap() - c0).as_secs_f64().max(1e-4) / 2.0 / n as f64
+    };
+    let rough = pass_cpu(&mut host, &mut world, 100_000);
+    let n1 = (budget.as_secs_f64() * 0.2 / rough) as i64;
+    let per_i = (0..3).map(|_| pass_cpu(&mut host, &mut world, n1)).fold(0.0, f64::max);
+    let n = (budget.as_secs_f64() * 0.6 / per_i) as i64;
     host.lua.globals().set("N", n).unwrap();
     for f in 0..3 {
         host.run(&mut world, &dir, 1.0 / 60.0, f as f32 / 60.0);
@@ -1664,7 +1671,7 @@ fn scripts_that_each_use_most_of_the_budget_both_keep_running() {
     }
     for e in &workers {
         let passes: i64 = host.instance_env(e.index(), "worker").unwrap().get("passes").unwrap();
-        assert_eq!(passes, 5, "a worker stopped running");
+        assert_eq!(passes, 7, "a worker stopped running");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
