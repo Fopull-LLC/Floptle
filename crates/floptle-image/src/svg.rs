@@ -106,10 +106,8 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
             push_run(&mut image.layers, &mut run);
             // A part whose place was not drawn (inside something hidden)
             // still saves: on top, drawing what it drew there, nothing.
-            for i in 0..placed.len() {
-                if !placed[i] {
-                    image.layers.push(kept_layer(i));
-                }
+            for (i, _) in placed.iter().enumerate().filter(|(_, p)| !**p) {
+                image.layers.push(kept_layer(i));
             }
             if image.layers.is_empty() {
                 image.layers.push(Layer::vector("Shapes"));
