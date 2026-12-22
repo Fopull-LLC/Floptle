@@ -190,7 +190,7 @@ pub fn bleed(pixels: &mut [u8], w: u32, h: u32, reach: u32) {
                     n += 1;
                 }
             }
-            if n > 0 {
+            if let Some(n) = std::num::NonZeroU32::new(n) {
                 pixels[j * 4] = (sum[0] / n) as u8;
                 pixels[j * 4 + 1] = (sum[1] / n) as u8;
                 pixels[j * 4 + 2] = (sum[2] / n) as u8;
