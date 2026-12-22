@@ -271,6 +271,9 @@ impl Editor {
             lit_2d,
             light_layers,
             shadow_2d,
+            // A mask names another node by the scene file's id, which one node
+            // alone has no table for: the scene save writes it.
+            mask: None,
             light_inner,
             light_falloff,
             light_shadows,
@@ -529,6 +532,7 @@ impl Editor {
             lit_2d,
             light_layers,
             shadow_2d,
+            mask,
             light_inner,
             light_falloff,
             light_shadows,
@@ -693,6 +697,7 @@ impl Editor {
             lit_2d: None,
             light_layers: Vec::new(),
             shadow_2d: None,
+            mask: None,
             light_inner: None,
             light_falloff: None,
             light_shadows: None,
@@ -951,6 +956,7 @@ impl Editor {
                 lit_2d: None,
                 light_layers: Vec::new(),
                 shadow_2d: None,
+                mask: None,
                 light_inner: None,
                 light_falloff: None,
                 light_shadows: None,

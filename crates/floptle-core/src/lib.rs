@@ -60,7 +60,7 @@ pub use matter::{
     CelestialBody, Collidable, Disabled, GravityMode, Layer, Light, LightShape, Lighting2D, Lit2D, Lit2DFacts, Made, Matter,
     MeshCollider, Name, NavMeshExclude,
     Parent,
-    Parallax, ParticleSystem, Persistent, RepeatIndex, RigidBody, SceneTag, ScreenShader, Shadow2D, Shape, SortMode, Sorting, Spin, Sprite, Sprites,
+    Parallax, ParticleSystem, Persistent, RepeatIndex, RigidBody, SceneTag, ScreenShader, Shadow2D, Shape, SpriteMask, SortMode, Sorting, Spin, Sprite, Sprites,
     Tags,
     TerrainFinePaint, TerrainGen, TexturePaint, Trigger, VertexPaint, WaterKind, TERRAIN_GENERATOR,
     Visible, DEFAULT_SORTING_LAYER, EMPTY_TILE, SORT_LAYER_STEP, SORT_ORDER_STEP,

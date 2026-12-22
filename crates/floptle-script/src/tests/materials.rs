@@ -2024,3 +2024,54 @@ fn a_script_puts_a_shader_on_a_model_it_built() {
     assert_eq!(pond.color, [0.1, 0.5, 0.3], "what the patch said was lost");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `node:setMask(other, { cut = })` clips a sprite by another node's picture,
+/// `setMask(nil)` takes the mask off, and a misspelt option raises.
+#[test]
+fn a_script_masks_a_sprite_by_another_node() {
+    let dir = std::env::temp_dir().join("floptle_script_test_mask");
+    let _ = std::fs::create_dir_all(&dir);
+    write_script(
+        &dir,
+        "masker",
+        concat!(
+            "function start(node)\n",
+            "  local hole = find(\"Hole\")\n",
+            "  node:setMask(hole, { cut = true })\n",
+            "  find(\"Other\"):setMask(hole)\n",
+            "  find(\"Bare\"):setMask(hole)\n",
+            "  find(\"Bare\"):setMask(nil)\n",
+            "  ok, err = pcall(function() node:setMask(hole, { cutt = true }) end)\n",
+            "end\n",
+        ),
+    );
+    let mut world = World::default();
+    let hero = world.spawn();
+    world.insert(hero, Transform::IDENTITY);
+    world.insert(
+        hero,
+        Scripts(vec![floptle_core::ScriptInst {
+            kind: "masker".into(),
+            enabled: true,
+            params: vec![],
+            refs: vec![],
+            strs: Vec::new(),
+            pinned_bools: None,
+        }]),
+    );
+    let named = |world: &mut World, n: &str| {
+        let e = world.spawn();
+        world.insert(e, Transform::IDENTITY);
+        world.insert(e, floptle_core::Name(n.into()));
+        e
+    };
+    let hole = named(&mut world, "Hole");
+    let other = named(&mut world, "Other");
+    let bare = named(&mut world, "Bare");
+    let mut host = ScriptHost::new();
+    host.run(&mut world, &dir, 1.0 / 60.0, 0.0);
+    assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+    assert_eq!(world.get::<floptle_core::SpriteMask>(hero).copied(), Some(floptle_core::SpriteMask { by: hole, cut: true }));
+    assert_eq!(world.get::<floptle_core::SpriteMask>(other).copied(), Some(floptle_core::SpriteMask { by: hole, cut: false }));
+    assert!(world.get::<floptle_core::SpriteMask>(bare).is_none(), "setMask(nil) took it off");
+}

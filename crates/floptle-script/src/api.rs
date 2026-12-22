@@ -3232,6 +3232,12 @@ pub(crate) fn apply_rich_sets(
                     world.insert(e, t);
                 }
             }
+            RichSet::Mask { by, cut } => match by.and_then(|b| ents.get(&b).copied()).filter(|b| *b != e) {
+                Some(by) => world.insert(e, floptle_core::SpriteMask { by, cut }),
+                None => {
+                    world.remove::<floptle_core::SpriteMask>(e);
+                }
+            },
             RichSet::MatterParallax { x, y } => {
                 let cur = world.get::<floptle_core::Parallax>(e).copied().unwrap_or_default();
                 let next = floptle_core::Parallax {
@@ -7391,6 +7397,32 @@ fn node_construction_methods(lua: &Lua, shared: &Shared, methods: &Table) -> mlu
                 // component itself does not exist until after the pass.
                 scene.borrow_mut().sprites.entry(e).or_default().apply(&set);
                 q.borrow_mut().push((e, set));
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let q = q.clone();
+        // node:setMask(helmetCut, { cut = true }) — clip this sprite by
+        // another node's picture, or nil for no mask.
+        methods.set(
+            "setMask",
+            lua.create_function(move |_, (this, by, t): (Table, Option<Table>, Option<Table>)| {
+                let e: u32 = this.raw_get("__id")?;
+                let by = match by {
+                    Some(n) => Some(n.raw_get::<u32>("__id").map_err(|_| {
+                        mlua::Error::runtime("node:setMask: the first argument is the node to clip by (a node), or nil")
+                    })?),
+                    None => None,
+                };
+                let cut = match t {
+                    Some(t) => {
+                        crate::opts::check_keys(&t, &["cut"], "node:setMask")?;
+                        t.get::<Option<bool>>("cut")?.unwrap_or(false)
+                    }
+                    None => false,
+                };
+                q.borrow_mut().push((e, crate::RichSet::Mask { by, cut }));
                 Ok(())
             })?,
         )?;

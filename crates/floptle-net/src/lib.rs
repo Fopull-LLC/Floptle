@@ -497,6 +497,7 @@ mod tests {
             lit_2d: None,
             light_layers: Vec::new(),
             shadow_2d: None,
+            mask: None,
             light_inner: None,
             light_falloff: None,
             light_shadows: None,

@@ -156,6 +156,14 @@ impl Editor {
         self.open_picture_of(e)
     }
 
+    /// Alt-click in the Game view (docked or fullscreen, in Play too): the
+    /// same as [`Self::open_picture_under`], picked through the game's own
+    /// camera. `false` when nothing with a picture is under the cursor.
+    pub(crate) fn open_picture_in_game(&mut self, cursor: floptle_core::math::Vec2) -> bool {
+        let Some(e) = self.pick_in_game(cursor) else { return false };
+        self.open_picture_of(e)
+    }
+
     /// Select `e` and open the picture it draws in the Image tab; `false`,
     /// changing nothing, when it draws none.
     pub(crate) fn open_picture_of(&mut self, e: floptle_core::Entity) -> bool {
@@ -1021,6 +1029,49 @@ mod tests {
         assert_eq!(ed.image.path.as_deref(), Some(dir.join("art/hero.flimg").as_path()));
         assert_eq!(ed.image.doc.as_ref().map(|d| d.w), Some(40));
         assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Alt-click in the running game's own view opens what is drawn
+    /// there.** A sprite ten units to the right, the game's camera over it and
+    /// the editor's camera at the origin: the middle of the fullscreen Game
+    /// view picks the sprite through the game's camera, not the editor's.
+    #[test]
+    fn alt_click_in_the_game_view_opens_the_picture_drawn_there() {
+        use floptle_core::math::{DVec3, Vec2};
+        use floptle_core::{Matter, transform::Transform};
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        let (dir, _file) = svg_project("gamepick", HERO);
+        ed.project_root = dir.clone();
+        ed.fullscreen_tab = Some(crate::dock::EditorTab::Game);
+        let at = |x: f64| {
+            let mut t = Transform::IDENTITY;
+            t.translation = DVec3::new(x, 0.0, 10.0);
+            t
+        };
+        let cam = ed.world.spawn();
+        ed.world.insert(cam, at(10.0));
+        ed.world.insert(cam, Matter::Camera {
+            fov_y: 1.0, active: true, target: String::new(), cull_mask: u32::MAX,
+            target_w: Matter::TARGET_W, target_h: Matter::TARGET_H, target_hz: 0.0,
+            ortho: true, ortho_height: 4.0, stack: Vec::new(),
+            draws: floptle_core::CameraDraws::default(), post_after: false, near: 0.05, far: 1000.0,
+        });
+        let e = ed.world.spawn();
+        let mut t = at(10.0);
+        t.translation.z = 0.0;
+        ed.world.insert(e, t);
+        ed.world.insert(e, Matter::Sprite { ppu: 20.0, size: 1.0, cell: 0, flip_x: false, flip_y: false, pivot: [0.5, 0.5] });
+        ed.world.insert(e, floptle_core::Material { texture: Some("art/hero.svg".into()), unlit: true, ..Default::default() });
+        let _ = ed.ensure_texture("art/hero.svg");
+        let (_, size) = ed.game_surface_px().expect("the fullscreen game is a surface");
+        let middle = Vec2::new(size[0] / 2.0, size[1] / 2.0);
+        assert_eq!(ed.pick_in_game(middle), Some(e), "the game's camera sees the sprite in the middle");
+        assert_ne!(ed.pick(middle), Some(e), "the editor's camera does not");
+        assert_eq!(ed.pick_in_game(Vec2::new(1.0, 1.0)), None, "the corner is empty");
+        assert!(ed.open_picture_in_game(middle));
+        assert_eq!(ed.selection, vec![e]);
+        assert_eq!(ed.image.path.as_deref(), Some(dir.join("art/hero.flimg").as_path()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2606,6 +2606,9 @@ pub enum RichSet {
     MatterSorting { layer: Option<String>, order: Option<i32>, mode: Option<String> },
     /// `node:setParallax{ x =, y = }` — the per-axis scroll factor.
     MatterParallax { x: Option<f32>, y: Option<f32> },
+    /// `node:setMask(other, { cut = })` — clip this sprite by `other`'s
+    /// picture (`None`: no mask). See [`floptle_core::SpriteMask`].
+    Mask { by: Option<u32>, cut: bool },
     /// `node:setCamera2D{ follow =, smoothing =, deadZoneX =, … }` — how an
     /// orthographic camera follows.
     ///

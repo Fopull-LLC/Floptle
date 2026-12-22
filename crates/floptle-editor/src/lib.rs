@@ -182,6 +182,7 @@ mod learn_content;
 mod settings_ui;
 mod shadow;
 mod sprite2d;
+mod sprite_mask;
 #[cfg(test)]
 mod atmosphere_sky_tests;
 #[cfg(test)]
@@ -3899,6 +3900,9 @@ struct Editor {
     flsl_cache: shaders::FlslCache,
     /// Live group(3) material bindings per shader-material entity.
     flsl_binds: shaders::FlslBinds,
+    /// The mask shader's group(3) binding per masked sprite
+    /// ([`floptle_core::SpriteMask`]), refreshed each frame: see `sprite_mask`.
+    mask_binds: shaders::FlslBinds,
     /// The live group(3) bindings themselves, one per distinct content
     /// (shader, params, textures), shared by every material made of the same —
     /// so a thousand parts with one look keep one batch — plus retired slots.
@@ -5809,7 +5813,12 @@ impl Editor {
             // over the scene for editor purposes.
             let over_scene = self.cursor_over_scene() && !self.game_view();
             let hovered = self.gizmo.as_ref().and_then(|g| g.hovered);
-            if over_scene && self.vsnap_held && !self.playing && self.vertex_snap_press() {
+            if self.alt && self.game_view() && self.cursor.is_some_and(|c| self.open_picture_in_game(c)) {
+                // Alt-click in the Game view, playing or not: the picture
+                // under the cursor opened in the Image tab, its node selected.
+                // The click still reaches the game, as every click there does.
+                self.context_menu = None;
+            } else if over_scene && self.vsnap_held && !self.playing && self.vertex_snap_press() {
                 // V held: the selection was grabbed by the corner under the
                 // cursor; the drag snaps it onto another's (vertex_snap.rs).
                 self.context_menu = None;

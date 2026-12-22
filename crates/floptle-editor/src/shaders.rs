@@ -162,7 +162,7 @@ type PostPlan = (floptle_render::PostShaderId, Vec<u8>, Vec<(Option<String>, boo
 /// knob dragged every frame stays a uniform write) or take a new one when it
 /// is not (copy on write: the others keep their look). `K` is generic so this
 /// serves both `FlslBinds` (whole-node) and `ObjFlslBinds` (per-part).
-fn apply_flsl_bind<K: Eq + std::hash::Hash>(
+pub(crate) fn apply_flsl_bind<K: Eq + std::hash::Hash>(
     binds: &mut HashMap<K, FlslMatBind>,
     pool: &mut FlslPool,
     gpu: &floptle_render::Gpu,
@@ -202,7 +202,7 @@ fn apply_flsl_bind<K: Eq + std::hash::Hash>(
 
 /// Drop every binding in `binds` that `keep` refuses, handing its share back
 /// to the pool.
-fn retire_binds<K: Eq + std::hash::Hash>(
+pub(crate) fn retire_binds<K: Eq + std::hash::Hash>(
     binds: &mut HashMap<K, FlslMatBind>,
     pool: &mut FlslPool,
     mut keep: impl FnMut(&K, &FlslMatBind) -> bool,
@@ -241,6 +241,7 @@ impl Editor {
         crate::shading::set_swell_clock(self.swell_draw_time());
         self.walk_flsl_materials();
         self.refresh_swell_binds();
+        self.refresh_sprite_masks();
     }
 
     /// Hand every material whose shader reads the water's swell
@@ -546,7 +547,11 @@ impl Editor {
             msg
         };
 
-        let src = match floptle_vfs::read_to_string(&full) {
+        let read = match crate::sprite_mask::builtin_shader(rel) {
+            Some(src) => Ok(src.to_string()),
+            None => floptle_vfs::read_to_string(&full),
+        };
+        let src = match read {
             Ok(s) => s,
             Err(e) => {
                 let msg = report(self, format!("can't read shader ({e})"));
@@ -638,6 +643,7 @@ impl Editor {
         // Per-part overrides too: they bind the same shader through the
         // same layout.
         retire_binds(&mut self.flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
+        retire_binds(&mut self.mask_binds, &mut self.flsl_pool, |_, b| b.shader != id);
         retire_binds(&mut self.obj_flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
         retire_binds(&mut self.script_mat_flsl_binds, &mut self.flsl_pool, |_, b| b.shader != id);
         self.flsl_gate.compiles += 1;
@@ -653,6 +659,7 @@ impl Editor {
         }
         self.flsl_cache.clear();
         self.flsl_binds.clear();
+        self.mask_binds.clear();
         self.obj_flsl_binds.clear();
         self.script_mat_flsl_binds.clear();
         // The raster pass was rebuilt: the slots material-drawn shapes held

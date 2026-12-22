@@ -483,6 +483,17 @@ impl Cast2D {
     }
 }
 
+/// **A sprite clipped by another node's picture.** The sprite draws only
+/// where `by`'s picture is opaque (`cut: false`, a clip), or only where it is
+/// clear (`cut: true`, a cut-out: a face hole in a helmet). The mask is read
+/// through `by`'s own quad as it lies over this sprite this frame, so either
+/// node can move, turn, scale, flip or change cell. Absent: no mask.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpriteMask {
+    pub by: crate::ecs::Entity,
+    pub cut: bool,
+}
+
 /// Whether a node blocks 2D light. Absent = [`Cast2D::Auto`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Shadow2D(pub Cast2D);

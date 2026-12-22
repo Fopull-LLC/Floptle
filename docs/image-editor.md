@@ -385,7 +385,8 @@ behaves like one:
   it as it draws. Saving writes that part back exactly as it was in the file,
   with the definitions it uses, so editing the shapes round a helmet's
   face-cut clip, a dashed path or a blurred glow loses none of them. The
-  Console says how many parts were kept. Unlock a kept layer and paint on it
+  Console says how many parts were kept. Saving again and again writes the
+  same file: a kept part is not wrapped once more on every save. Unlock a kept layer and paint on it
   and it is saved as the picture it then is (an embedded image), not as the
   original part. Anything the tools merely simplify is still listed in the
   Console.
@@ -394,7 +395,9 @@ behaves like one:
   for byte what it was. An `.svg` newer than its `.flimg` (saved from another
   editor since) opens from the `.svg`, not from the older document.
 - **Open it from the game.** Alt-click a sprite, a rigged part or anything
-  else in the Scene view to open its picture here. Right-click the open
+  else in the Scene view to open its picture here, or Alt-click it in the
+  Game view while the game plays (docked or fullscreen; it is picked through
+  the game's camera). Right-click the open
   button beside a picture field in the Inspector for **Open in external
   editor** (Preferences ▸ External picture editor names the program; empty
   uses the system's choice). Saved from either, the picture reloads in the
