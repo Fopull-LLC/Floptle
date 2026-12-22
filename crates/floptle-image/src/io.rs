@@ -30,7 +30,8 @@ const MAGIC: &[u8; 4] = b"FLIM";
 /// * v1 — the first shipped layout.
 /// * v2 — the sheet cell grid ([`V_SHEET`]).
 /// * v3 — per-frame holds and animation tags ([`V_ANIM`]).
-pub const VERSION: u16 = 3;
+/// * v4 — the parts of an imported SVG kept as written ([`V_SVG`]).
+pub const VERSION: u16 = 4;
 
 /// The oldest container this build reads. Versions between this and
 /// [`VERSION`] are read with the fields they had — a `.flimg` written before a
@@ -42,6 +43,9 @@ const V_SHEET: u16 = 2;
 
 /// The version that added [`Image::holds`] and [`Image::tags`].
 const V_ANIM: u16 = 3;
+
+/// The version that added [`Layer::svg`] and [`Image::svg_defs`].
+const V_SVG: u16 = 4;
 
 /// The document file extension.
 pub const DOC_EXT: &str = "flimg";
@@ -167,7 +171,9 @@ pub fn encode(img: &Image) -> Vec<u8> {
     // Write the oldest layout that can carry this document. A file that uses
     // nothing new stays readable by an older build, so adding a field costs
     // forward compatibility only for the documents that actually use it.
-    let version = if !img.holds.is_empty() || !img.tags.is_empty() {
+    let version = if !img.svg_defs.is_empty() || img.layers.iter().any(|l| l.svg.is_some()) {
+        V_SVG
+    } else if !img.holds.is_empty() || !img.tags.is_empty() {
         V_ANIM
     } else if img.sheet.is_some() {
         V_SHEET
@@ -263,6 +269,20 @@ pub fn encode(img: &Image) -> Vec<u8> {
             o.push(t.direction);
         }
     }
+    // v4: the parts of an imported SVG kept as written, by layer, then the
+    // definitions they use.
+    if version >= V_SVG {
+        let kept: Vec<(usize, &crate::doc::RawSvg)> =
+            img.layers.iter().enumerate().filter_map(|(i, l)| l.svg.as_ref().map(|r| (i, r))).collect();
+        put_u32(&mut o, kept.len() as u32);
+        for (i, r) in kept {
+            put_u32(&mut o, i as u32);
+            put_str(&mut o, &r.xml);
+            put_u32(&mut o, r.stamp as u32);
+            put_u32(&mut o, (r.stamp >> 32) as u32);
+        }
+        put_str(&mut o, &img.svg_defs);
+    }
     o
 }
 
@@ -348,6 +368,7 @@ pub fn decode(bytes: &[u8]) -> Option<Image> {
             mask_enabled: f & 8 != 0,
             effects,
             offset,
+            svg: None,
         });
     }
     if layers.is_empty() {
@@ -383,10 +404,24 @@ pub fn decode(bytes: &[u8]) -> Option<Image> {
             holds.clear();
         }
     }
+    let mut svg_defs = String::new();
+    if version >= V_SVG {
+        let n = r.u32()? as usize;
+        for _ in 0..n {
+            let i = r.u32()? as usize;
+            let xml = r.str()?;
+            let stamp = u64::from(r.u32()?) | (u64::from(r.u32()?) << 32);
+            if let Some(l) = layers.get_mut(i) {
+                l.svg = Some(crate::doc::RawSvg { xml, stamp });
+            }
+        }
+        svg_defs = r.str()?;
+    }
 
     Some(Image {
         holds,
         tags,
+        svg_defs,
         sheet,
         w,
         h,
@@ -419,6 +454,15 @@ pub fn save_document(path: &Path, img: &Image) -> std::io::Result<std::path::Pat
         save_png(&out, &flat, img.w, img.h)?;
     }
     Ok(out)
+}
+
+/// Write `img` to `path` alone, leaving the picture beside it as it is: a
+/// document saved with nothing changed in it.
+pub fn save_document_only(path: &Path, img: &Image) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        floptle_vfs::create_dir_all(parent)?;
+    }
+    floptle_vfs::write(path, encode(img))
 }
 
 /// The picture a document saves beside itself: `art/thing.svg` for a vector

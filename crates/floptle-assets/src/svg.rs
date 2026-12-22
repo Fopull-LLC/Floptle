@@ -111,7 +111,96 @@ pub fn rasterize_region(tree: &usvg::Tree, window: [f32; 4], w: u32, h: u32) -> 
         let c = p.demultiply();
         pixels.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
     }
+    bleed(&mut pixels, w, h, BLEED_PX);
     TextureData { pixels, width: w, height: h }
+}
+
+/// How far, in pixels, [`bleed`] carries colour out into the clear pixels
+/// round a picture's shapes: enough for the filtering of the picture and of
+/// its first four mip levels.
+pub const BLEED_PX: u32 = 16;
+
+/// Give the fully clear pixels within `reach` of a shape the colour of the
+/// nearest pixel that is not clear, keeping them clear.
+///
+/// A straight-alpha texture is filtered colour and alpha apart. A clear
+/// pixel drawn by a vector renderer is black, so the filtering between a
+/// shape's edge and the clear pixels beside it blended its colour with black:
+/// a thin dark line round every shape where it lay over other art, and a
+/// darker fringe on every soft edge and in every mip level. With the clear
+/// pixels holding the colour beside them, the filtering blends the edge with
+/// its own colour, which is what a premultiplied texture would have drawn.
+pub fn bleed(pixels: &mut [u8], w: u32, h: u32, reach: u32) {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 {
+        return;
+    }
+    // `ready`: holds a colour to give (not clear, or coloured by a pass).
+    // `queued`: ready, or in the ring being coloured now.
+    let mut ready: Vec<bool> = (0..w * h).map(|i| pixels[i * 4 + 3] != 0).collect();
+    let mut queued = ready.clone();
+    let neighbours = |i: usize| {
+        let (x, y) = (i % w, i / w);
+        let mut out = [usize::MAX; 4];
+        if x > 0 {
+            out[0] = i - 1;
+        }
+        if x + 1 < w {
+            out[1] = i + 1;
+        }
+        if y > 0 {
+            out[2] = i - w;
+        }
+        if y + 1 < h {
+            out[3] = i + w;
+        }
+        out
+    };
+    let mut frontier: Vec<usize> =
+        (0..w * h).filter(|&i| ready[i] && neighbours(i).iter().any(|&j| j != usize::MAX && !ready[j])).collect();
+    let mut ring: Vec<usize> = Vec::new();
+    for _ in 0..reach {
+        ring.clear();
+        for &i in &frontier {
+            for j in neighbours(i) {
+                if j != usize::MAX && !queued[j] {
+                    queued[j] = true;
+                    ring.push(j);
+                }
+            }
+        }
+        if ring.is_empty() {
+            break;
+        }
+        // Each pixel of the ring takes the average colour of the pixels
+        // round it that already have one.
+        for &j in &ring {
+            let (x, y) = ((j % w) as i64, (j / w) as i64);
+            let (mut sum, mut n) = ([0u32; 3], 0u32);
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                    continue;
+                }
+                let k = ny as usize * w + nx as usize;
+                if ready[k] {
+                    sum[0] += u32::from(pixels[k * 4]);
+                    sum[1] += u32::from(pixels[k * 4 + 1]);
+                    sum[2] += u32::from(pixels[k * 4 + 2]);
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                pixels[j * 4] = (sum[0] / n) as u8;
+                pixels[j * 4 + 1] = (sum[1] / n) as u8;
+                pixels[j * 4 + 2] = (sum[2] / n) as u8;
+            }
+        }
+        for &j in &ring {
+            ready[j] = true;
+        }
+        std::mem::swap(&mut frontier, &mut ring);
+    }
 }
 
 /// Read and draw the SVG at `path` at its authored size.
@@ -306,6 +395,21 @@ mod tests {
         assert_eq!(px(&t, 20, 4)[3], 0, "above the circle");
         let half = px(&t, 1, 1);
         assert!(half[0] == 255 && half[1] == 255 && (126..=130).contains(&half[3]), "{half:?}");
+    }
+
+    /// The clear pixels round a shape hold the shape's colour, still clear,
+    /// so filtering its edge does not blend in black; far from any shape
+    /// they are left alone.
+    #[test]
+    fn clear_pixels_round_a_shape_take_its_colour() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect x="24" y="24" width="16" height="16" fill="#ff8000"/></svg>"##;
+        let t = rasterize(&parse(svg).unwrap(), 64, 64);
+        let beside = px(&t, 22, 30);
+        assert_eq!(beside[3], 0, "still clear");
+        assert_eq!(&beside[..3], &[255, 128, 0], "the colour beside it");
+        let corner = px(&t, 20, 20);
+        assert_eq!((corner[3], corner[0]), (0, 255), "the corner diagonal from it too");
+        assert_eq!(px(&t, 0, 0), [0, 0, 0, 0], "past the reach nothing changes");
     }
 
     /// Drawn bigger, a vector edge stays one pixel wide: the point of an SVG.

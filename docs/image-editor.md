@@ -377,9 +377,28 @@ behaves like one:
   shape tools add to the selected vector layer rather than making a layer each.
 - **Double-click an `.svg` in the Assets tab** (or right-click ▸ Edit image) to open
   it as shapes you can reshape. Fills, gradients, outlines, holes and clip paths
-  come in; masks, filters, pattern fills, embedded pictures and text do not (the
-  Console lists what was left out, and saving writes the SVG without them, so
-  convert text to outlines before you open it).
+  come in as shapes.
+- **What the shape tools cannot edit is kept as written.** A part with a mask,
+  a filter, a pattern fill, a dashed outline, markers, a clip inside a clip,
+  text or an embedded picture (and anything that uses one) comes in as a
+  locked layer, **Kept N (as written)**, in its place among the shapes, showing
+  it as it draws. Saving writes that part back exactly as it was in the file,
+  with the definitions it uses, so editing the shapes round a helmet's
+  face-cut clip, a dashed path or a blurred glow loses none of them. The
+  Console says how many parts were kept. Unlock a kept layer and paint on it
+  and it is saved as the picture it then is (an embedded image), not as the
+  original part. Anything the tools merely simplify is still listed in the
+  Console.
+- **Saving a picture you did not change does not rewrite it.** Ctrl+S on an
+  opened `.svg` with no edit writes only the `.flimg`; the `.svg` stays byte
+  for byte what it was. An `.svg` newer than its `.flimg` (saved from another
+  editor since) opens from the `.svg`, not from the older document.
+- **Open it from the game.** Alt-click a sprite, a rigged part or anything
+  else in the Scene view to open its picture here. Right-click the open
+  button beside a picture field in the Inspector for **Open in external
+  editor** (Preferences ▸ External picture editor names the program; empty
+  uses the system's choice). Saved from either, the picture reloads in the
+  scene and the running game by itself.
 - **Editing stays fast on big drawings.** Each shape keeps its own rendered tile,
   so moving one redraws only that shape and the area it left, not the drawing.
 - **Free transform (`T`)** on a vector layer moves, scales and rotates the

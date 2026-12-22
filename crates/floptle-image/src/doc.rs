@@ -98,6 +98,32 @@ pub struct Layer {
     pub effects: Vec<Effect>,
     /// Canvas-space position of the layer's own (0, 0).
     pub offset: (i32, i32),
+    /// The SVG this layer was read from, kept as the file wrote it: a part
+    /// of an imported `.svg` the editor cannot carry as shapes (a mask, a
+    /// filter, a pattern, text, an embedded picture…). The layer shows it as
+    /// pixels, and saving writes it back as it was for as long as those
+    /// pixels are the ones it was read as.
+    pub svg: Option<RawSvg>,
+}
+
+/// A part of an SVG kept as written (see [`Layer::svg`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawSvg {
+    /// The element and everything in it, wrapped in what it sat inside
+    /// (groups, the root's viewBox) so it lands where it was.
+    pub xml: String,
+    /// [`pixel_stamp`] of the layer's pixels when it was read. Pixels that
+    /// no longer match were painted on, and saving writes them instead.
+    pub stamp: u64,
+}
+
+/// A stamp of a pixel grid's contents: equal grids have equal stamps.
+pub fn pixel_stamp(g: &TileGrid) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (g.width(), g.height()).hash(&mut h);
+    g.to_rgba().hash(&mut h);
+    h.finish()
 }
 
 impl Layer {
@@ -115,6 +141,7 @@ impl Layer {
             mask_enabled: self.mask_enabled,
             effects: self.effects.clone(),
             offset: self.offset,
+            svg: None,
         }
     }
 
@@ -131,6 +158,7 @@ impl Layer {
             mask_enabled: true,
             effects: Vec::new(),
             offset: (0, 0),
+            svg: None,
         }
     }
 
@@ -444,6 +472,12 @@ pub struct Image {
     /// Named runs of frames — the animations in this sheet. A sheet export
     /// writes one sprite animation per tag.
     pub tags: Vec<AnimTag>,
+    /// What an imported SVG defined for the parts of it kept as written
+    /// ([`Layer::svg`]): its `<defs>`, `<style>` and the gradients, masks,
+    /// filters and patterns they use, as the file wrote them. Written into
+    /// the SVG saved, so those parts draw as they did. Empty for anything
+    /// else.
+    pub svg_defs: String,
 }
 
 /// A named run of frames, `from` to `to` inclusive.
@@ -476,6 +510,7 @@ impl Image {
             sheet: None,
             holds: Vec::new(),
             tags: Vec::new(),
+            svg_defs: String::new(),
         }
     }
 
@@ -773,6 +808,7 @@ impl Image {
             sheet: None,
             holds: Vec::new(),
             tags: Vec::new(),
+            svg_defs: String::new(),
         }
     }
 

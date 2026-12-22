@@ -31,6 +31,7 @@ pub mod shape_cache;
 pub mod shapes;
 pub mod sheet;
 pub mod svg;
+mod svg_keep;
 pub mod tiles;
 pub mod transform;
 pub mod vector;

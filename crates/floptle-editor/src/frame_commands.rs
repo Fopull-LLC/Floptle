@@ -583,6 +583,14 @@ impl Editor {
             save_prefer_external(v);
             self.prefer_external_editor = v;
         }
+        if let Some(file) = cmd.open_in_image_editor.take() {
+            let path = self.resolve_asset_path(&file);
+            crate::prefs::open_in_image_editor(&self.external_image_editor, &path);
+        }
+        if let Some(c) = cmd.set_external_image_editor.take() {
+            crate::prefs::save_external_image_editor(&c);
+            self.external_image_editor = c;
+        }
         if let Some((en, tint)) = cmd.set_play_tint.take() {
             save_play_tint(en, tint);
             self.play_tint_enabled = en;

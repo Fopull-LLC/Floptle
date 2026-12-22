@@ -465,6 +465,7 @@ impl Editor {
                 .is_some_and(|d| crate::dock::tab_is_front(d, EditorTab::Particles));
         let mut vfx_instances: Vec<floptle_render::ParticleInstance> = Vec::new();
         let mut vfx_batches: Vec<floptle_render::ParticleBatch> = Vec::new();
+        let mut vfx_grids: Vec<[u32; 2]> = Vec::new();
         let nudge = crate::sprite2d::draw_offsets(&self.world, &self.project, cam.world_position);
         // The lamps lit particles answer to: the same lights as the scene, and
         // in a flat scene the 2D ones reaching each emitter's sorting layer.
@@ -493,7 +494,13 @@ impl Editor {
             &lamps,
             &mut vfx_instances,
             &mut vfx_batches,
+            &mut vfx_grids,
         );
+        // How big each vector particle texture is on screen.
+        if let Some(gpu) = self.gpu.as_ref() {
+            let vp = [gpu.config.width as f32, gpu.config.height.max(1) as f32];
+            self.note_svg_particles(&vfx_instances, &vfx_batches, &vfx_grids, view_proj, vp);
+        }
         // Mesh-render particle tracks ride the raster instance list (lit + shadowed
         // like scene meshes), so append them to `instances` built above.
         let vfx_mesh_draws = self.vfx.collect_mesh_draws(&self.world, &cam, vfx_preview_on);

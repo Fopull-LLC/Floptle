@@ -5479,6 +5479,11 @@ impl Raster {
         total
     }
 
+    /// The bytes texture `id` holds on the GPU, its mip chain included.
+    pub fn texture_bytes_of(&self, id: TexId) -> u64 {
+        self.textures.get(id.0 as usize).map_or(0, |t| texture_size_bytes(&t._texture))
+    }
+
     /// How many mip levels mesh `id`'s own texture has; `None` without one.
     pub fn mesh_texture_mips(&self, id: MeshId) -> Option<u32> {
         self.meshes.get(id.0 as usize)?._texture.as_ref().map(|t| t.mip_level_count())

@@ -382,7 +382,7 @@ the screen. `floptle help <VERB>` explains any one of them.
 [x] floptle open [PROJECT]                     # the bare invocation, said out loud
 [x] floptle play [PROJECT]
 [x] floptle run [PROJECT] [--scene S] [--frames N | --seconds T] [--seed N] [--timing] [--alloc] [--json]
-[x] floptle shot [PROJECT] [--scene S] [--camera NAME] [--size WxH] [--after T] [--frames N --turn DEG] [--no-ui] [--out FILE] [--timing]
+[x] floptle shot [PROJECT] [--scene S] [--camera NAME] [--size WxH] [--after T] [--frames N --turn DEG --every K] [--no-ui] [--out FILE] [--timing]
 [x] floptle vfx [PROJECT] --effect KEY [--at SECS] [--frames N] [--scene S] [--out DIR]
 [x] floptle inspect [PROJECT] [--scene S] [--select QUERY] [--json]
 [x] floptle check [PROJECT] [--json]
@@ -421,7 +421,9 @@ playing a fixed step between frames, and each frame is drawn from the camera
 the scene holds at that step. Add `--turn DEG` to look around: the camera yaws
 by `DEG` over the run and nods from 10° below to 60° above its own forward,
 three times. A thing that flickers cannot be shown by one frame; a folder of
-them can be scanned for it.
+them can be scanned for it. `--every K` draws and writes only every Kth frame (and the last), while
+the world still plays every step: a long walk through a level at a tenth of
+the drawing, for a soak test of memory or a look at the route.
 
 Two diagnostics reach the windowed editor the same way, for a glitch that only
 happens on screen. `FLOPTLE_FRAME_DUMP=<dir>` photographs every presented frame

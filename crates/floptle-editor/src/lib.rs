@@ -846,6 +846,10 @@ struct EditorCmd {
     set_external_editor: Option<String>,
     /// Persist the "prefer external editor" toggle.
     set_prefer_external: Option<bool>,
+    /// Open this picture in the user's external picture editor.
+    open_in_image_editor: Option<String>,
+    /// Persist a new external picture editor command (user preference).
+    set_external_image_editor: Option<String>,
     /// Persist the play-mode tint preference: (enabled, additive RGB offset).
     set_play_tint: Option<(bool, [u8; 3])>,
     /// Persist the grid settings (any Grid Settings control changed).
@@ -4189,6 +4193,9 @@ struct Editor {
     external_editor: String,
     /// Prefer the external editor over the in-engine IDE for opening scripts.
     prefer_external_editor: bool,
+    /// The command pictures open in outside the engine; empty for the
+    /// system's choice. A user preference.
+    external_image_editor: String,
     /// Whether to tint the editor chrome while in play mode (a user preference).
     play_tint_enabled: bool,
     /// Additive RGB offset applied to the chrome bg in play mode (a user preference).
@@ -4821,6 +4828,7 @@ impl ApplicationHandler for Editor {
         self.terrain_tex_scale = vec![1.0; floptle_render::TERRAIN_SLOTS as usize];
         self.external_editor = load_external_editor();
         self.prefer_external_editor = load_prefer_external();
+        self.external_image_editor = crate::prefs::load_external_image_editor();
         let (tint_on, tint_rgb) = load_play_tint();
         self.play_tint_enabled = tint_on;
         self.play_tint = tint_rgb;
@@ -5853,7 +5861,10 @@ impl Editor {
                 // Clicking the viewport dismisses an open context menu (but
                 // clicking a panel/menu, which isn't over_scene, keeps it).
                 self.context_menu = None;
-                if self.ui_overlay_hot {
+                if self.alt && self.cursor.is_some_and(|c| self.open_picture_under(c)) {
+                    // Alt-click: the picture under the cursor opened in the
+                    // Image tab (`open_picture_under`), its node selected.
+                } else if self.ui_overlay_hot {
                     // On a UI-overlay interact (element rect / Rect handle):
                     // egui owns this press — selecting or dragging happens
                     // there. Picking here would miss (elements are 2D) and

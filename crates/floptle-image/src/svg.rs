@@ -26,6 +26,9 @@ pub struct Imported {
     /// One short line per kind of thing left out or approximated, e.g.
     /// "3 clip paths". Empty when the file came in whole.
     pub simplified: Vec<String>,
+    /// How many parts were kept as written rather than read as shapes (see
+    /// `svg_keep`): each a locked layer that saves back unchanged.
+    pub kept: usize,
 }
 
 #[derive(Default)]
@@ -39,8 +42,17 @@ struct Skipped {
 }
 
 /// Parse SVG bytes into a vector document the size of the SVG.
+///
+/// What a shape here can carry is read as shapes, on one vector layer per
+/// run of them. Each part that uses something a shape cannot (a mask, a
+/// filter, a pattern, a dash, a marker, text, an embedded picture) is kept as
+/// the file wrote it, on a locked pixel layer of its own in its place in the
+/// stack, and saving writes it back unchanged.
 pub fn import(bytes: &[u8]) -> Result<Imported, String> {
-    let tree = usvg::Tree::from_data(bytes, &usvg::Options::default(), &usvg::Resolvers::default())
+    let text = String::from_utf8_lossy(bytes);
+    let split = crate::svg_keep::split(&text);
+    let source: &[u8] = split.as_ref().map_or(bytes, |s| s.marked.as_bytes());
+    let tree = usvg::Tree::from_data(source, &usvg::Options::default(), &usvg::Resolvers::default())
         .map_err(|e| e.to_string())?;
     let size = tree.size();
     let (w, h) = (size.width().ceil().max(1.0) as u32, size.height().ceil().max(1.0) as u32);
@@ -48,10 +60,64 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
     let mut skipped = Skipped::default();
     walk(tree.root(), 1.0, &[], &mut paths, &mut skipped);
     let mut image = Image::new(w, h, Mode::Vector);
-    let mut layer = Layer::vector("Shapes");
-    layer.kind = LayerKind::Vector { paths };
-    image.layers = vec![layer];
-    image.active = 0;
+    let kept = split.as_ref().map_or(0, |s| s.parts.len());
+    match split {
+        None => {
+            let mut layer = Layer::vector("Shapes");
+            layer.kind = LayerKind::Vector { paths: paths.into_iter().flat_map(|(_, p)| p).collect() };
+            image.layers = vec![layer];
+        }
+        Some(split) => {
+            image.layers = Vec::new();
+            let mut run: Vec<VPath> = Vec::new();
+            let mut placed = vec![false; split.parts.len()];
+            let push_run = |layers: &mut Vec<Layer>, run: &mut Vec<VPath>| {
+                if !run.is_empty() {
+                    let mut layer = Layer::vector(if layers.is_empty() { "Shapes".to_string() } else { format!("Shapes {}", layers.len() + 1) });
+                    layer.kind = LayerKind::Vector { paths: std::mem::take(run) };
+                    layers.push(layer);
+                }
+            };
+            let kept_layer = |i: usize| -> Layer {
+                let part = &split.parts[i];
+                let px = crate::svg_keep::draw(part, &split.defs, w, h);
+                let mut layer = Layer::raster(format!("Kept {} (as written)", i + 1), w, h);
+                if let Some(g) = layer.grid_mut(0) {
+                    *g = crate::tiles::TileGrid::from_rgba(w, h, &px);
+                }
+                let stamp = layer.grid(0).map(crate::doc::pixel_stamp).unwrap_or(0);
+                layer.locked = true;
+                layer.svg = Some(crate::doc::RawSvg { xml: part.clone(), stamp });
+                layer
+            };
+            for (mark, p) in paths {
+                match mark {
+                    Some(i) if i < placed.len() => {
+                        push_run(&mut image.layers, &mut run);
+                        if !placed[i] {
+                            placed[i] = true;
+                            image.layers.push(kept_layer(i));
+                        }
+                    }
+                    Some(_) => {}
+                    None => run.extend(p),
+                }
+            }
+            push_run(&mut image.layers, &mut run);
+            // A part whose place was not drawn (inside something hidden)
+            // still saves: on top, drawing what it drew there, nothing.
+            for i in 0..placed.len() {
+                if !placed[i] {
+                    image.layers.push(kept_layer(i));
+                }
+            }
+            if image.layers.is_empty() {
+                image.layers.push(Layer::vector("Shapes"));
+            }
+            image.svg_defs = split.defs;
+        }
+    }
+    image.active = image.layers.iter().position(|l| l.kind.is_vector()).unwrap_or(0);
     let mut simplified = Vec::new();
     for (n, what) in [
         (skipped.clips, "clip paths"),
@@ -65,14 +131,14 @@ pub fn import(bytes: &[u8]) -> Result<Imported, String> {
             simplified.push(format!("{n} {what}"));
         }
     }
-    Ok(Imported { image, simplified })
+    Ok(Imported { image, simplified, kept })
 }
 
 fn affine(t: usvg::Transform) -> Affine {
     Affine([t.sx, t.ky, t.kx, t.sy, t.tx, t.ty])
 }
 
-fn walk(g: &usvg::Group, opacity: f32, clips: &[Clip], out: &mut Vec<VPath>, sk: &mut Skipped) {
+fn walk(g: &usvg::Group, opacity: f32, clips: &[Clip], out: &mut Vec<(Option<usize>, Vec<VPath>)>, sk: &mut Skipped) {
     // A clip on a group clips every shape inside it, as a clip of each shape.
     // resvg draws a clip in the group's own space through the clip's
     // transform; its own clip (a clip of the clip) narrows it further.
@@ -94,7 +160,11 @@ fn walk(g: &usvg::Group, opacity: f32, clips: &[Clip], out: &mut Vec<VPath>, sk:
     for node in g.children() {
         match node {
             usvg::Node::Group(c) => walk(c, opacity, &clips, out, sk),
-            usvg::Node::Path(p) if p.is_visible() => out.extend(path(p, opacity, &clips, sk)),
+            // The place of a part kept as written.
+            usvg::Node::Path(p) if p.id().starts_with(crate::svg_keep::MARK) => {
+                out.push((p.id()[crate::svg_keep::MARK.len()..].parse().ok(), Vec::new()));
+            }
+            usvg::Node::Path(p) if p.is_visible() => out.push((None, path(p, opacity, &clips, sk))),
             usvg::Node::Path(_) => {}
             usvg::Node::Image(_) => sk.pictures += 1,
             usvg::Node::Text(_) => sk.text += 1,
@@ -323,6 +393,8 @@ pub fn export(img: &Image, frame: usize) -> String {
     let mut body = String::new();
     let mut grad = 0usize;
     let mut clip_n = 0usize;
+    // Ids of our own that cannot meet the kept definitions' ids.
+    let pre = if img.svg_defs.is_empty() { "" } else { "floptle-" };
     for layer in img.layers.iter().filter(|l| l.visible) {
         let mut attrs = String::new();
         if layer.opacity < 0.999 {
@@ -343,15 +415,15 @@ pub fn export(img: &Image, frame: usize) -> String {
                         Some(Paint::Solid(c)) => color(c, "fill"),
                         Some(g) => {
                             grad += 1;
-                            gradient_def(&mut defs, grad, g);
-                            format!(r#"fill="url(#g{grad})""#)
+                            gradient_def(&mut defs, &format!("{pre}g{grad}"), g);
+                            format!(r#"fill="url(#{pre}g{grad})""#)
                         }
                     };
                     // Each clip a group round the shape; a shape keeps its
                     // own clips, so they are written per shape.
                     for clip in &p.clips {
                         clip_n += 1;
-                        let _ = write!(defs, r#"<clipPath id="c{clip_n}" clipPathUnits="userSpaceOnUse">"#);
+                        let _ = write!(defs, r#"<clipPath id="{pre}c{clip_n}" clipPathUnits="userSpaceOnUse">"#);
                         for shape in &clip.shapes {
                             let ring = VPath {
                                 nodes: shape.rings.first().cloned().unwrap_or_default(),
@@ -363,7 +435,7 @@ pub fn export(img: &Image, frame: usize) -> String {
                             let _ = write!(defs, r#"<path d="{}"{rule}/>"#, ring.svg_d());
                         }
                         defs.push_str("</clipPath>\n");
-                        let _ = write!(body, r#"<g clip-path="url(#c{clip_n})">"#);
+                        let _ = write!(body, r#"<g clip-path="url(#{pre}c{clip_n})">"#);
                     }
                     let _ = write!(body, r#"<path d="{}" {fill}"#, p.svg_d());
                     if p.even_odd {
@@ -395,6 +467,12 @@ pub fn export(img: &Image, frame: usize) -> String {
                 }
                 body.push_str("</g>\n");
             }
+            // A part of an imported SVG kept as written, not painted on
+            // since: written back as it was.
+            LayerKind::Raster { frames } if frames.len() == 1 && layer.svg.as_ref().is_some_and(|r| layer.grid(0).map(crate::doc::pixel_stamp) == Some(r.stamp)) => {
+                let Some(r) = layer.svg.as_ref() else { continue };
+                let _ = writeln!(body, "<g{attrs}>{}</g>", r.xml);
+            }
             LayerKind::Raster { .. } => {
                 let Some(g) = layer.grid(frame) else { continue };
                 let (w, h) = (g.width(), g.height());
@@ -408,9 +486,16 @@ pub fn export(img: &Image, frame: usize) -> String {
             LayerKind::Adjust(_) => {}
         }
     }
+    // What the parts kept as written use, as the file wrote it, first.
+    let defs = format!("{}{defs}", img.svg_defs);
     let defs = if defs.is_empty() { String::new() } else { format!("<defs>\n{defs}</defs>\n") };
+    let xlink = if img.svg_defs.is_empty() && img.layers.iter().all(|l| l.svg.is_none()) {
+        ""
+    } else {
+        " xmlns:xlink=\"http://www.w3.org/1999/xlink\""
+    };
     format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n{defs}{body}</svg>\n",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"{xlink} width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n{defs}{body}</svg>\n",
         w = img.w,
         h = img.h
     )
@@ -424,7 +509,7 @@ fn color(c: &[u8; 4], what: &str) -> String {
     s
 }
 
-fn gradient_def(defs: &mut String, id: usize, g: &Paint) {
+fn gradient_def(defs: &mut String, id: &str, g: &Paint) {
     use std::fmt::Write;
     let stops_of = |stops: &[(f32, [u8; 4])]| {
         let mut s = String::new();
@@ -445,7 +530,7 @@ fn gradient_def(defs: &mut String, id: usize, g: &Paint) {
         Paint::Linear { a, b, stops } => {
             let _ = writeln!(
                 defs,
-                r#"<linearGradient id="g{id}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">{}</linearGradient>"#,
+                r#"<linearGradient id="{id}" gradientUnits="userSpaceOnUse" x1="{}" y1="{}" x2="{}" y2="{}">{}</linearGradient>"#,
                 num(a[0]),
                 num(a[1]),
                 num(b[0]),
@@ -456,7 +541,7 @@ fn gradient_def(defs: &mut String, id: usize, g: &Paint) {
         Paint::Radial { c, r, stops } => {
             let _ = writeln!(
                 defs,
-                r#"<radialGradient id="g{id}" gradientUnits="userSpaceOnUse" cx="{}" cy="{}" r="{}">{}</radialGradient>"#,
+                r#"<radialGradient id="{id}" gradientUnits="userSpaceOnUse" cx="{}" cy="{}" r="{}">{}</radialGradient>"#,
                 num(c[0]),
                 num(c[1]),
                 num(*r),
@@ -595,5 +680,100 @@ mod tests {
                 assert!((x - 2.0).abs() < 0.01 || (x - 18.0).abs() < 0.01 || (y - 18.0).abs() < 0.01, "({x}, {y}) is off the straight sides");
             }
         }
+    }
+
+    /// **What a shape here cannot carry is kept as written, and saves back
+    /// unchanged.** A file with a masked group, a blurred circle, text and
+    /// a dashed line between ordinary shapes opens as shape layers with a
+    /// locked layer for each of those in its place, nothing simplified.
+    /// Saved after a shape is moved, every kept element is in the new file
+    /// as the old one wrote it, the definitions they use with them, and the
+    /// picture is the original's wherever the moved shape is not.
+    #[test]
+    fn parts_a_shape_cannot_carry_are_kept_as_written() {
+        let src = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" width="80" height="40" viewBox="0 0 40 20">
+            <defs>
+              <mask id="m"><rect x="0" y="0" width="10" height="20" fill="#fff"/></mask>
+              <filter id="blur"><feGaussianBlur stdDeviation="1"/></filter>
+            </defs>
+            <rect id="bg" x="0" y="0" width="40" height="20" fill="#203040"/>
+            <g transform="translate(2 0)" inkscape:label="layer">
+              <g mask="url(#m)"><rect x="0" y="2" width="16" height="6" fill="#ff0000"/></g>
+              <circle cx="25" cy="5" r="3" fill="#00ff00" filter="url(#blur)"/>
+            </g>
+            <path d="M30 12 L38 12 L38 18 Z" fill="#ffff00"/>
+            <line x1="2" y1="16" x2="20" y2="16" stroke="#ffffff" stroke-width="1" stroke-dasharray="2 1"/>
+            <text x="2" y="14" font-size="4">hi</text>
+        </svg>"##;
+        let a = import(src.as_bytes()).expect("parses");
+        assert!(a.simplified.is_empty(), "{:?}", a.simplified);
+        assert_eq!(a.kept, 4, "the masked group, the blurred circle, the dashed line and the text");
+        let kinds: Vec<String> = a.image.layers.iter().map(|l| if l.svg.is_some() { "kept".into() } else { "shapes".into() }).collect();
+        assert_eq!(kinds, ["shapes", "kept", "kept", "shapes", "kept", "kept"], "each in its place in the stack");
+        assert!(a.image.layers.iter().filter(|l| l.svg.is_some()).all(|l| l.locked));
+        // The masked group shows its left part only, in red, where it was:
+        // x 2..12 of 40 at 2x, rows 4..16.
+        let px = crate::composite::flatten(&a.image, 0);
+        let at = |px: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * 80 + x) * 4) as usize;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert!(at(&px, 10, 8)[0] > 200, "the masked rect is drawn: {:?}", at(&px, 10, 8));
+        assert!(at(&px, 30, 8)[0] < 80, "and cut by its mask: {:?}", at(&px, 30, 8));
+
+        // Move the triangle and save.
+        let mut img = a.image.clone();
+        if let LayerKind::Vector { paths } = &mut img.layers[3].kind {
+            for n in &mut paths[0].nodes {
+                n.p[1] -= 8.0;
+            }
+        }
+        let out = export(&img, 0);
+        for kept in [
+            r##"<g mask="url(#m)"><rect x="0" y="2" width="16" height="6" fill="#ff0000"/></g>"##,
+            r##"<circle cx="25" cy="5" r="3" fill="#00ff00" filter="url(#blur)"/>"##,
+            r##"<line x1="2" y1="16" x2="20" y2="16" stroke="#ffffff" stroke-width="1" stroke-dasharray="2 1"/>"##,
+            r##"<text x="2" y="14" font-size="4">hi</text>"##,
+            r##"<mask id="m"><rect x="0" y="0" width="10" height="20" fill="#fff"/></mask>"##,
+            r##"<filter id="blur"><feGaussianBlur stdDeviation="1"/></filter>"##,
+        ] {
+            assert!(out.contains(kept), "{kept} is not in the saved file:\n{out}");
+        }
+        // The saved file opens the same way again, and draws what the
+        // original drew away from the moved triangle.
+        let b = import(out.as_bytes()).expect("our own output parses");
+        assert_eq!(b.kept, 4);
+        let again = crate::composite::flatten(&b.image, 0);
+        let worst = (0..40u32)
+            .flat_map(|y| (0..56u32).map(move |x| (x, y)))
+            .map(|(x, y)| at(&px, x, y).iter().zip(at(&again, x, y)).map(|(p, q)| p.abs_diff(q)).max().unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        assert!(worst <= 3, "saved and reopened, the kept parts moved by {worst} levels");
+
+        // Painted on, a kept part is written as the pixels it now has.
+        let mut painted = img.clone();
+        if let Some(g) = painted.layers[1].grid_mut(0) {
+            g.set(0, 0, [1, 2, 3, 255]);
+        }
+        let out = export(&painted, 0);
+        assert!(!out.contains(r##"<g mask="url(#m)">"##), "a painted kept part was written as it was read");
+        assert!(out.contains("data:image/png;base64,"));
+
+        // And a .flimg carries it all.
+        let back = crate::io::decode(&crate::io::encode(&img)).expect("decodes");
+        assert_eq!(back.svg_defs, img.svg_defs);
+        assert_eq!(back.layers.iter().map(|l| l.svg.clone()).collect::<Vec<_>>(), img.layers.iter().map(|l| l.svg.clone()).collect::<Vec<_>>());
+    }
+
+    /// A file with nothing to keep opens exactly as before: one layer of
+    /// shapes and no definitions carried.
+    #[test]
+    fn a_plain_svg_keeps_nothing() {
+        let a = import(br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="5" height="5" fill="#f00"/></svg>"##).unwrap();
+        assert_eq!(a.kept, 0);
+        assert_eq!(a.image.layers.len(), 1);
+        assert!(a.image.svg_defs.is_empty());
+        assert!(!export(&a.image, 0).contains("xlink"));
     }
 }

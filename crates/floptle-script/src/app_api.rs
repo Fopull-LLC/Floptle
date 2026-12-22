@@ -131,6 +131,8 @@ pub struct AppInfo {
     pub texture_quality: u32,
     /// Anisotropic filtering: 1, 2, 4, 8 or 16 (see [`ANISOTROPY_LEVELS`]).
     pub anisotropy: u32,
+    /// The vector picture cache: its settings and what it holds.
+    pub svg_cache: SvgCacheInfo,
     /// Whether the game's window currently covers the screen. Always `false`
     /// where there is no window (`floptle run`).
     pub fullscreen: bool,
@@ -244,6 +246,38 @@ pub struct AppRequests {
     pub texture_quality: Option<u32>,
     /// Anisotropic filtering, from `app.setAnisotropy`.
     pub anisotropy: Option<u32>,
+    /// New vector picture cache settings, from `app.setSvgCache`.
+    pub svg_cache: Option<SvgCacheRequest>,
+}
+
+/// What `app.svgCache()` reads: the vector picture cache's settings and what
+/// it holds now.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SvgCacheInfo {
+    /// Seconds a picture may go undrawn before it rests at its authored size.
+    pub idle_seconds: f32,
+    /// The memory budget in MiB; 0 is none.
+    pub budget_mb: u32,
+    /// Vector pictures loaded.
+    pub pictures: usize,
+    /// How many are drawn bigger than their authored size now.
+    pub enlarged: usize,
+    /// Sheet cells drawn on their own.
+    pub cells: usize,
+    /// The bytes their pixels hold on the GPU.
+    pub bytes: u64,
+    /// Pictures drawn again at a new size, since start.
+    pub rerasters: u64,
+    /// Pictures let go of, since start.
+    pub evictions: u64,
+}
+
+/// `app.setSvgCache{ idleSeconds =, budgetMb = }`: each field changes only
+/// when given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SvgCacheRequest {
+    pub idle_seconds: Option<f32>,
+    pub budget_mb: Option<u32>,
 }
 
 impl AppRequests {
@@ -265,6 +299,7 @@ impl AppRequests {
             && self.display_mode.is_none()
             && self.texture_quality.is_none()
             && self.anisotropy.is_none()
+            && self.svg_cache.is_none()
     }
 }
 
@@ -485,6 +520,64 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                 };
                 r.borrow_mut().anisotropy = Some(level);
                 i.borrow_mut().anisotropy = level;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        // app.svgCache() / app.setSvgCache{ idleSeconds =, budgetMb = }: how
+        // long a vector picture nothing draws keeps the pixels it was drawn
+        // at for the screen, and the memory those pixels may hold before
+        // pictures nothing draws are cut down further. For this session.
+        let i = info.clone();
+        t.set(
+            "svgCache",
+            lua.create_function(move |lua, ()| {
+                let c = i.borrow().svg_cache;
+                let t = lua.create_table()?;
+                t.set("idleSeconds", c.idle_seconds)?;
+                t.set("budgetMb", c.budget_mb)?;
+                t.set("pictures", c.pictures)?;
+                t.set("enlarged", c.enlarged)?;
+                t.set("cells", c.cells)?;
+                t.set("bytes", c.bytes)?;
+                t.set("rerasters", c.rerasters)?;
+                t.set("evictions", c.evictions)?;
+                Ok(t)
+            })?,
+        )?;
+        let (r, i) = (req.clone(), info.clone());
+        t.set(
+            "setSvgCache",
+            lua.create_function(move |_, opts: mlua::Table| {
+                let idle: Option<f64> = opts.get("idleSeconds")?;
+                let budget: Option<f64> = opts.get("budgetMb")?;
+                if let Some(v) = idle
+                    && !(v.is_finite() && v >= 0.0)
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setSvgCache: idleSeconds is {v} — give a number of seconds, 0 or more (0 never lets go)"
+                    )));
+                }
+                if let Some(v) = budget
+                    && !(v.is_finite() && v >= 0.0)
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setSvgCache: budgetMb is {v} — give a number of MiB, 0 or more (0 is no budget)"
+                    )));
+                }
+                let ask = SvgCacheRequest {
+                    idle_seconds: idle.map(|v| v as f32),
+                    budget_mb: budget.map(|v| v.round().min(f64::from(u32::MAX)) as u32),
+                };
+                let mut info = i.borrow_mut();
+                if let Some(v) = ask.idle_seconds {
+                    info.svg_cache.idle_seconds = v;
+                }
+                if let Some(v) = ask.budget_mb {
+                    info.svg_cache.budget_mb = v;
+                }
+                r.borrow_mut().svg_cache = Some(ask);
                 Ok(())
             })?,
         )?;

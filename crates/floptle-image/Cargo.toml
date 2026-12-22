@@ -23,7 +23,8 @@ ron = { workspace = true }
 # engine already draws SVG sprites with), so what opens here is what a sprite
 # shows. Without fonts, <text> is not read: convert text to outlines first.
 usvg = { version = "0.51", default-features = false }
+# The parts of an imported SVG kept as written (masks, filters, text…) are
+# shown as the pixels resvg draws of them: the engine's own SVG renderer.
+resvg = { version = "0.51", default-features = false }
 
 [dev-dependencies]
-# The svg_probe example draws each SVG with resvg, the reference the editor is compared to.
-resvg = { version = "0.51", default-features = false }

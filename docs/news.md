@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc2 — "Open Studio"** (beta). SVG art lets go of the memory it
+was drawn at once nothing draws it, so a game drawn all in SVG holds steady
+from room to room. Particles, UI images and 9-slices are sharp from an
+`.svg`, SVG edges lose their dark rim, Alt-click opens the picture under the
+cursor in the Image tab, and the Image tab keeps what it cannot edit in an
+SVG instead of dropping it.
+
 **v0.122.0-rc1 — "Open Studio"** (beta). The Image tab edits vector
 drawings like Scratch, every colour picker gains an eyedropper, asset
 fields in the Inspector show their file in Assets or open it, long music

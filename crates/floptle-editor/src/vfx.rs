@@ -1025,6 +1025,7 @@ impl VfxSystem {
         lamps: &ParticleLamps,
         out_instances: &mut Vec<ParticleInstance>,
         out_batches: &mut Vec<ParticleBatch>,
+        out_grids: &mut Vec<[u32; 2]>,
     ) {
         let fwd = cam.rotation * Vec3::NEG_Z;
         let cam_right = cam.rotation * Vec3::X;
@@ -1046,6 +1047,7 @@ impl VfxSystem {
             collect_beams(inst, local_xf, world_xf, cam_right, out_instances, &mut draws);
             lamps.light(&mut out_instances[first..], rank.or(lamps.default_rank));
             for d in draws {
+                out_grids.push(d.grid);
                 out_batches.push(ParticleBatch {
                     texture: d.texture.as_deref().and_then(|p| textures.get(p).copied()),
                     blend: d.blend,
@@ -1721,7 +1723,7 @@ mod tests {
         );
         let world = World::new();
         let (mut instances, mut batches) = (Vec::new(), Vec::new());
-        sys.collect(&world, &cam, &registry, true, &HashMap::new(), &ParticleLamps::none(), &mut instances, &mut batches);
+        sys.collect(&world, &cam, &registry, true, &HashMap::new(), &ParticleLamps::none(), &mut instances, &mut batches, &mut Vec::new());
         assert!(!batches.is_empty(), "preview must produce a batch");
         assert_eq!(batches[0].texture, Some(TexId(7)), "path must resolve to the registered id");
     }
@@ -1747,7 +1749,7 @@ mod tests {
         );
         let run = |nudge: &HashMap<Entity, floptle_core::math::DVec3>| {
             let (mut i, mut b) = (Vec::new(), Vec::new());
-            sys.collect(&world, &cam, &HashMap::new(), false, nudge, &ParticleLamps::none(), &mut i, &mut b);
+            sys.collect(&world, &cam, &HashMap::new(), false, nudge, &ParticleLamps::none(), &mut i, &mut b, &mut Vec::new());
             i
         };
         let plain = run(&HashMap::new());
