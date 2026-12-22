@@ -856,7 +856,7 @@ impl Editor {
                 _ => (None, 0),
             };
             let tex = tex.filter(|id| Some(*id) != skip_tex);
-            let flsl = self.flsl_binds.get(ent).map(|b| b.binding);
+            let flsl = self.flsl_binds.get(ent).or_else(|| self.mask_binds.get(ent)).map(|b| b.binding);
             // Where this node's draws begin, for the tint stamp after the match.
             let tint_from = (instances.len(), flsl_draws.len(), skin_draws.len(), flat2d.len());
             match matter {
@@ -1030,7 +1030,10 @@ impl Editor {
                             // Same as a batch: unlit in the raster pass and
                             // corrected by the 2D lighting pass, so the two never
                             // light it twice.
-                            if let Some(&(rank, casts)) = lit2d.get(ent) {
+                            // A masked sprite stays out of the light pass:
+                            // its G-buffer entry would cover the whole quad,
+                            // and the light would draw its cut-away part.
+                            if let Some(&(rank, casts)) = lit2d.get(ent).filter(|_| !self.mask_binds.contains_key(ent)) {
                                 raw.force_unlit();
                                 flat2d.push((
                                     mesh,

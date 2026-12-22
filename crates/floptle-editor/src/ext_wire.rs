@@ -1007,6 +1007,7 @@ fn known_doc_fields() -> &'static [&'static str] {
             lit_2d,
             light_layers,
             shadow_2d,
+            mask,
             light_inner,
             light_falloff,
             light_shadows,
@@ -1025,7 +1026,7 @@ fn known_doc_fields() -> &'static [&'static str] {
             nav_exclude, visible, cast_shadow, surface_friction, anim_controller, particles, spring_bones, cloud_layer, id, parent_id, parent,
             attachment, net, ui_layer, ui, audio, layer, tags, sorting, sort_mode, parallax, lit_2d,
             light_layers,
-            shadow_2d, light_inner, light_falloff, light_shadows, light_sun, light_shadow_strength,
+            shadow_2d, mask, light_inner, light_falloff, light_shadows, light_sun, light_shadow_strength,
             light_height, light_follow_sun, camera_2d, camera_room, joint,
         );
     }
@@ -1076,6 +1077,7 @@ fn known_doc_fields() -> &'static [&'static str] {
         "lit_2d",
         "light_layers",
         "shadow_2d",
+        "mask",
         "light_inner",
         "light_falloff",
         "light_shadows",

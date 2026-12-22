@@ -2126,7 +2126,7 @@ impl Editor {
             // `MaterialParams` and would each need the renderer passed down to
             // ask for an index. One stamp at the end cannot miss an arm.
             let ext_from = (instances.len(), flsl_draws.len(), skin_draws.len(), flat2d.len());
-            let flsl = self.flsl_binds.get(e).map(|b| b.binding);
+            let flsl = self.flsl_binds.get(e).or_else(|| self.mask_binds.get(e)).map(|b| b.binding);
             match matter {
                 Matter::Primitive { shape, color } => {
                     let model = t.render_matrix(cam.world_position);
@@ -2224,7 +2224,10 @@ impl Editor {
                             // Same as a batch: unlit in the raster pass and
                             // corrected by the 2D lighting pass, so the two never
                             // light it twice.
-                            if let Some(&(rank, casts)) = lit2d.get(e) {
+                            // A masked sprite stays out of the light pass:
+                            // its G-buffer entry would cover the whole quad,
+                            // and the light would draw its cut-away part.
+                            if let Some(&(rank, casts)) = lit2d.get(e).filter(|_| !self.mask_binds.contains_key(e)) {
                                 raw.force_unlit();
                                 flat2d.push((
                                     mesh,

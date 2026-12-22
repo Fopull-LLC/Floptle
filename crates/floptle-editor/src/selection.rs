@@ -426,6 +426,32 @@ impl Editor {
         rd.is_finite().then_some((ro, rd))
     }
 
+    /// The node drawn under a window cursor (physical px) in the game's own
+    /// view: the docked Game tab or the fullscreen game, through the camera
+    /// the game is seen through. `None` off the game or on empty space.
+    pub(crate) fn pick_in_game(&mut self, cursor: Vec2) -> Option<Entity> {
+        let (org, size) = self.game_surface_px()?;
+        let local = cursor - Vec2::new(org[0], org[1]);
+        if local.x < 0.0 || local.y < 0.0 || local.x >= size[0] || local.y >= size[1] {
+            return None;
+        }
+        let (cam, _) = self.game_camera();
+        let aspect = self.project.render_aspect(size[0] / size[1].max(1.0));
+        let inv = cam.view_proj(aspect).inverse();
+        let ndc = Vec2::new(local.x / size[0] * 2.0 - 1.0, 1.0 - local.y / size[1] * 2.0);
+        let near = inv * Vec4::new(ndc.x, ndc.y, 0.0, 1.0);
+        let far = inv * Vec4::new(ndc.x, ndc.y, 1.0, 1.0);
+        let ro = near.truncate() / near.w;
+        let rd = (far.truncate() / far.w - ro).normalize();
+        if !ro.is_finite() || !rd.is_finite() {
+            return None;
+        }
+        // The game camera's ray, made relative to the editor camera the
+        // raycast measures from.
+        let shift = (cam.world_position - self.camera.render_camera().world_position).as_vec3();
+        self.raycast_nodes(ro + shift, rd, |_| true).map(|h| h.e)
+    }
+
     /// Pick the nearest selectable entity under a viewport cursor (physical px).
     /// `None` = empty space. See [`Self::raycast_nodes`].
     pub(crate) fn pick(&mut self, cursor: Vec2) -> Option<Entity> {

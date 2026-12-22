@@ -513,6 +513,25 @@ impl Editor {
         }
     }
 
+    /// The camera the game is seen through, and its cull mask: the active
+    /// camera node, or the editor's own camera when there is none.
+    pub(crate) fn game_camera(&self) -> (RenderCamera, u32) {
+        match floptle_core::active_camera(&self.world) {
+            Some(e) => {
+                let cull_mask = match self.world.get::<Matter>(e) {
+                    Some(Matter::Camera { cull_mask, .. }) => *cull_mask,
+                    _ => u32::MAX,
+                };
+                let proj = Self::camera_projection(&self.world, e).unwrap_or_else(|| {
+                    Projection::of_camera(60f32.to_radians(), false, Matter::ORTHO_HEIGHT, Matter::CAMERA_NEAR, Matter::CAMERA_FAR)
+                });
+                let wt = floptle_core::world_transform(&self.world, e);
+                (RenderCamera::new(wt.translation, wt.rotation, proj), cull_mask)
+            }
+            None => (self.camera.render_camera(), u32::MAX),
+        }
+    }
+
     /// Render the active-camera "game" view into its own offscreen target sized to the
     /// Game tab's rect, whenever a docked (non-fullscreen) Game tab is front — single-view
     /// or split. The tab then blits this at its exact rect+aspect, so the game view is
@@ -587,23 +606,8 @@ impl Editor {
             self.game_post = Some(floptle_render::PostStack::new(gpu, w, h));
         }
         // The active gameplay camera, or the editor camera if the scene has none.
-        let mut cull_mask = u32::MAX;
         let active = floptle_core::active_camera(&self.world);
-        let cam = {
-            match active {
-                Some(e) => {
-                    if let Some(Matter::Camera { cull_mask: cm, .. }) = self.world.get::<Matter>(e) {
-                        cull_mask = *cm;
-                    }
-                    let proj = Self::camera_projection(&self.world, e).unwrap_or_else(|| {
-                        Projection::of_camera(60f32.to_radians(), false, Matter::ORTHO_HEIGHT, Matter::CAMERA_NEAR, Matter::CAMERA_FAR)
-                    });
-                    let wt = floptle_core::world_transform(&self.world, e);
-                    RenderCamera::new(wt.translation, wt.rotation, proj)
-                }
-                None => self.camera.render_camera(),
-            }
-        };
+        let (cam, cull_mask) = self.game_camera();
         let panel_aspect = w.max(1) as f32 / h.max(1) as f32;
         // The camera projects at the aspect of the target the scene composites
         // into — which is the panel's, unless a retro width is pinned. See

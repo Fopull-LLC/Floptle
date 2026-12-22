@@ -67,6 +67,14 @@ pub struct AttachmentDoc {
     pub offset: TransformDoc,
 }
 
+/// A sprite's mask ([`NodeDoc::mask`]): the node it is clipped by, by id.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskDoc {
+    pub by: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut: bool,
+}
+
 /// One node = one entity's authored data.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NodeDoc {
@@ -271,6 +279,11 @@ pub struct NodeDoc {
     /// `None` = `auto`. See [`floptle_core::Cast2D`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadow_2d: Option<String>,
+    /// **Sprites only.** Clip this sprite by another node's picture: the
+    /// node whose [`NodeDoc::id`] is `by`, kept where that picture is opaque
+    /// or, with `cut`, where it is clear. See [`floptle_core::SpriteMask`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<MaskDoc>,
     /// **Lights only.** Full brightness out to this radius before the ramp
     /// starts. `None` = 0, which is every light written before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5726,6 +5739,16 @@ pub fn spawn_nodes(nodes: &[NodeDoc], world: &mut World) -> Vec<floptle_core::En
                 world.insert(ents[i], floptle_core::Parent(ents[p]));
             }
     }
+    // Masks name another node by id, as a parent does.
+    for (i, node) in nodes.iter().enumerate() {
+        if let Some(m) = node.mask
+            && let Some(&j) = by_id.get(&m.by)
+            && j < ents.len()
+            && j != i
+        {
+            world.insert(ents[i], floptle_core::SpriteMask { by: ents[j], cut: m.cut });
+        }
+    }
     // Third pass: bone attachments (target = the parent linked above; resolved by the
     // editor's resolve_attachments each frame, which fixes the identity transform).
     for (i, node) in nodes.iter().enumerate() {
@@ -5966,6 +5989,9 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
         let light_shadow_strength = lit.map(|l| l.shadow_strength).filter(|v| *v != d2.shadow_strength);
         let light_height = lit.map(|l| l.height).filter(|v| *v != d2.height);
         let light_follow_sun = lit.map(|l| l.follow_sun).filter(|v| *v != d2.follow_sun);
+        let mask = world
+            .get::<floptle_core::SpriteMask>(e)
+            .and_then(|m| index.get(&m.by).map(|i| MaskDoc { by: *i as u32 + 1, cut: m.cut }));
         let shadow_2d = world
             .get::<floptle_core::Shadow2D>(e)
             .map(|s| s.0)
@@ -6018,6 +6044,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             lit_2d,
             light_layers,
             shadow_2d,
+            mask,
             light_inner,
             light_falloff,
             light_shadows,
@@ -6636,6 +6663,32 @@ mod tests {
         assert_eq!(resolve_parent(&back.nodes[1], &by_id), Some(0));
     }
 
+    /// A sprite's mask names the other node by id, survives save and load,
+    /// and comes back pointing at the same node.
+    #[test]
+    fn a_sprite_mask_round_trips_through_the_scene_file() {
+        let mut world = World::default();
+        let mut doc = demo();
+        let mut hero = plain("Hero", 1, None);
+        hero.mask = Some(MaskDoc { by: 2, cut: true });
+        doc.nodes = vec![hero, plain("Hole", 2, None)];
+        let ents = spawn_nodes(&doc.nodes, &mut world);
+        assert_eq!(
+            world.get::<floptle_core::SpriteMask>(ents[0]).copied(),
+            Some(floptle_core::SpriteMask { by: ents[1], cut: true })
+        );
+        let saved = to_doc("s", &world);
+        let text = to_ron(&saved).expect("serializes");
+        assert!(text.contains("mask"), "the mask is written:\n{text}");
+        let back: SceneDoc = ron::from_str(&text).expect("re-parses");
+        let mut w2 = World::default();
+        let ents2 = spawn_nodes(&back.nodes, &mut w2);
+        let hero2 = ents2.iter().copied().find(|e| w2.get::<Name>(*e).is_some_and(|n| n.0 == "Hero")).unwrap();
+        let m = w2.get::<floptle_core::SpriteMask>(hero2).copied().expect("the mask came back");
+        assert_eq!(w2.get::<Name>(m.by).map(|n| n.0.as_str()), Some("Hole"));
+        assert!(m.cut);
+    }
+
     /// A file with no ids at all — every scene written before this existed —
     /// must load exactly as it always did.
     #[test]
@@ -6911,6 +6964,7 @@ mod tests {
                     lit_2d: Some("2d".into()), // exercise the 2D-lighting round-trips
                     light_layers: vec!["Terrain".into(), "Characters".into()],
                     shadow_2d: Some("on".into()),
+                    mask: None,
                     light_inner: None,
                     light_falloff: None,
                     light_shadows: None,
@@ -6969,6 +7023,7 @@ mod tests {
                     lit_2d: None,
                     light_layers: Vec::new(),
                     shadow_2d: None,
+                    mask: None,
                     light_inner: None,
                     light_falloff: None,
                     light_shadows: None,
@@ -7024,6 +7079,7 @@ mod tests {
                     lit_2d: None,
                     light_layers: Vec::new(),
                     shadow_2d: None,
+                    mask: None,
                     light_inner: None,
                     light_falloff: None,
                     light_shadows: None,
@@ -7079,6 +7135,7 @@ mod tests {
                     lit_2d: None,
                     light_layers: Vec::new(),
                     shadow_2d: None,
+                    mask: None,
                     light_inner: None,
                     light_falloff: None,
                     light_shadows: None,

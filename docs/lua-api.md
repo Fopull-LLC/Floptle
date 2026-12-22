@@ -33,7 +33,7 @@ each group, and meant to be searched.
 - [water — depth, buoyancy & ice](#water--depth-buoyancy--ice) — 32
 - [weather — wind](#weather--wind) — 10
 - [scatter — instanced props](#scatter--instanced-props) — 13
-- [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 41
+- [2D — sprites, sorting & the flat camera](#2d--sprites-sorting--the-flat-camera) — 42
 - [vessels — assembly.*](#vessels--assembly) — 17
 - [the camera & the screen](#the-camera--the-screen) — 9
 - [physics controls — pause & step](#physics-controls--pause--step) — 5
@@ -3609,6 +3609,10 @@ node:setCamera2D{follow="Player", smoothing=0.12, deadZoneX=1.5, deadZoneY=0.75,
 ### `node:setCameraRoom`
 
 node:setCameraRoom{width=20, height=11.25, section="caves"} — make this node a room for 2D cameras: a rectangle the view stays inside, for a level with no tilemap. Centred on the node and scaled with it; width and height 0 take the area of the tile layers the node is or holds. Rooms with the same section are one camera space: the view may go anywhere in their union, never outside it, and crossing into another section plays the camera's transition. A camera with no roomTag keeps to every room; one with a roomTag keeps to rooms carrying it. off=true removes the room.
+
+### `node:setMask`
+
+node:setMask(other [, {cut=true}]) — clip this SPRITE by another node's picture: it draws only where `other`'s sprite is opaque, or with cut = true only where it is clear (a hole the mask's shape cuts out). The mask is read through `other`'s own quad as it lies over this sprite every frame, so either node can move, turn, scale, flip or change cell; `other` can be hidden (`visible = false`) and is still read, which is the usual way to use a shape only as a mask. `other` must be a Sprite; its picture can be a PNG or an SVG, and a sheet cell masks by that cell alone. node:setMask(nil) takes the mask off. A sprite wearing a shader of its own keeps it and is not masked, and a 9-sliced sprite cannot be masked. In a scene file: mask: Some((by: <the other node's id>, cut: true)).
 
 ### `node:setParallax`
 
