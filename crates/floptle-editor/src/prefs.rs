@@ -134,11 +134,21 @@ pub(crate) fn image_editor_pref_path() -> Option<PathBuf> {
 /// The command pictures open in outside the engine ("inkscape", say). Empty:
 /// the system's own choice for the file.
 pub(crate) fn load_external_image_editor() -> String {
-    image_editor_pref_path().and_then(|p| floptle_vfs::read_to_string(p).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
+    load_external_image_editor_at(image_editor_pref_path())
 }
 
 pub(crate) fn save_external_image_editor(cmd: &str) {
-    if let Some(p) = image_editor_pref_path() {
+    save_external_image_editor_at(image_editor_pref_path(), cmd);
+}
+
+/// [`load_external_image_editor`] from the file `at`.
+pub(crate) fn load_external_image_editor_at(at: Option<PathBuf>) -> String {
+    at.and_then(|p| floptle_vfs::read_to_string(p).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// [`save_external_image_editor`] to the file `at`.
+pub(crate) fn save_external_image_editor_at(at: Option<PathBuf>, cmd: &str) {
+    if let Some(p) = at {
         if let Some(parent) = p.parent() {
             let _ = floptle_vfs::create_dir_all(parent);
         }
@@ -162,8 +172,13 @@ pub(crate) fn open_in_image_editor(cmd: &str, file: &Path) {
             crate::project::open_in_file_manager(file);
             return;
         };
-        if let Err(e) = std::process::Command::new(prog).args(pre).arg(file).spawn() {
-            floptle_say::say_err!("  Open in {prog} failed: {e}");
+        match std::process::Command::new(prog).args(pre).arg(file).spawn() {
+            // Not waited for: the editor stays open beside it. A thread
+            // reaps it when it closes, so it does not linger as a zombie.
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
+            }
+            Err(e) => floptle_say::say_err!("  Open in {prog} failed: {e}"),
         }
     }
 }
@@ -496,5 +511,41 @@ mod canvas_look_tests {
         assert_eq!(look.pixel_grid_alpha, 90);
         assert_eq!(look.checker_a, CanvasLook::default().checker_a);
         assert!(look.pixel_grid_two_tone);
+    }
+}
+
+#[cfg(test)]
+mod image_editor_pref_tests {
+    use super::*;
+
+    /// **The external picture editor is a saved preference, and opening a
+    /// picture runs it with its words and then the file.** A stub program
+    /// stands in for Inkscape and writes down what it was given.
+    #[cfg(unix)]
+    #[test]
+    fn the_external_picture_editor_is_saved_and_run_with_the_file() {
+        let dir = std::env::temp_dir().join(format!("floptle-imged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pref = dir.join("config/external_image_editor");
+        assert_eq!(load_external_image_editor_at(Some(pref.clone())), "", "none set: the system's choice");
+        let stub = dir.join("stub-editor.sh");
+        let got = dir.join("args.txt");
+        std::fs::write(&stub, format!("#!/bin/sh\necho \"$@\" > {}\n", got.display())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cmd = format!("  {} --new-window  ", stub.display());
+        save_external_image_editor_at(Some(pref.clone()), &cmd);
+        let loaded = load_external_image_editor_at(Some(pref));
+        assert_eq!(loaded, cmd.trim(), "saved trimmed, read back as written");
+        let picture = dir.join("art/hero.svg");
+        open_in_image_editor(&loaded, &picture);
+        let start = std::time::Instant::now();
+        while !got.is_file() || std::fs::read_to_string(&got).unwrap_or_default().is_empty() {
+            assert!(start.elapsed().as_secs() < 10, "the stub editor never ran");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&got).unwrap().trim(), format!("--new-window {}", picture.display()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

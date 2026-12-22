@@ -25,6 +25,15 @@ use usvg::roxmltree::{Document, Node};
 /// with this id and the part's index after it.
 pub(crate) const MARK: &str = "__floptle_kept_";
 
+/// The attribute on the group a kept part is wrapped in. Read back (the
+/// file saved, opened again), that group is the part as it is: wrapping it
+/// again would nest one more layer of groups every save.
+pub(crate) const WRAPPER: &str = "data-floptle-kept";
+
+/// The prefix of the ids an export gives the definitions it writes itself
+/// (gradients). Read back, they are its own, not the file's.
+pub(crate) const OWN_IDS: &str = "floptle-";
+
 /// An SVG split into what is read as shapes and what is kept as written.
 pub(crate) struct Split {
     /// The source with each kept part replaced by a marker path.
@@ -66,9 +75,28 @@ pub(crate) fn split(text: &str) -> Option<Split> {
     let parts: Vec<String> = kept
         .iter()
         .map(|n| {
-            let mut open = format!("<g{ns}{}>", view.as_deref().map(|t| format!(r#" transform="{t}""#)).unwrap_or_default());
-            let mut close = String::from("</g>");
-            let mut chain: Vec<Node> = n.ancestors().skip(1).take_while(|a| *a != root).filter(Node::is_element).collect();
+            // A wrapper this module wrote is the part already; it needs a
+            // wrapper of its own only for a viewBox the file has since.
+            let ours = n.attribute(WRAPPER).is_some();
+            let (mut open, mut close) = if ours && view.is_none() {
+                (String::new(), String::new())
+            } else {
+                (
+                    format!(
+                        "<g {WRAPPER}=\"1\"{ns}{}>",
+                        view.as_deref().map(|t| format!(r#" transform="{t}""#)).unwrap_or_default()
+                    ),
+                    String::from("</g>"),
+                )
+            };
+            // Groups with nothing on them change nothing, and are left out:
+            // the group a save writes round each layer is one.
+            let mut chain: Vec<Node> = n
+                .ancestors()
+                .skip(1)
+                .take_while(|a| *a != root)
+                .filter(|a| a.is_element() && a.attributes().any(|at| at.name() != "id" && at.namespace().is_none()))
+                .collect();
             chain.reverse();
             for a in chain {
                 open.push_str("<g");
@@ -90,12 +118,21 @@ pub(crate) fn split(text: &str) -> Option<Split> {
     let inside_kept = |n: Node| n.ancestors().any(|a| kept.contains(&a));
     let mut defs = String::new();
     let mut copied: Vec<Node> = Vec::new();
+    let own = |n: Node| n.attribute("id").is_some_and(|id| id.starts_with(OWN_IDS));
     for n in root.descendants().filter(Node::is_element) {
         let tag = n.tag_name().name();
         if inside_kept(n) || copied.iter().any(|c| n.ancestors().any(|a| a == *c)) {
             continue;
         }
-        if tag == "defs" || DEFINITIONS.contains(&tag) {
+        // A <defs> is unwrapped to what it holds: the saved file writes them
+        // in a <defs> of its own.
+        if tag == "defs" {
+            copied.push(n);
+            for c in n.children().filter(|c| c.is_element() && !own(*c)) {
+                defs.push_str(&text[c.range()]);
+                defs.push('\n');
+            }
+        } else if DEFINITIONS.contains(&tag) && !own(n) {
             defs.push_str(&text[n.range()]);
             defs.push('\n');
             copied.push(n);
@@ -114,7 +151,8 @@ pub(crate) fn split(text: &str) -> Option<Split> {
         extra.push_str(&text[n.range()]);
     }
     if !extra.is_empty() {
-        defs.push_str(&format!("<defs>{extra}</defs>\n"));
+        defs.push_str(&extra);
+        defs.push('\n');
     }
     // The text read as shapes: each kept part a marker, last first so the
     // earlier ranges still hold.
@@ -132,7 +170,7 @@ fn find<'a, 'i>(doc: &'a Document<'i>, n: Node<'a, 'i>, kept: &mut Vec<Node<'a, 
     if NON_RENDERING.contains(&tag) {
         return;
     }
-    if keeps(doc, n, 0) {
+    if n.attribute(WRAPPER).is_some() || keeps(doc, n, 0) {
         kept.push(n);
         return;
     }

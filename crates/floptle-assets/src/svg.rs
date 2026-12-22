@@ -22,10 +22,12 @@ use std::path::Path;
 use floptle_render::TextureData;
 use resvg::{tiny_skia, usvg};
 
-/// The longest side a vector picture is ever drawn at, in pixels: past this
-/// a sprite is bigger than any screen, and a picture this size is already
-/// 64 MB with its mip chain.
-pub const MAX_SIDE: u32 = 4096;
+/// The longest side a vector picture is ever drawn at, in pixels, where the
+/// GPU allows it (the device's own texture limit caps it further: 4096 or
+/// 8192 on most phones and browsers). A room picture larger than a 4K
+/// screen, of which the screen shows a part, needs more than 4096; a picture
+/// this size is 357 MB with its mip chain, so only one on screen is.
+pub const MAX_SIDE: u32 = 8192;
 
 /// The smallest step a picture is drawn at on its long side. Below it the
 /// saving is nothing and a tiny sprite would be re-drawn at every zoom.
@@ -225,20 +227,34 @@ pub fn file_size(path: &Path) -> Option<(u32, u32)> {
     Some(natural_size(&parse(&bytes).ok()?))
 }
 
-/// The step a picture `want` pixels long on screen is drawn at: the power of
-/// two at or above it, kept between [`MIN_BUCKET`] and `max`.
+/// The sizes a picture is drawn at on its long side: [`MIN_BUCKET`] times
+/// the powers of the square root of two (32, 45, 64, 91, 128, 181, 256 …
+/// 4096, 5793, 8192). Each step is about 1.41 times the last, so a picture
+/// is drawn at most 1.41 times longer than it is shown, twice the pixels,
+/// where powers of two drew it at up to four times the pixels it covered.
+pub fn bucket_step(k: u32) -> u32 {
+    (MIN_BUCKET as f64 * 2f64.powf(f64::from(k) / 2.0)).round() as u32
+}
+
+/// The step a picture `want` pixels long on screen is drawn at: the first
+/// [`bucket_step`] at or above it, kept between [`MIN_BUCKET`] and `max`.
 pub fn bucket_for(want: f32, max: u32) -> u32 {
     let max = max.clamp(MIN_BUCKET, MAX_SIDE);
     if !want.is_finite() || want <= MIN_BUCKET as f32 {
         return MIN_BUCKET;
     }
-    (want.ceil() as u32).checked_next_power_of_two().unwrap_or(max).clamp(MIN_BUCKET, max)
+    let want = want.ceil() as u32;
+    (0..64).map(bucket_step).find(|&s| s >= want || s >= max).unwrap_or(max).min(max)
 }
 
 /// How many frames in a row a picture must want a smaller step before it is
 /// drawn smaller. Growing is at once: a blurry sprite is the bug this whole
 /// module exists for, and a sharp one a little too big costs only memory.
 pub const SHRINK_FRAMES: u32 = 30;
+
+/// A picture is drawn smaller only once it is wanted at under this share of
+/// its size: three quarters of the step below it.
+pub const SHRINK_BELOW: f32 = 0.75 / std::f32::consts::SQRT_2;
 
 /// The step a picture drawn at `current` pixels should be drawn at next,
 /// given that it covers `want` pixels on screen this frame, or `None` to
@@ -247,8 +263,8 @@ pub const SHRINK_FRAMES: u32 = 30;
 ///
 /// **Hysteresis**, so a zoom that hovers about a step does not re-draw the
 /// picture every frame: it grows as soon as it is wanted bigger than it is,
-/// but shrinks only once it has been wanted at under three eighths of its
-/// size (so under three quarters of the next step down) for
+/// but shrinks only once it has been wanted at under 0.53 of its size (three
+/// quarters of the next step down) for
 /// [`SHRINK_FRAMES`] frames. `want` of zero means nothing drew it this frame
 /// and changes nothing.
 pub fn next_bucket(current: u32, want: f32, max: u32, below: &mut u32) -> Option<u32> {
@@ -260,7 +276,7 @@ pub fn next_bucket(current: u32, want: f32, max: u32, below: &mut u32) -> Option
         *below = 0;
         return Some(target);
     }
-    if want <= current as f32 * 0.375 && target < current {
+    if want <= current as f32 * SHRINK_BELOW && target < current {
         *below += 1;
         if *below >= SHRINK_FRAMES {
             *below = 0;
@@ -318,12 +334,18 @@ mod tests {
     /// Steps are powers of two of the on-screen long side, at least
     /// [`MIN_BUCKET`] and at most the cap.
     #[test]
-    fn the_step_is_the_power_of_two_at_or_above_the_screen_size() {
+    fn the_step_is_the_root_two_step_at_or_above_the_screen_size() {
+        let steps: Vec<u32> = (0..15).map(bucket_step).collect();
+        assert_eq!(steps, [32, 45, 64, 91, 128, 181, 256, 362, 512, 724, 1024, 1448, 2048, 2896, 4096]);
+        assert_eq!(bucket_step(16), 8192);
         assert_eq!(bucket_for(1.0, 4096), MIN_BUCKET);
         assert_eq!(bucket_for(64.0, 4096), 64);
-        assert_eq!(bucket_for(65.0, 4096), 128);
+        assert_eq!(bucket_for(65.0, 4096), 91);
         assert_eq!(bucket_for(1000.0, 4096), 1024);
+        assert_eq!(bucket_for(2100.0, 8192), 2896, "not 4096: half the pixels");
         assert_eq!(bucket_for(90_000.0, 4096), 4096);
+        assert_eq!(bucket_for(90_000.0, 16384), MAX_SIDE);
+        assert_eq!(bucket_for(5900.0, 6000), 6000, "a device limit off the ladder caps it");
         assert_eq!(bucket_for(90_000.0, 2048), 2048, "the GPU's own limit caps it too");
         assert_eq!(bucket_for(f32::INFINITY, 4096), MIN_BUCKET);
     }
@@ -334,9 +356,9 @@ mod tests {
     #[test]
     fn zooming_back_and_forth_about_a_step_does_not_redraw() {
         let mut below = 0;
-        assert_eq!(next_bucket(256, 300.0, 4096, &mut below), Some(512), "grows the frame it is wanted bigger");
+        assert_eq!(next_bucket(256, 300.0, 4096, &mut below), Some(362), "grows the frame it is wanted bigger");
         // Hovering about the step below: 512 is kept.
-        for w in [250.0, 260.0, 240.0, 270.0, 200.0] {
+        for w in [350.0, 370.0, 340.0, 300.0, 280.0] {
             for _ in 0..100 {
                 assert_eq!(next_bucket(512, w, 4096, &mut below), None, "{w} redrew a 512 picture");
             }
@@ -347,7 +369,7 @@ mod tests {
         for _ in 0..SHRINK_FRAMES - 1 {
             assert_eq!(next_bucket(512, 100.0, 4096, &mut below), None);
         }
-        assert_eq!(next_bucket(512, 300.0, 4096, &mut below), None);
+        assert_eq!(next_bucket(512, 360.0, 4096, &mut below), None);
         assert_eq!(below, 0, "a frame back near the step starts the count again");
         // Far smaller and held there: shrinks.
         let mut got = None;
