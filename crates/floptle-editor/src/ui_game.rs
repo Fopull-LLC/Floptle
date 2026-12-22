@@ -860,6 +860,9 @@ impl Editor {
         for t in textures {
             let _ = self.ensure_texture(&t);
         }
+        // How big each vector image is on screen, so it is drawn sharp at
+        // that size (and let go of once nothing shows it).
+        self.note_svg_ui(out.iter().map(|(dl, scale)| (dl, *scale)));
         // Immediate-mode screen rects (`draw.rect` / `draw.rectOutline`), last so
         // they sit over the HUD — a selection marquee is drawn on top of
         // everything, by definition. Their pixels are `input.mouse()`'s (window

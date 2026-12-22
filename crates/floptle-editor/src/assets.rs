@@ -951,7 +951,7 @@ impl AssetEditor {
     /// What the open button says it does.
     pub(crate) fn hover(self) -> &'static str {
         match self {
-            Self::Image => "open in the Image tab",
+            Self::Image => "open in the Image tab (right-click: open in your external editor)",
             Self::Code => "open in the code editor",
             Self::Scene => "open this scene",
             Self::Prefab => "open this prefab",

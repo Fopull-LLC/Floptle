@@ -691,6 +691,15 @@ pub(crate) const VERBS: &[Verb] = &[
                        (with --after). A single picture cannot show a thing that flickers",
             },
             Arg {
+                name: "--every",
+                value: Value::Text,
+                required: false,
+                help: "with --frames: draw and write only every Nth frame of the sequence; \
+                       the world still plays every frame between them. For a long walk \
+                       through a game whose every picture is not wanted, at a fraction \
+                       of the time",
+            },
+            Arg {
                 name: "--turn",
                 value: Value::Text,
                 required: false,
@@ -1703,6 +1712,7 @@ fn run(m: &clap::ArgMatches) -> Outcome {
                 seed,
                 no_ui: a.get_flag("no-ui"),
                 frames: text(a, "frames").and_then(|t| t.parse().ok()).unwrap_or(1),
+                every: text(a, "every").and_then(|t| t.parse().ok()).unwrap_or(1).max(1),
                 turn: text(a, "turn").and_then(|t| t.parse().ok()).unwrap_or(0.0),
                 pace,
             }))

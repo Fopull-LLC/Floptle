@@ -135,6 +135,31 @@ impl Editor {
 
     // --- open / new ---------------------------------------------------------
 
+    /// The picture node `e` draws: its Material's texture (a sprite, a part
+    /// of a rigged character, a sheet whose cell it shows, a mesh), as the
+    /// reference is written.
+    pub(crate) fn picture_of(&self, e: floptle_core::Entity) -> Option<String> {
+        self.world
+            .get::<floptle_core::Material>(e)
+            .and_then(|m| m.texture.clone())
+            .filter(|t| !t.trim().is_empty() && !crate::runtime_textures::names_no_file(t))
+    }
+
+    /// Alt-click in the Scene view, in Play too: select the node under
+    /// `cursor` and open the picture it draws in the Image tab. A vector
+    /// picture opens as its shapes; saved, it reloads in the scene and the
+    /// running game. `false` when nothing with a picture is under the
+    /// cursor, so the click does what a click does.
+    #[cfg(feature = "editor-ui")]
+    pub(crate) fn open_picture_under(&mut self, cursor: floptle_core::math::Vec2) -> bool {
+        let Some(e) = self.pick(cursor) else { return false };
+        let Some(picture) = self.picture_of(e) else { return false };
+        self.select_single(e);
+        let path = self.resolve_asset_path(&picture).to_string_lossy().to_string();
+        self.open_image_doc(&path);
+        true
+    }
+
     /// Open any image (or `.flimg`) in the 🖼 Image tab. A bare PNG is wrapped in
     /// a one-layer document; a PNG with a sibling `.flimg` opens the document.
     pub(crate) fn open_image_doc(&mut self, path: &str) {
@@ -158,11 +183,30 @@ impl Editor {
         // it, or repeat that to discard") would make a document you cannot save
         // yet — because it has no name — a document you cannot leave.
         self.park_image_doc();
-        // A bare SVG opens as shapes; say what it could not bring along.
-        let svg = fio::is_svg(&file) && !fio::doc_path_for(&file).is_file();
+        // A bare SVG opens as shapes; say what it could not bring along. So
+        // does one changed since its document was saved (in another editor,
+        // say): the document beside it is the older picture.
+        let newer = |a: &Path, b: &Path| -> bool {
+            let m = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            matches!((m(a), m(b)), (Some(x), Some(y)) if x > y)
+        };
+        let doc_file = fio::doc_path_for(&file);
+        let svg = fio::is_svg(&file) && (!doc_file.is_file() || newer(&file, &doc_file));
         let opened = if svg {
             match fio::import_svg_file(&file) {
                 Ok(i) => {
+                    if i.kept > 0 {
+                        self.console.push(
+                            floptle_script::LogLevel::Debug,
+                            format!(
+                                "🖼 {}: {} part(s) the shape tools cannot edit (masks, filters, patterns, dashes, text, pictures) \
+                                 are kept as written, each on a locked layer, and saved back unchanged",
+                                file.display(),
+                                i.kept
+                            ),
+                            None,
+                        );
+                    }
                     if !i.simplified.is_empty() {
                         self.console.push(
                             floptle_script::LogLevel::Warn,
@@ -450,6 +494,20 @@ impl Editor {
             return;
         };
         let fresh = !path.is_file() || !fio::artifact_path_for(&path, &doc).is_file();
+        // Nothing changed since it was opened: the document is written, so it
+        // has a home, but the picture is left as it is. Saving a file you only
+        // looked at must not rewrite it.
+        let artifact = fio::artifact_path_for(&path, &doc);
+        if !self.image.dirty && artifact.is_file() {
+            match fio::save_document_only(&path, &doc) {
+                Ok(()) => {
+                    self.image.mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    self.image.toast(format!("{} is unchanged", short_name(&artifact)));
+                }
+                Err(e) => self.console.push(floptle_script::LogLevel::Error, format!("🖼 save failed: {e}"), None),
+            }
+            return;
+        }
         match fio::save_document(&path, &doc) {
             Ok(png) => {
                 self.image.dirty = false;

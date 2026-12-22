@@ -200,6 +200,7 @@ impl crate::Editor {
             fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
             texture_quality: self.raster.as_ref().map_or(0, |r| r.texture_quality()),
             anisotropy: self.project.anisotropy_resolved(),
+            svg_cache: self.svg_cache_info(),
             frame_cap: self.frame_cap,
             refresh_hz: (self.refresh_period > 0.0).then(|| 1.0 / self.refresh_period),
             dynamic_resolution: self.dyn_res.is_some(),
@@ -272,6 +273,15 @@ impl crate::Editor {
         // Into the project for the run, as the render scale is: the renderer
         // takes it with the rest of the project's look, and Stop puts the
         // project back.
+        // Into the project for the run, as the anisotropy is.
+        if let Some(c) = req.svg_cache {
+            if let Some(v) = c.idle_seconds {
+                self.project.svg_idle_seconds = Some(v);
+            }
+            if let Some(v) = c.budget_mb {
+                self.project.svg_budget_mb = Some(v);
+            }
+        }
         if let Some(n) = req.anisotropy {
             self.project.anisotropy = u8::try_from(n).ok();
         }

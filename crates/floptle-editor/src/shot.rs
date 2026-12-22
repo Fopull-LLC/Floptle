@@ -241,6 +241,9 @@ pub(crate) struct Args<'a> {
     /// show a thing that flickers; a sequence with the world stepping and the
     /// camera moving between frames can, and can be scanned for it.
     pub(crate) frames: u32,
+    /// `--every N`: of the sequence, draw and write only every Nth frame;
+    /// the world plays every frame between. 1 draws them all.
+    pub(crate) every: u32,
     /// `--fps` / `--frame-jitter`: the display the frames are stepped for.
     pub(crate) pace: crate::run::Pace,
     /// `--turn DEG`: yaw the camera by this much over the whole sequence, with
@@ -251,7 +254,7 @@ pub(crate) struct Args<'a> {
 
 /// Run the verb. Returns the process exit code.
 pub(crate) fn run(args: Args) -> i32 {
-    let Args { root, scene, camera, size, out, json, timing, after, seed, no_ui, frames, turn, pace } = args;
+    let Args { root, scene, camera, size, out, json, timing, after, seed, no_ui, frames, every, turn, pace } = args;
     if !root.join("project.ron").is_file() {
         floptle_say::say_err!("{} is not a project directory (no project.ron)", root.display());
         return 2;
@@ -515,6 +518,9 @@ pub(crate) fn run(args: Args) -> i32 {
                 // Clears the frame's input edges and drains the script log.
                 ed.finish_input_frame();
             }
+            if i % every.max(1) != 0 && i + 1 != frames {
+                continue;
+            }
             let f = i as f32 / (frames - 1).max(1) as f32;
             // The pose the scene holds THIS frame, so a camera the game moves
             // is photographed where the game put it.
@@ -544,7 +550,8 @@ pub(crate) fn run(args: Args) -> i32 {
             }
         }
         if !json {
-            floptle_say::say_err!("wrote {} more frames beside it", frames - 1);
+            let drawn = (1..frames).filter(|i| i % every.max(1) == 0 || i + 1 == frames).count();
+            floptle_say::say_err!("wrote {drawn} more frames beside it");
         }
     }
 

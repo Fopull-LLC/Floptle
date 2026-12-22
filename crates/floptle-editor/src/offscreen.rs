@@ -1507,6 +1507,7 @@ impl Editor {
         let vfx_preview_on = false;
         let mut vfx_instances: Vec<floptle_render::ParticleInstance> = Vec::new();
         let mut vfx_batches: Vec<floptle_render::ParticleBatch> = Vec::new();
+        let mut vfx_grids: Vec<[u32; 2]> = Vec::new();
         // A stacked camera leaves effects to the camera beneath, which has
         // already drawn every one of them.
         if !opts.overlay {
@@ -1538,7 +1539,11 @@ impl Editor {
                 &lamps,
                 &mut vfx_instances,
                 &mut vfx_batches,
+                &mut vfx_grids,
             );
+            // How big each vector particle texture is on screen.
+            let vp = [size.0.max(1) as f32, size.1.max(1) as f32];
+            self.note_svg_particles(&vfx_instances, &vfx_batches, &vfx_grids, view_proj, vp);
             let vfx_mesh_draws = self.vfx.collect_mesh_draws(&self.world, cam, vfx_preview_on);
             resolve_mesh_particles(&self.mesh_registry, &vfx_mesh_draws, self.raster.as_mut(), &mut instances);
         }

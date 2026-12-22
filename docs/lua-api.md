@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 238
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 240
 - [node — transform & body fields](#node--transform--body-fields) — 48
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -283,6 +283,10 @@ app.setRetroHeight(360) — set the internal height the game composites at, 32�
 
 app.setRetroIntegerScale(true) — upscale the retro composite by a whole number and centre it, letterboxing the remainder. A fractional upscale puts some source rows on two screen pixels and some on three, which on pixel art with a small font is the difference between crisp and mush. For this session only; persist it with save.*.
 
+### `app.setSvgCache`
+
+app.setSvgCache{ idleSeconds =, budgetMb = } — how SVG textures let go of the GPU memory they were drawn at for the screen. An SVG drawn bigger than its authored size and then not drawn for idleSeconds (default 5; 0 = never) goes back to its authored size, and is drawn sharp again the frame it is in view (it keeps drawing at the size it has until then, so it never vanishes). Past budgetMb (default 512; 0 = no budget) of SVG textures, the ones nothing has drawn for half a second are cut to a quarter of their authored size, longest unused first, a few a frame; one on screen never is. Either key may be left out. For this session; the project's svg_idle_seconds and svg_budget_mb set it for good. Refuses: a negative or non-finite number.
+
 ### `app.setTextureQuality`
 
 app.setTextureQuality("High" | "Medium" | "Low") — a settings screen's texture quality. Medium halves the sides of every smooth (mipmapped, filter SmoothMipmaps) texture on the GPU, a quarter of its memory and bandwidth; Low quarters them, a sixteenth. Pixel-art and plain smooth textures (UI images, sprites) are left whole, and nothing is cut below 256 texels a side. Textures loaded from files are read again at the new quality in the background and change over the frames that follow, a few a frame, so changing it while the game runs does not stop a frame (each still draws at the quality it had until its turn); a model's own pictures take it when a model is next loaded, so set it at start, before the scene's models load, from the player's saved choice (save.*). For this session, as the other video settings are. perf.counts().textureBytes shows what it saved. Refuses: any other name.
@@ -290,6 +294,10 @@ app.setTextureQuality("High" | "Medium" | "Low") — a settings screen's texture
 ### `app.setVsync`
 
 app.setVsync("Adaptive") — set the frame pacing. "On" is classic vsync; "Adaptive" renders freely and lets the display take the newest frame; "Off" presents the instant a frame is ready, tearing and all. A name it does not recognise RAISES and lists the three — a control that silently kept the old value is a control that appears to work. For this session only: Stop puts the project back, so persist the choice with save.*.
+
+### `app.svgCache`
+
+app.svgCache() → { idleSeconds=, budgetMb=, pictures=, enlarged=, cells=, bytes=, rerasters=, evictions= } — what the SVG textures hold on the GPU and the settings app.setSvgCache last set (the project's svg_idle_seconds and svg_budget_mb until then). pictures is every SVG loaded, enlarged those drawn bigger than their authored size for the screen right now, cells the sprite-sheet cells drawn on their own, bytes what all of them hold (mips included), rerasters how many times one was drawn again and put on the GPU since start (each is also counted as an assetUpload in perf.parts), evictions how many times one nothing drew went back to its authored size. Works with perf off.
 
 ### `app.textureQuality`
 

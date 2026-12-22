@@ -3944,6 +3944,21 @@ pub struct ProjectConfigDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_budget_ms: Option<u64>,
 
+    /// How many seconds a vector picture (`.svg`) may go undrawn before the
+    /// pixels it was drawn at for the screen are let go and it drops back to
+    /// its authored size. It is drawn sharp again, off the frame, the moment
+    /// it is back in view. `None` is the engine's default (5 s); `0` never
+    /// lets go, as before this setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_idle_seconds: Option<f32>,
+
+    /// The most memory, in MiB, the pixels drawn from vector pictures may
+    /// hold before pictures nothing is drawing are cut down further, below
+    /// their authored size, longest unused first. Pictures on screen are
+    /// never cut. `None` is the engine's default (512 MiB); `0` is no budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_budget_mb: Option<u32>,
+
     /// How much detail a reflection probe's capture keeps.
     ///
     /// A probe's picture spans a full turn across its width, so its width is the
@@ -4192,6 +4207,8 @@ impl ProjectConfigDoc {
             terrain_layer_size: default_terrain_layer_size(),
             render_scale: default_render_scale(),
             script_budget_ms: None,
+            svg_idle_seconds: None,
+            svg_budget_mb: None,
             probe_detail: ProbeDetailDoc::default(),
             matter: true,
             title: None,

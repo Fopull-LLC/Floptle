@@ -148,6 +148,10 @@ impl Editor {
         let r = match req {
             AssetRefRequest::Locate(r) => return self.show_asset_in_assets(&r, true),
             AssetRefRequest::Open(r) => r,
+            AssetRefRequest::OpenExternal(r) => {
+                cmd.open_in_image_editor = Some(r);
+                return;
+            }
         };
         let path = self.resolve_asset_path(&r);
         let p = path.to_string_lossy().to_string();

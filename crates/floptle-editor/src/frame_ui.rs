@@ -2120,6 +2120,21 @@ impl Editor {
                 }
 
                 ui.add_space(12.0);
+                ui.label("External picture editor — \"Open in external editor\"");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.external_image_editor)
+                            .desired_width(150.0)
+                            .hint_text("system default"),
+                    );
+                    if ui.button("Save").clicked() {
+                        out.cmd.set_external_image_editor = Some(self.external_image_editor.clone());
+                    }
+                });
+                ui.small("Binary name or path (e.g. inkscape, krita, aseprite), or empty for the program your system opens the file with. A picture saved there reloads in the editor and the running game by itself.");
+
+                ui.add_space(12.0);
                 ui.label("Play-mode tint");
                 ui.separator();
                 let mut tint_changed = ui

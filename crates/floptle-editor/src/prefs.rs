@@ -126,6 +126,48 @@ pub(crate) fn save_external_editor(cmd: &str) {
     }
 }
 
+/// Where the external picture editor command is kept (a user preference).
+pub(crate) fn image_editor_pref_path() -> Option<PathBuf> {
+    floptle_config_dir().map(|d| d.join("external_image_editor"))
+}
+
+/// The command pictures open in outside the engine ("inkscape", say). Empty:
+/// the system's own choice for the file.
+pub(crate) fn load_external_image_editor() -> String {
+    image_editor_pref_path().and_then(|p| floptle_vfs::read_to_string(p).ok()).map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+pub(crate) fn save_external_image_editor(cmd: &str) {
+    if let Some(p) = image_editor_pref_path() {
+        if let Some(parent) = p.parent() {
+            let _ = floptle_vfs::create_dir_all(parent);
+        }
+        let _ = floptle_vfs::write(p, cmd.trim());
+    }
+}
+
+/// Open picture `file` in the external picture editor `cmd` (its words, then
+/// the file), or with the system's own choice for it when `cmd` is empty.
+/// Saved there, it reloads in the editor and the running game by itself (the
+/// texture hot reload).
+pub(crate) fn open_in_image_editor(cmd: &str, file: &Path) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (cmd, file);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
+        let Some((prog, pre)) = parts.split_first() else {
+            crate::project::open_in_file_manager(file);
+            return;
+        };
+        if let Err(e) = std::process::Command::new(prog).args(pre).arg(file).spawn() {
+            floptle_say::say_err!("  Open in {prog} failed: {e}");
+        }
+    }
+}
+
 pub(crate) fn prefer_pref_path() -> Option<PathBuf> {
     floptle_config_dir().map(|d| d.join("prefer_external_editor"))
 }

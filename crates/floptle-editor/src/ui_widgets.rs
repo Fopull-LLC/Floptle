@@ -87,6 +87,8 @@ pub(crate) enum AssetRefRequest {
     Locate(String),
     /// Open it in the editor that edits it ([`crate::assets::AssetEditor`]).
     Open(String),
+    /// Open a picture in the user's external picture editor (Preferences).
+    OpenExternal(String),
 }
 
 fn asset_ref_request_id() -> egui::Id {
@@ -149,7 +151,22 @@ pub(crate) fn asset_ref_buttons(ui: &mut egui::Ui, id: egui::Id, current: Option
     {
         ui.data_mut(|d| d.insert_temp(asset_ref_request_id(), AssetRefRequest::Open(r.to_string())));
     }
-    resp.on_hover_text(editor.map_or("nothing to open", |ed| ed.hover()));
+    // A picture also opens outside the engine, from the button's menu: saved
+    // there, it reloads here and in the running game by itself.
+    let picture = editor == Some(crate::assets::AssetEditor::Image);
+    let resp = resp.on_hover_text(editor.map_or("nothing to open", |ed| ed.hover()));
+    if picture && let Some(r) = current {
+        resp.context_menu(|ui| {
+            if ui.button("Open in the Image tab").clicked() {
+                ui.data_mut(|d| d.insert_temp(asset_ref_request_id(), AssetRefRequest::Open(r.to_string())));
+                ui.close();
+            }
+            if ui.button("Open in external editor").clicked() {
+                ui.data_mut(|d| d.insert_temp(asset_ref_request_id(), AssetRefRequest::OpenExternal(r.to_string())));
+                ui.close();
+            }
+        });
+    }
 }
 
 /// A small icon button framed like the dropdown it sits beside. Its id is

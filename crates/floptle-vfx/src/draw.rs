@@ -18,6 +18,9 @@ pub struct BillboardDraw {
     pub texture: Option<String>,
     pub blend: ParticleBlend,
     pub range: std::ops::Range<u32>,
+    /// The flipbook grid the texture is cut into, columns by rows: each
+    /// particle shows one cell. `[1, 1]` for a texture shown whole.
+    pub grid: [u32; 2],
 }
 
 /// Pack every billboard track of `inst` into `instances`, appending one
@@ -113,6 +116,7 @@ pub fn collect_billboards(
             texture: texture.clone(),
             blend: particle_blend(ct.look.blend),
             range: start as u32..instances.len() as u32,
+            grid: ct.look.flipbook.map_or([1, 1], |f| [f.cols.max(1), f.rows.max(1)]),
         });
     }
 }
@@ -292,6 +296,7 @@ pub fn collect_trails(
             texture: trail.texture.clone().or_else(|| texture.clone()),
             blend: particle_blend(ct.look.blend),
             range: start as u32..instances.len() as u32,
+            grid: [1, 1],
         });
     }
 }
@@ -416,6 +421,7 @@ pub fn collect_beams(
             texture: texture.clone(),
             blend: particle_blend(ct.look.blend),
             range: start as u32..instances.len() as u32,
+            grid: [1, 1],
         });
     }
 }
