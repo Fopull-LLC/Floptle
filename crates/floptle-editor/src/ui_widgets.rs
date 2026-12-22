@@ -907,6 +907,25 @@ mod asset_ref_tests {
         assert_eq!(take_asset_ref_request(&h.ctx), None);
     }
 
+    /// **Right-clicking the open button on a picture offers "Open in external
+    /// editor"**, which asks for the picture to go to the program named in
+    /// Preferences rather than the Image tab.
+    #[test]
+    fn right_clicking_open_on_a_picture_opens_it_in_the_external_editor() {
+        let mut h = material_section();
+        h.get_by_label("Open Level.png").click_secondary();
+        h.run();
+        h.get_by_label("Open in external editor").click();
+        h.run();
+        let req = take_asset_ref_request(&h.ctx);
+        assert_eq!(req, Some(AssetRefRequest::OpenExternal("textures/props/Level.png".into())));
+        let mut ed = editor();
+        let mut cmd = crate::EditorCmd::default();
+        ed.apply_asset_ref_request(req.unwrap(), &mut cmd);
+        assert_eq!(cmd.open_in_image_editor.as_deref(), Some("textures/props/Level.png"));
+        assert!(cmd.open_image.is_none(), "not the Image tab as well");
+    }
+
     /// The editor each kind of file opens in, and the kinds with none.
     #[test]
     fn each_kind_opens_in_its_own_editor() {

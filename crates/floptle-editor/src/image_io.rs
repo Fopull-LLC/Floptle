@@ -153,6 +153,12 @@ impl Editor {
     #[cfg(feature = "editor-ui")]
     pub(crate) fn open_picture_under(&mut self, cursor: floptle_core::math::Vec2) -> bool {
         let Some(e) = self.pick(cursor) else { return false };
+        self.open_picture_of(e)
+    }
+
+    /// Select `e` and open the picture it draws in the Image tab; `false`,
+    /// changing nothing, when it draws none.
+    pub(crate) fn open_picture_of(&mut self, e: floptle_core::Entity) -> bool {
         let Some(picture) = self.picture_of(e) else { return false };
         self.select_single(e);
         let path = self.resolve_asset_path(&picture).to_string_lossy().to_string();
@@ -260,7 +266,9 @@ impl Editor {
             d.mode = Mode::Painterly;
             self.image.brush = crate::image_edit::default_brush_for(Mode::Painterly);
         }
-        self.image.toast(if existed {
+        self.image.toast(if existed && svg {
+            "opened from the .svg, newer than its document"
+        } else if existed {
             "document opened"
         } else if svg {
             "opened as shapes — saving writes the .svg and a .flimg beside it"
@@ -927,6 +935,93 @@ mod tests {
         let mut f = std::fs::File::create(p).unwrap();
         f.write_all(&bytes).unwrap();
         f.sync_all().unwrap();
+    }
+
+    /// A project folder holding `art/hero.svg`.
+    fn svg_project(tag: &str, svg: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("flimg-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("art")).unwrap();
+        let file = dir.join("art/hero.svg");
+        std::fs::write(&file, svg).unwrap();
+        (dir, file)
+    }
+
+    const HERO: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+  <!-- drawn in Inkscape: this comment, the spacing and the order are its own -->
+  <rect x="2" y="2" width="10" height="10" fill="#ff0000"/>
+  <circle cx="30" cy="10" r="6" fill="#0000ff" stroke-dasharray="2 1" stroke="#000"/>
+</svg>
+"##;
+
+    /// **Saving a picture you only looked at does not rewrite it.** An `.svg`
+    /// opened and saved with no edit keeps every byte (its comment, its
+    /// spacing, its dashed circle); the `.flimg` is written beside it. Once
+    /// something is changed, saving writes the picture again.
+    #[test]
+    fn saving_an_unchanged_svg_writes_only_its_document() {
+        let (dir, file) = svg_project("unchanged", HERO);
+        let mut ed = Editor { project_root: dir.clone(), ..Default::default() };
+        ed.open_image_doc(&file.to_string_lossy());
+        assert!(ed.image.doc.is_some(), "opened");
+        ed.save_image_doc();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), HERO, "the .svg was rewritten");
+        assert!(dir.join("art/hero.flimg").is_file(), "the document is written");
+        // An edit: now the picture is written.
+        ed.image.dirty = true;
+        ed.save_image_doc();
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_ne!(after, HERO, "an edited picture must be saved");
+        assert!(after.contains("stroke-dasharray=\"2 1\""), "the dashed circle is kept as written: {after}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **An `.svg` saved from another editor since its `.flimg` opens from
+    /// the `.svg`**: the document beside it is the older picture.
+    #[test]
+    fn an_svg_newer_than_its_document_opens_from_the_svg() {
+        let (dir, file) = svg_project("newer", HERO);
+        let mut ed = Editor { project_root: dir.clone(), ..Default::default() };
+        ed.open_image_doc(&file.to_string_lossy());
+        ed.save_image_doc();
+        let doc = dir.join("art/hero.flimg");
+        assert!(doc.is_file());
+        // Inkscape saves it 80 wide, a minute later.
+        let wider = HERO.replace("width=\"40\"", "width=\"80\"");
+        std::fs::write(&file, &wider).unwrap();
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+        let mut fresh = Editor { project_root: dir.clone(), ..Default::default() };
+        fresh.open_image_doc(&file.to_string_lossy());
+        assert_eq!(fresh.image.doc.as_ref().map(|d| d.w), Some(80), "opened the older .flimg");
+        // And the other way round: a document newer than its .svg opens as
+        // the document.
+        fresh.save_image_doc();
+        std::fs::File::options().write(true).open(&doc).unwrap().set_modified(later + std::time::Duration::from_secs(60)).unwrap();
+        let mut again = Editor { project_root: dir.clone(), ..Default::default() };
+        again.open_image_doc(&file.to_string_lossy());
+        assert_eq!(again.image.doc.as_ref().map(|d| d.w), Some(80));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Alt-click opens the picture a node draws**: the node is selected and
+    /// its Material's texture opens in the Image tab. A node with no picture
+    /// changes nothing, so the click does what a click does.
+    #[test]
+    fn alt_click_opens_the_picture_a_node_draws() {
+        let (dir, file) = svg_project("altclick", HERO);
+        let mut ed = Editor { project_root: dir.clone(), ..Default::default() };
+        let bare = ed.world.spawn();
+        assert!(!ed.open_picture_of(bare), "a node with no picture");
+        assert!(ed.image.doc.is_none());
+        let e = ed.world.spawn();
+        ed.world.insert(e, floptle_core::Material { texture: Some("art/hero.svg".into()), ..Default::default() });
+        assert!(ed.open_picture_of(e));
+        assert_eq!(ed.selection, vec![e], "the node is selected");
+        assert_eq!(ed.image.path.as_deref(), Some(dir.join("art/hero.flimg").as_path()));
+        assert_eq!(ed.image.doc.as_ref().map(|d| d.w), Some(40));
+        assert!(file.is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -762,6 +762,23 @@ mod tests {
         let back = crate::io::decode(&crate::io::encode(&img)).expect("decodes");
         assert_eq!(back.svg_defs, img.svg_defs);
         assert_eq!(back.layers.iter().map(|l| l.svg.clone()).collect::<Vec<_>>(), img.layers.iter().map(|l| l.svg.clone()).collect::<Vec<_>>());
+        // Byte for byte: saved through a .flimg the file is the same file,
+        // and opened and saved again it does not drift.
+        let out = export(&img, 0);
+        assert_eq!(export(&back, 0), out, "a .flimg round trip changed the saved SVG");
+        let reopened = import(out.as_bytes()).expect("parses").image;
+        let twice = export(&reopened, 0);
+        let kept_text = |svg: &str| -> Vec<String> {
+            ["<g mask=", "<circle cx=\"25\"", "<line ", "<text "]
+                .iter()
+                .map(|k| {
+                    let i = svg.find(k).unwrap_or_else(|| panic!("{k} lost:\n{svg}"));
+                    svg[i..i + svg[i..].find('>').unwrap() + 1].to_string()
+                })
+                .collect()
+        };
+        assert_eq!(kept_text(&twice), kept_text(&out), "kept parts drifted when opened and saved again");
+        assert_eq!(export(&import(twice.as_bytes()).unwrap().image, 0), twice, "a third save differs from the second");
     }
 
     /// A file with nothing to keep opens exactly as before: one layer of

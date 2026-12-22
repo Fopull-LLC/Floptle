@@ -188,6 +188,8 @@ pub(crate) struct SvgTextures {
     /// pump after a draw counts a frame, so the wants of one frame are read
     /// once and the frames a picture goes undrawn are counted once each.
     drew: bool,
+    /// Textures of pictures loaded afresh under a new id, to be let go of.
+    replaced: Vec<TexId>,
 }
 
 impl Default for SvgTextures {
@@ -205,6 +207,7 @@ impl Default for SvgTextures {
             rerasters: 0,
             evictions: 0,
             drew: false,
+            replaced: Vec::new(),
         }
     }
 }
@@ -215,6 +218,12 @@ impl SvgTextures {
     fn loaded(&mut self, path: &str, id: TexId, natural: (u32, u32), bytes: u64) {
         if let Some(old) = self.entries.remove(path) {
             self.by_id.remove(&old.id.0);
+            // Loaded afresh under a new id (its file changed): everything
+            // that draws it looks it up by path, so the old pixels are held
+            // for nothing. Let go of at the next pump.
+            if old.id != id {
+                self.replaced.push(old.id);
+            }
         }
         let drawn = natural.0.max(natural.1);
         let e = Entry { id, natural, drawn, want: 0.0, below: 0, idle: 0, seen: None, measured: false, bytes, job: None };
@@ -660,6 +669,11 @@ impl crate::Editor {
             }
             self.svg_textures.drop_cells_of(&p);
             if replaced && let (Some(gpu), Some(raster)) = (self.gpu.as_ref(), self.raster.as_mut()) {
+                raster.release_texture(gpu, old);
+            }
+        }
+        for old in std::mem::take(&mut self.svg_textures.replaced) {
+            if let (Some(gpu), Some(raster)) = (self.gpu.as_ref(), self.raster.as_mut()) {
                 raster.release_texture(gpu, old);
             }
         }
@@ -1162,12 +1176,11 @@ fn an_svg_sprite_is_sharp_at_every_zoom_and_the_size_of_its_png() {
 }
 
 /// **A cell of a vector spritesheet is sharp at the size it is shown, not
-/// cut down to its share of the capped sheet.** A 32 × 32 sheet of 8-pixel
-/// cells (256 pixels in all), each a disc, drawn as a one-cell sprite about
-/// 430 pixels across: the whole sheet would have to be drawn 13,700 pixels
-/// wide, four times the cap, so from the sheet the cell is 128 pixels
-/// magnified more than three times and its edge is a ramp three or four
-/// pixels long. Drawn on its own it is drawn at the size it is shown and its
+/// cut down to its share of the capped sheet.** A 64 × 64 sheet of 8-pixel
+/// cells (512 pixels in all), each a disc, drawn as a one-cell sprite about
+/// 430 pixels across: the whole sheet would have to be drawn well past the
+/// cap, so from the sheet the cell would be magnified and its edge a ramp
+/// several pixels long. Drawn on its own it is drawn at the size it is shown and its
 /// edge is a pixel or so. A cell under the cap draws from the sheet as it
 /// always did.
 #[cfg(all(test, feature = "editor-ui"))]
@@ -1178,7 +1191,7 @@ fn a_vector_sheet_cell_is_sharp_at_its_on_screen_size() {
     let dir = std::env::temp_dir().join(format!("floptle-svgcell-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("art")).unwrap();
-    let (n, side) = (32u32, 8u32);
+    let (n, side) = (64u32, 8u32);
     let mut svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{0}" height="{0}">"#, n * side);
     for r in 0..n {
         for c in 0..n {
@@ -1412,5 +1425,65 @@ fn past_the_budget_an_unseen_svg_is_cut_and_a_seen_one_is_not() {
         frame(&mut ed, 0.0);
     }
     assert_eq!(pixels(&ed, "art/b.svg"), top, "cut with no budget");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// **An SVG saved again while the game runs is redrawn in the running game,
+/// sharp.** Ty's loop: click a thing, edit its SVG in any editor, save, and
+/// see it change in the game at once. A red disc drawn at 8x in Play; the
+/// file is rewritten blue; the next texture poll (the editor's, which a game
+/// run from it shares) drops the old upload, and the next frame draws the
+/// blue disc at 8x again, not at its authored size. The old texture's pixels
+/// are let go of rather than kept for nothing.
+#[cfg(all(test, feature = "editor-ui"))]
+#[test]
+fn an_svg_saved_while_playing_is_redrawn_live_and_sharp() {
+    use floptle_core::math::{DVec3, Quat};
+    let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+    let dir = std::env::temp_dir().join(format!("floptle-svglive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("art")).unwrap();
+    let disc = |c: &str| format!(r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12" fill="{c}"/></svg>"##);
+    let file = dir.join("art/disc.svg");
+    std::fs::write(&file, disc("#ff0000")).unwrap();
+    ed.project_root = dir.clone();
+    let e = ed.world.spawn();
+    ed.world.insert(e, floptle_core::transform::Transform::IDENTITY);
+    ed.world.insert(e, floptle_core::Matter::Sprite { ppu: 32.0, size: 1.0, cell: 0, flip_x: false, flip_y: false, pivot: [0.5, 0.5] });
+    ed.world.insert(e, floptle_core::Material { texture: Some("art/disc.svg".into()), unlit: true, ..Default::default() });
+    let _ = ed.ensure_texture("art/disc.svg");
+    ed.toggle_play();
+    assert!(ed.playing, "in Play");
+    let (w, h) = (128u32, 128u32);
+    let cam = floptle_render::RenderCamera::new(
+        DVec3::new(0.0, 0.0, 10.0),
+        Quat::IDENTITY,
+        floptle_render::Projection::of_camera(1.0, true, h as f32 / 256.0, 0.05, 1000.0),
+    );
+    let middle = |ed: &mut crate::Editor| -> [u8; 4] {
+        let px = crate::shot::render_frame_pixels(ed, &cam, None, w, h, u32::MAX, false).expect("device");
+        let i = (((h / 2) * w + w / 2) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    let red = middle(&mut ed);
+    assert!(red[0] > 200 && red[2] < 60, "red first: {red:?}");
+    let old = ed.texture_registry["art/disc.svg"];
+    let sharp = ed.raster.as_ref().unwrap().texture_pixels(old).unwrap()[0];
+    assert!(sharp >= 256.0, "drawn for 8x: {sharp}");
+    // Saved blue from another editor.
+    ed.poll_texture_hot_reload();
+    std::fs::write(&file, disc("#0000ff")).unwrap();
+    ed.texture_mtime.insert("art/disc.svg".into(), std::time::SystemTime::UNIX_EPOCH);
+    ed.texture_poll_at = None;
+    ed.poll_texture_hot_reload();
+    let _ = middle(&mut ed);
+    let blue = middle(&mut ed);
+    assert!(blue[2] > 200 && blue[0] < 60, "the saved colour is in the running game: {blue:?}");
+    let new = ed.texture_registry["art/disc.svg"];
+    assert_ne!(new, old, "loaded afresh");
+    let px = ed.raster.as_ref().unwrap().texture_pixels(new).unwrap()[0];
+    assert!(px >= 256.0, "drawn sharp again after the reload, not at its authored size: {px}");
+    assert!(ed.raster.as_ref().unwrap().texture_bytes_of(old) <= 64, "the old pixels are kept for nothing");
+    assert!(ed.playing, "still in Play");
     let _ = std::fs::remove_dir_all(&dir);
 }
