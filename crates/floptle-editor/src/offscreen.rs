@@ -1322,10 +1322,11 @@ impl Editor {
         }
         // A vector sheet's cell shown past the cap draws from a texture of
         // its own, drawn at the size it is shown.
+        let svg_viewport = crate::svg_textures::svg_viewport_for(&self.project, size.0, size.1);
         self.svg_textures.draw_cells(
             self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),
             view_proj,
-            [size.0.max(1) as f32, size.1.max(1) as f32],
+            svg_viewport,
             &mut instances,
             &mut flat2d,
         );
@@ -1333,7 +1334,7 @@ impl Editor {
         self.svg_textures.note_draws(
             self.mesh_ids.get(floptle_core::Shape::Plane as usize).copied(),
             view_proj,
-            [size.0.max(1) as f32, size.1.max(1) as f32],
+            svg_viewport,
             instances.iter().map(|d| (d.0, d.1, &d.2)).chain(flsl_draws.iter().map(|d| (d.0, d.1, &d.3))),
         );
         let show_blobs = !opts.overlay && self.project.matter && !blobs.is_empty();
@@ -1714,7 +1715,20 @@ impl Editor {
                 raster.quantize_palette(gpu, color, (size.0.max(1), size.1.max(1)), q);
             }
             headless_mark!("2D lighting");
-            raster.light2d_pass(
+            raster.set_light2d_quality(u32::from(self.project.light_2d_quality.unwrap_or(0)));
+            // Its fill and its shading timed apart, under the same names.
+            let headless_timed = self.gpu_timing_headless;
+            let mut light_mark = |label: &str| {
+                if headless_timed {
+                    if let Some(t) = self.gpu_timer.as_mut() {
+                        t.mark(gpu, label);
+                    }
+                } else if offscreen_timed && let Some(t) = self.gpu_timer.as_mut() {
+                    t.mark(gpu, &format!("views: {label}"));
+                }
+            };
+            let timed_2d = headless_timed || offscreen_timed;
+            raster.light2d_pass_timed(
                 gpu,
                 color,
                 depth,
@@ -1722,6 +1736,7 @@ impl Editor {
                 view_proj.to_cols_array_2d(),
                 &lights_2d,
                 &flat2d,
+                if timed_2d { Some(&mut light_mark as &mut dyn FnMut(&str)) } else { None },
             );
             // Glass, on the same terms and in the same place as the window
             // path: capture what is behind, then draw the things you can see

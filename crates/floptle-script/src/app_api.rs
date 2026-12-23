@@ -131,6 +131,8 @@ pub struct AppInfo {
     pub texture_quality: u32,
     /// Anisotropic filtering: 1, 2, 4, 8 or 16 (see [`ANISOTROPY_LEVELS`]).
     pub anisotropy: u32,
+    /// 2D lighting quality: 0 High, 1 Medium, 2 Low (see [`LIGHT_2D_QUALITIES`]).
+    pub light_2d_quality: u32,
     /// The vector picture cache: its settings and what it holds.
     pub svg_cache: SvgCacheInfo,
     /// Whether the game's window currently covers the screen. Always `false`
@@ -246,6 +248,8 @@ pub struct AppRequests {
     pub texture_quality: Option<u32>,
     /// Anisotropic filtering, from `app.setAnisotropy`.
     pub anisotropy: Option<u32>,
+    /// 2D lighting quality, from `app.setLight2dQuality` (0 High, 1 Medium, 2 Low).
+    pub light_2d_quality: Option<u32>,
     /// New vector picture cache settings, from `app.setSvgCache`.
     pub svg_cache: Option<SvgCacheRequest>,
 }
@@ -258,6 +262,9 @@ pub struct SvgCacheInfo {
     pub idle_seconds: f32,
     /// The memory budget in MiB; 0 is none.
     pub budget_mb: u32,
+    /// How sharp pictures are drawn for the screen, as a share of the pixels
+    /// they cover there (0.25..=1).
+    pub detail: f32,
     /// Vector pictures loaded.
     pub pictures: usize,
     /// How many are drawn bigger than their authored size now.
@@ -272,13 +279,24 @@ pub struct SvgCacheInfo {
     pub evictions: u64,
 }
 
-/// `app.setSvgCache{ idleSeconds =, budgetMb = }`: each field changes only
-/// when given.
+/// `app.setSvgCache{ idleSeconds =, budgetMb =, detail = }`: each field
+/// changes only when given.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct SvgCacheRequest {
     pub idle_seconds: Option<f32>,
     pub budget_mb: Option<u32>,
+    pub detail: Option<f32>,
 }
+
+/// Every key `app.setSvgCache{...}` reads.
+pub const SVG_CACHE_KEYS: &[&str] = &["idleSeconds", "budgetMb", "detail"];
+
+/// The least `app.setSvgCache{ detail = }` takes: a quarter of the on-screen
+/// size on each side.
+pub const SVG_DETAIL_MIN: f32 = 0.25;
+
+/// The 2D lighting qualities `app.setLight2dQuality` takes.
+pub const LIGHT_2D_QUALITIES: [&str; 3] = ["High", "Medium", "Low"];
 
 impl AppRequests {
     /// Nothing asked for. Lets the driver skip the whole apply path on the
@@ -299,6 +317,7 @@ impl AppRequests {
             && self.display_mode.is_none()
             && self.texture_quality.is_none()
             && self.anisotropy.is_none()
+            && self.light_2d_quality.is_none()
             && self.svg_cache.is_none()
     }
 }
@@ -525,6 +544,33 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
         )?;
     }
     {
+        // app.light2dQuality() / app.setLight2dQuality("High"|"Medium"|"Low"):
+        // a settings screen's lighting quality for a flat (2D-lit) scene.
+        // Every light and every shadow stays; Medium and Low draw the flat
+        // surfaces into the lighting's G-buffer in fewer layers, and Low
+        // spaces the shadow march's samples twice as far apart. For this
+        // session, as the other video settings are.
+        let i = info.clone();
+        t.set(
+            "light2dQuality",
+            lua.create_function(move |_, ()| Ok(LIGHT_2D_QUALITIES[(i.borrow().light_2d_quality as usize).min(2)]))?,
+        )?;
+        let (r, i) = (req.clone(), info.clone());
+        t.set(
+            "setLight2dQuality",
+            lua.create_function(move |_, q: String| {
+                let Some(n) = LIGHT_2D_QUALITIES.iter().position(|m| m.eq_ignore_ascii_case(&q)) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setLight2dQuality({q:?}) — the qualities are \"High\", \"Medium\" and \"Low\""
+                    )));
+                };
+                r.borrow_mut().light_2d_quality = Some(n as u32);
+                i.borrow_mut().light_2d_quality = n as u32;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
         // app.svgCache() / app.setSvgCache{ idleSeconds =, budgetMb = }: how
         // long a vector picture nothing draws keeps the pixels it was drawn
         // at for the screen, and the memory those pixels may hold before
@@ -537,6 +583,7 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                 let t = lua.create_table()?;
                 t.set("idleSeconds", c.idle_seconds)?;
                 t.set("budgetMb", c.budget_mb)?;
+                t.set("detail", c.detail)?;
                 t.set("pictures", c.pictures)?;
                 t.set("enlarged", c.enlarged)?;
                 t.set("cells", c.cells)?;
@@ -550,8 +597,25 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
         t.set(
             "setSvgCache",
             lua.create_function(move |_, opts: mlua::Table| {
+                for pair in opts.clone().pairs::<mlua::Value, mlua::Value>() {
+                    let (k, _) = pair?;
+                    let name = k.as_str().map(|s| s.to_string()).unwrap_or_default();
+                    if !SVG_CACHE_KEYS.contains(&name.as_str()) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "app.setSvgCache: no setting {name:?} — the settings are idleSeconds, budgetMb and detail"
+                        )));
+                    }
+                }
                 let idle: Option<f64> = opts.get("idleSeconds")?;
                 let budget: Option<f64> = opts.get("budgetMb")?;
+                let detail: Option<f64> = opts.get("detail")?;
+                if let Some(v) = detail
+                    && !(v.is_finite() && (f64::from(SVG_DETAIL_MIN)..=1.0).contains(&v))
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setSvgCache: detail is {v} — give a share of the on-screen size from 0.25 to 1"
+                    )));
+                }
                 if let Some(v) = idle
                     && !(v.is_finite() && v >= 0.0)
                 {
@@ -569,6 +633,7 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                 let ask = SvgCacheRequest {
                     idle_seconds: idle.map(|v| v as f32),
                     budget_mb: budget.map(|v| v.round().min(f64::from(u32::MAX)) as u32),
+                    detail: detail.map(|v| v as f32),
                 };
                 let mut info = i.borrow_mut();
                 if let Some(v) = ask.idle_seconds {
@@ -576,6 +641,9 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                 }
                 if let Some(v) = ask.budget_mb {
                     info.svg_cache.budget_mb = v;
+                }
+                if let Some(v) = ask.detail {
+                    info.svg_cache.detail = v;
                 }
                 r.borrow_mut().svg_cache = Some(ask);
                 Ok(())
@@ -1043,6 +1111,52 @@ mod tests {
             assert!(err.contains("1, 2, 4, 8 and 16"), "{bad}: {err}");
         }
         assert_eq!(req.borrow().anisotropy, Some(2), "a refused level changed the request");
+    }
+
+    /// **`app.setLight2dQuality` queues a quality, reads it back, and refuses
+    /// any other name.** The names are those a settings menu shows and saves;
+    /// any case is taken, as a player's saved file may have it.
+    #[test]
+    fn set_light2d_quality_queues_reads_back_and_refuses_other_names() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::default();
+        let req: SharedAppRequests = Rc::default();
+        install(&lua, &info, &req).unwrap();
+        assert_eq!(lua.load("return app.light2dQuality()").eval::<String>().unwrap(), "High");
+        assert!(req.borrow().is_empty());
+        for (name, n) in [("Low", 2), ("medium", 1), ("HIGH", 0)] {
+            let back: String =
+                lua.load(format!("app.setLight2dQuality({name:?}) return app.light2dQuality()")).eval().unwrap();
+            assert_eq!(back, LIGHT_2D_QUALITIES[n]);
+            assert_eq!(req.borrow().light_2d_quality, Some(n as u32));
+        }
+        assert!(!req.borrow().is_empty(), "a lighting request read as an empty frame");
+        let err = lua.load("app.setLight2dQuality(\"Ultra\")").exec().unwrap_err().to_string();
+        assert!(err.contains("High") && err.contains("Low"), "{err}");
+        assert_eq!(req.borrow().light_2d_quality, Some(0), "a refused name changed the request");
+    }
+
+    /// **`app.setSvgCache{ detail = }` reads back and refuses a share outside
+    /// 0.25–1, and an unknown key is named rather than ignored** (a misspelt
+    /// `detial` would otherwise leave the art as sharp as before, silently).
+    #[test]
+    fn set_svg_cache_takes_detail_and_refuses_unknown_keys() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::default();
+        let req: SharedAppRequests = Rc::default();
+        install(&lua, &info, &req).unwrap();
+        let d: f64 = lua.load("app.setSvgCache{ detail = 0.6 } return app.svgCache().detail").eval().unwrap();
+        assert!((d - 0.6).abs() < 1e-6, "{d}");
+        assert_eq!(req.borrow().svg_cache.map(|c| c.detail), Some(Some(0.6)));
+        assert_eq!(req.borrow().svg_cache.map(|c| c.budget_mb), Some(None), "a key left out was asked for");
+        for bad in ["0.1", "1.5", "0/0"] {
+            let err = lua.load(format!("app.setSvgCache{{ detail = {bad} }}")).exec().unwrap_err().to_string();
+            assert!(err.contains("0.25 to 1"), "{bad}: {err}");
+        }
+        let err = lua.load("app.setSvgCache{ detial = 0.5 }").exec().unwrap_err().to_string();
+        assert!(err.contains("detial") && err.contains("detail"), "{err}");
+        let d: f64 = lua.load("return app.svgCache().detail").eval().unwrap();
+        assert!((d - 0.6).abs() < 1e-6, "a refused call changed the setting: {d}");
     }
 
     #[test]

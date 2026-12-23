@@ -200,6 +200,7 @@ impl crate::Editor {
             fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
             texture_quality: self.raster.as_ref().map_or(0, |r| r.texture_quality()),
             anisotropy: self.project.anisotropy_resolved(),
+            light_2d_quality: u32::from(self.project.light_2d_quality.unwrap_or(0).min(2)),
             svg_cache: self.svg_cache_info(),
             frame_cap: self.frame_cap,
             refresh_hz: (self.refresh_period > 0.0).then(|| 1.0 / self.refresh_period),
@@ -281,6 +282,14 @@ impl crate::Editor {
             if let Some(v) = c.budget_mb {
                 self.project.svg_budget_mb = Some(v);
             }
+            if let Some(v) = c.detail {
+                self.project.svg_detail = Some(v);
+            }
+        }
+        // Into the project for the run as well; each draw path hands it to
+        // the renderer before the 2D lighting pass.
+        if let Some(q) = req.light_2d_quality {
+            self.project.light_2d_quality = u8::try_from(q.min(2)).ok();
         }
         if let Some(n) = req.anisotropy {
             self.project.anisotropy = u8::try_from(n).ok();

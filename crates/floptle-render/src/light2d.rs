@@ -211,7 +211,9 @@ pub struct Light2dUniform {
     /// xy = the sorting ranks with a caster anywhere in the frame, a bit each
     /// (bit `r` of word `r / 32`). Stamped by `light2d_pass` from the surfaces
     /// it fills, like `viewport`: the shadow march never walks for a light
-    /// none of whose layers has anything on it that casts.
+    /// none of whose layers has anything on it that casts. z = how many of
+    /// the peeled layers behind the front one the quality leaves out
+    /// (`Raster::set_light2d_quality`), also stamped by the pass.
     pub casters: [u32; 4],
     /// xyz = camera-relative position, w = range. A negative range marks a
     /// sun, which has no position.
