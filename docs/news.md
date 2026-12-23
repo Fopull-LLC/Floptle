@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc4 — "Open Studio"** (beta). A settings menu can make a 2D game
+light enough for an integrated GPU. `app.setLight2dQuality` peels fewer
+lighting layers, SVG art follows the render scale, and
+`app.setSvgCache{ detail = }` draws it at a share of its on-screen size.
+`floptle shot --timing` splits the 2D lighting pass in two and reports what
+the frame drew. The Hub opens a project with the engine bundled beside it.
+
 **v0.122.0-rc3 — "Open Studio"** (beta). Alt-click anything in the Game
 view while the game plays to open its picture, clip one sprite by another
 sprite's shape with `node:setMask`, and SVG art is drawn at finer size steps

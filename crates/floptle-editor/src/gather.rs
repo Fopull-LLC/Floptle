@@ -1903,7 +1903,15 @@ impl Editor {
         // Only while the cursor is actually over the viewport (not over an opaque
         // panel), matching where the drop is accepted.
         let ghost_over_scene = scene_hit(&egui.ctx, self.cursor, self.scene_rect);
-        let svg_viewport = [gpu.config.width as f32, gpu.config.height.max(1) as f32];
+        // Measured against the size the scene is drawn at — the render
+        // scale's or retro's composite when there is one, not the window — so
+        // a lower render scale also draws the vector pictures smaller, and
+        // times the project's SVG detail.
+        let (svg_w, svg_h) = self
+            .project
+            .composite_size(gpu.config.width, gpu.config.height)
+            .unwrap_or((gpu.config.width, gpu.config.height));
+        let svg_viewport = crate::svg_textures::svg_viewport_for(&self.project, svg_w, svg_h);
         let drag_ghost: Option<(String, DVec3)> = egui::DragAndDrop::payload::<AssetPayload>(&egui.ctx)
             .filter(|p| is_model(&p.path) && ghost_over_scene)
             .map(

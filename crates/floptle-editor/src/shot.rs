@@ -444,6 +444,10 @@ pub(crate) fn run(args: Args) -> i32 {
     // …and the CPU's side of the same frames: what building and submitting
     // them cost, from the profile the game's `perf` reads.
     let mut cpu_timed: Vec<(f32, Vec<(String, f32)>)> = Vec::new();
+    // …and what the last of them drew: draws, instances, lights, the
+    // textures held, so a benchmark can tell a pass that got slower from one
+    // that was handed more to do.
+    let mut frame_counts: Option<floptle_core::profile::Counts> = None;
     if ed.gpu_timing_headless {
         ed.gpu_timing_headless = false;
         for _ in 0..TIMING_WARMUP {
@@ -461,6 +465,7 @@ pub(crate) fn run(args: Args) -> i32 {
             }
             cpu_timed.push(cpu_frame(&ed));
             timed.extend(landed_timing(&mut ed));
+            frame_counts = Some(ed.script_host.profile().borrow().counts());
         }
         ed.script_host.profile().borrow_mut().enable(false);
     }
@@ -595,6 +600,33 @@ pub(crate) fn run(args: Args) -> i32 {
                             .collect::<Vec<_>>(),
                     })),
                 })),
+                "counts": frame_counts.filter(|_| timing).map(|c| {
+                    let svg = ed.svg_cache_info();
+                    serde_json::json!({
+                        "nodes": c.nodes,
+                        "culled": c.culled,
+                        "instances": c.instances,
+                        "draws": c.draws,
+                        "flat2d": c.flat2d,
+                        "lights": c.lights,
+                        "lights_dropped": c.lights_dropped,
+                        "particles": c.particles,
+                        "effects": c.effects,
+                        "triangles": c.triangles,
+                        "texture_bytes": c.texture_bytes,
+                        "encode_passes": c.encode_passes,
+                        "encode_draws": c.encode_draws,
+                        "svg": {
+                            "pictures": svg.pictures,
+                            "enlarged": svg.enlarged,
+                            "cells": svg.cells,
+                            "bytes": svg.bytes,
+                            "rerasters": svg.rerasters,
+                            "evictions": svg.evictions,
+                            "detail": svg.detail,
+                        },
+                    })
+                }),
                 "rebuilt": rebuilt.map(|(c, o)| serde_json::json!({
                     "frames": frames - 1,
                     "static_colliders": c,
@@ -609,6 +641,22 @@ pub(crate) fn run(args: Args) -> i32 {
             for (label, ms) in passes {
                 floptle_say::say!("  {label:<20} {ms:7.3} ms");
             }
+        }
+        if let Some(c) = frame_counts.filter(|_| timing) {
+            let svg = ed.svg_cache_info();
+            floptle_say::say!(
+                "drew {} draws of {} instances ({} lit in 2D, {} lights, {} particles); textures {:.1} MiB, of them vector pictures {:.1} MiB in {} ({} enlarged, {} redrawn since start)",
+                c.draws,
+                c.instances,
+                c.flat2d,
+                c.lights,
+                c.particles,
+                c.texture_bytes as f64 / 1048576.0,
+                svg.bytes as f64 / 1048576.0,
+                svg.pictures,
+                svg.enlarged,
+                svg.rerasters
+            );
         }
         if let Some((total, parts)) = &cpu_timing {
             floptle_say::say!("cpu {total:.2} ms building and submitting the frame:");

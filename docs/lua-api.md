@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 240
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 242
 - [node — transform & body fields](#node--transform--body-fields) — 48
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -188,6 +188,10 @@ app.isTouch() — true when the player's main pointer is a finger: a phone or ta
 
 app.isWeb() — true in a browser build. The same answer as app.platform() == "web", for the common question.
 
+### `app.light2dQuality`
+
+app.light2dQuality() → the 2D lighting quality app.setLight2dQuality set: "High", "Medium" or "Low". The project's `light_2d_quality` (High unless set) until a script sets it.
+
 ### `app.monitors`
 
 app.monitors() → { {index=, name=, width=, height=, refresh=, x=, y=, current=}, … } — the displays the game's window could be on, in the system's order; current is the one it is on now. Sizes are physical pixels. Under Wayland a window learns which screen it is on only once the compositor has shown it there, so for the first frames (or always, on a compositor that never says) no monitor is current. An empty list where there is no window (floptle run, a dedicated server). Kept up to date every couple of seconds, so a monitor plugged in while a settings page is open shows up.
@@ -263,6 +267,10 @@ app.setFrameCap(72) — draw no more than this many frames a second, on a steady
 
 app.setFullscreen(true) — cover the screen (borderless, on the monitor the window is on; no mode switch), or false to go back to a window. In an EXPORTED BUILD it applies this frame. In the EDITOR the window is the editor's, so it is left alone and the Console says so once — the same honesty app.quit() has about where it is running. For this session only; persist it with save.*.
 
+### `app.setLight2dQuality`
+
+app.setLight2dQuality("High" | "Medium" | "Low") — a settings screen's lighting quality for a flat scene's 2D lights. Every light, every shadow and every sprite's colour stay. The flat surfaces are drawn into the lighting's G-buffer in up to three peeled layers so that what an anti-aliased edge or a see-through sprite lets through is lit too: High draws all three, Medium two (the third only shows where two soft edges overlap) and Low one, so each step down draws every lit sprite once fewer a frame. Low also spaces the shadow march's samples twice as far apart as the Lighting node's 2D shadow quality asks. What Low gives up is a one-pixel rim of unlit background round a lit sprite's soft edge and some sharpness at shadow edges. perf.gpu() names the two halves of the pass, "2D lighting: G-buffer" and "2D lighting: shade". For this session, as the other video settings are; persist it with save.*. Refuses: any other name.
+
 ### `app.setRenderScale`
 
 app.setRenderScale(0.67) — render the 3D scene at that fraction of the window and upscale it smoothly; the game's UI stays at full resolution, so text stays sharp. The one setting that rescues a weak GPU: on one shipped level every lighting feature together was worth 9% of the GPU time and 0.67 was worth 44%. 0.25–1; outside that RAISES. Independent of retro mode (which, when on, decides the resolution itself). For this session only; persist it with save.*.
@@ -285,7 +293,7 @@ app.setRetroIntegerScale(true) — upscale the retro composite by a whole number
 
 ### `app.setSvgCache`
 
-app.setSvgCache{ idleSeconds =, budgetMb = } — how SVG textures let go of the GPU memory they were drawn at for the screen. An SVG drawn bigger than its authored size and then not drawn for idleSeconds (default 5; 0 = never) goes back to its authored size, and is drawn sharp again the frame it is in view (it keeps drawing at the size it has until then, so it never vanishes). Past budgetMb (default 512; 0 = no budget) of SVG textures, the ones nothing has drawn for half a second are cut to a quarter of their authored size, longest unused first, a few a frame; one on screen never is. Either key may be left out. For this session; the project's svg_idle_seconds and svg_budget_mb set it for good. Refuses: a negative or non-finite number.
+app.setSvgCache{ idleSeconds =, budgetMb =, detail = } — how SVG textures let go of the GPU memory they were drawn at for the screen, and how sharp they are drawn for it. An SVG drawn bigger than its authored size and then not drawn for idleSeconds (default 5; 0 = never) goes back to its authored size, and is drawn sharp again the frame it is in view (it keeps drawing at the size it has until then, so it never vanishes). Past budgetMb (default 512; 0 = no budget) of SVG textures, the ones nothing has drawn for half a second are cut to a quarter of their authored size, longest unused first, a few a frame; one on screen never is. detail (default 1) is how sharp an SVG in the scene is drawn as a share of the pixels it covers: 1 draws it at the size it shows, 0.5 at half that on each side, a quarter of the memory and of the upload, sampled smoothly up — a weak GPU's "texture detail"; 0.25 is the least. An SVG is measured against the size the scene is drawn at, so a render scale below 1 (or retro's resolution) already draws it smaller, and detail comes on top. UI images keep their full size. Any key may be left out. For this session; the project's svg_idle_seconds, svg_budget_mb and svg_detail set it for good. Refuses: an unknown key, a negative or non-finite number, a detail outside 0.25–1.
 
 ### `app.setTextureQuality`
 
@@ -297,7 +305,7 @@ app.setVsync("Adaptive") — set the frame pacing. "On" is classic vsync; "Adapt
 
 ### `app.svgCache`
 
-app.svgCache() → { idleSeconds=, budgetMb=, pictures=, enlarged=, cells=, bytes=, rerasters=, evictions= } — what the SVG textures hold on the GPU and the settings app.setSvgCache last set (the project's svg_idle_seconds and svg_budget_mb until then). pictures is every SVG loaded, enlarged those drawn bigger than their authored size for the screen right now, cells the sprite-sheet cells drawn on their own, bytes what all of them hold (mips included), rerasters how many times one was drawn again and put on the GPU since start (each is also counted as an assetUpload in perf.parts), evictions how many times one nothing drew went back to its authored size. Works with perf off.
+app.svgCache() → { idleSeconds=, budgetMb=, detail=, pictures=, enlarged=, cells=, bytes=, rerasters=, evictions= } — what the SVG textures hold on the GPU and the settings app.setSvgCache last set (the project's svg_idle_seconds, svg_budget_mb and svg_detail until then). pictures is every SVG loaded, enlarged those drawn bigger than their authored size for the screen right now, cells the sprite-sheet cells drawn on their own, bytes what all of them hold (mips included), rerasters how many times one was drawn again and put on the GPU since start (each is also counted as an assetUpload in perf.parts), evictions how many times one nothing drew went back to its authored size. Works with perf off.
 
 ### `app.textureQuality`
 

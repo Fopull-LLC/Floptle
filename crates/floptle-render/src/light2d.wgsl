@@ -279,7 +279,8 @@ struct Lights {
     // xy = the viewport in pixels. Not the G-buffer's size — that only ever
     // grows, and one renderer serves several viewports in a frame.
     viewport: vec4<f32>,
-    // xy = the sorting ranks with a caster anywhere in the frame, a bit each.
+    // xy = the sorting ranks with a caster anywhere in the frame, a bit each;
+    // z = how many peeled layers behind the front one are left out (0..2).
     casters: vec4<u32>,
     // xyz = camera-relative position, w = range.
     pos: array<vec4<f32>, 16>,
@@ -725,7 +726,9 @@ fn shade(in: FullOut) -> Delta {
     // the floor under a translucent sprite — it is lit for its share too, by
     // its own layer's lights, or the edge keeps a rim of unlit background.
     // Nothing flat behind (the sky, a 3D model) and it is left alone.
-    if (cov < 0.996) {
+    // `casters.z` is how many of the layers behind the front one the quality
+    // leaves out (Raster::set_light2d_quality): their targets were not filled.
+    if (cov < 0.996 && L.casters.z < 2u) {
         let back = textureLoad(b_albedo, px, 0);
         let back_cov = coverage(back.a);
         if (back_cov >= 0.004) {
@@ -740,7 +743,7 @@ fn shade(in: FullOut) -> Delta {
             // only two of the three shares the background kept its unlit
             // colour there, a bright speck in the dark. Only these pixels pay
             // for the third light.
-            if (back_cov < 0.996) {
+            if (back_cov < 0.996 && L.casters.z < 1u) {
                 let third = textureLoad(c_albedo, px, 0);
                 let third_cov = coverage(third.a);
                 if (third_cov >= 0.004) {

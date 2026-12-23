@@ -393,6 +393,21 @@ impl SvgTextures {
     }
 }
 
+/// The project's `svg_detail`, held to 0.25..=1 (1 when unset): the share of
+/// its on-screen size a vector picture in the scene is drawn at.
+pub(crate) fn svg_detail_of(project: &floptle_scene::ProjectConfigDoc) -> f32 {
+    let d = project.svg_detail.unwrap_or(1.0);
+    if d.is_finite() { d.clamp(floptle_script::app_api::SVG_DETAIL_MIN, 1.0) } else { 1.0 }
+}
+
+/// The target size the scene's vector pictures are measured against: the
+/// size the scene is drawn at (`w × h`, the composite's own size already),
+/// times the project's detail.
+pub(crate) fn svg_viewport_for(project: &floptle_scene::ProjectConfigDoc, w: u32, h: u32) -> [f32; 2] {
+    let d = svg_detail_of(project);
+    [w.max(1) as f32 * d, h.max(1) as f32 * d]
+}
+
 /// How many target pixels one of a picture's authored pixels covers in UI
 /// quad `q`, laid out at `layer_scale` target pixels to a design unit: its
 /// rect over the share of the picture its UV window shows, the larger way
@@ -571,6 +586,13 @@ impl crate::Editor {
         self.svg_textures.loaded(path, id, (data.width, data.height), bytes);
     }
 
+    /// How sharp vector pictures in the scene are drawn, as a share of the
+    /// pixels they cover on screen: the project's `svg_detail` (1 unless a
+    /// settings screen turned it down), held to 0.25..=1.
+    pub(crate) fn svg_detail(&self) -> f32 {
+        svg_detail_of(&self.project)
+    }
+
     /// What `app.svgCache()` reads: the cache's settings as the project has
     /// them now, and what it holds.
     pub(crate) fn svg_cache_info(&self) -> floptle_script::app_api::SvgCacheInfo {
@@ -578,6 +600,7 @@ impl crate::Editor {
         floptle_script::app_api::SvgCacheInfo {
             idle_seconds: self.project.svg_idle_seconds.unwrap_or(DEFAULT_IDLE_SECONDS).max(0.0),
             budget_mb: self.project.svg_budget_mb.unwrap_or(DEFAULT_BUDGET_MB),
+            detail: self.svg_detail(),
             pictures: s.pictures,
             enlarged: s.enlarged,
             cells: s.cells,

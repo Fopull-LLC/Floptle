@@ -3972,6 +3972,18 @@ pub struct ProjectConfigDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_budget_mb: Option<u32>,
 
+    /// How sharp vector pictures are drawn for the screen, as a share of the
+    /// pixels they cover there: 1 draws them at the size they are shown, 0.5
+    /// at half that on each side (a quarter of the memory, sampled smoothly
+    /// up), down to 0.25. A weak GPU's setting. `None` is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub svg_detail: Option<f32>,
+
+    /// The 2D lighting quality: 0 High, 1 Medium, 2 Low (see the renderer's
+    /// `Raster::set_light2d_quality`). `None` is High.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light_2d_quality: Option<u8>,
+
     /// How much detail a reflection probe's capture keeps.
     ///
     /// A probe's picture spans a full turn across its width, so its width is the
@@ -4222,6 +4234,8 @@ impl ProjectConfigDoc {
             script_budget_ms: None,
             svg_idle_seconds: None,
             svg_budget_mb: None,
+            svg_detail: None,
+            light_2d_quality: None,
             probe_detail: ProbeDetailDoc::default(),
             matter: true,
             title: None,

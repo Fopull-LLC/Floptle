@@ -948,7 +948,14 @@ impl Editor {
                 // drew, so a lit tilemap replaces its own unlit pixels. Runs on
                 // both draw paths — see `lit_2d_rank`.
                 gpu_mark!("2D lighting");
-                raster.light2d_pass(
+                raster.set_light2d_quality(u32::from(self.project.light_2d_quality.unwrap_or(0)));
+                // Its fill and its shading timed apart.
+                let mut light_mark = |label: &str| {
+                    if let Some(t) = gpu_timer.as_mut() {
+                        t.mark(gpu, label);
+                    }
+                };
+                raster.light2d_pass_timed(
                     gpu,
                     color,
                     depth,
@@ -956,6 +963,7 @@ impl Editor {
                     view_proj.to_cols_array_2d(),
                     &lights_2d,
                     &flat2d,
+                    if timing { Some(&mut light_mark as &mut dyn FnMut(&str)) } else { None },
                 );
                 // ---- glass ------------------------------------------------
                 // The scene is finished except for the things you can see

@@ -1570,6 +1570,9 @@ pub struct Raster {
     /// Texture quality: how many top mip levels a mipmapped picture loses
     /// on its way to the GPU (0 = all of it; see [`Self::set_texture_quality`]).
     texture_drop: u32,
+    /// 2D lighting quality: 0 High, 1 Medium, 2 Low (see
+    /// [`Self::set_light2d_quality`]).
+    light2d_quality: u32,
     /// Material textures registered through [`Raster::register_texture_shared`],
     /// by their pixels and sampling. A kit of models pointing at one texture
     /// library binds each map once, not once per model.
@@ -2691,6 +2694,7 @@ impl Raster {
             default_surface_bind: None,
             mesh_textures: HashMap::new(),
             texture_drop: 0,
+            light2d_quality: 0,
             scene_readers_deferred: false,
             blended_deferred: false,
             shared_textures: HashMap::new(),
@@ -5427,6 +5431,25 @@ impl Raster {
         self.texture_drop
     }
 
+    /// 2D lighting quality, a settings screen's "lighting quality" for a flat
+    /// scene: 0 High (as authored), 1 Medium, 2 Low. The G-buffer the lights
+    /// are added from is peeled in up to three layers so that what a soft edge
+    /// or a see-through sprite lets through is lit too: High fills all three,
+    /// Medium two (the third only ever shows where two soft edges overlap) and
+    /// Low one, so each step down draws every flat surface once fewer a
+    /// frame. Low also spaces the shadow march's samples twice as far apart
+    /// as the Lighting node asks. A sprite's own colour and every light stay;
+    /// what Low gives up is a one-pixel rim of unlit background round a lit
+    /// sprite's anti-aliased edge, and some shadow-edge precision.
+    pub fn set_light2d_quality(&mut self, quality: u32) {
+        self.light2d_quality = quality.min(2);
+    }
+
+    /// The 2D lighting quality [`Self::set_light2d_quality`] set.
+    pub fn light2d_quality(&self) -> u32 {
+        self.light2d_quality
+    }
+
     /// Put new pixels under texture `id`, keeping its sampling: every material
     /// and image drawing with the id draws them from the next frame. How a
     /// driver brings a picture to a new texture quality.
@@ -6332,6 +6355,25 @@ impl Raster {
         lights: &crate::light2d::Light2dUniform,
         flat: &[(MeshId, Option<TexId>, crate::light2d::Light2dInstance)],
     ) {
+        self.light2d_pass_timed(gpu, color, depth, size, view_proj, lights, flat, None);
+    }
+
+    /// [`Self::light2d_pass`], calling `mark` with the label of each part as
+    /// it starts ("2D lighting: G-buffer", "2D lighting: shade"), so a GPU
+    /// profile can say whether the fill or the lights cost the time. The fill
+    /// is submitted before the second mark, so the marks bracket it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn light2d_pass_timed(
+        &mut self,
+        gpu: &Gpu,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: [[f32; 4]; 4],
+        lights: &crate::light2d::Light2dUniform,
+        flat: &[(MeshId, Option<TexId>, crate::light2d::Light2dInstance)],
+        mut mark: Option<&mut dyn FnMut(&str)>,
+    ) {
         // Nothing flat, or nothing that can change how it looks. The gather
         // already filters by [`Light2dUniform::reach`], so this
         // is the belt to that pair of braces — and the one place a caller
@@ -6361,7 +6403,14 @@ impl Raster {
         // Which layers have anything on them that casts: a light none of whose
         // layers does is never marched for at all.
         let casters = flat.iter().filter(|(_, _, i)| i.casts()).fold(0u64, |acc, (_, _, i)| acc | (1u64 << i.rank()));
-        lights.casters = [casters as u32, (casters >> 32) as u32, 0, 0];
+        // z = how many of the peeled layers behind the front one are left
+        // out (see `set_light2d_quality`): the shading then reads none of
+        // them, and their fills below are not drawn.
+        let skipped = self.light2d_quality.min(2);
+        lights.casters = [casters as u32, (casters >> 32) as u32, skipped, 0];
+        if skipped >= 2 {
+            lights.viewport[2] = (lights.viewport[2].max(1.0) * 2.0).min(8.0);
+        }
         let marches = lights.count[2] > 0.0;
         let lights = &lights;
         // Bucket by (mesh, texture) exactly as the colour pass does, and pack the
@@ -6404,6 +6453,9 @@ impl Raster {
         }
         self.light2d.begin(gpu, size.0, size.1, view_proj, lights, &raws);
         let Some((albedo, surface, gdepth)) = self.light2d.views() else { return };
+        if let Some(m) = mark.as_deref_mut() {
+            m("2D lighting: G-buffer");
+        }
 
         fn attach(view: &wgpu::TextureView) -> Option<wgpu::RenderPassColorAttachment<'_>> {
             Some(wgpu::RenderPassColorAttachment {
@@ -6474,8 +6526,12 @@ impl Raster {
         // is read from the front layer. Then the third, the nearest behind the
         // second, the same way: where two soft edges overlap — the parts of a
         // character stacked on one layer — the background under both is that.
-        for (label, layer) in [("light2d-fill-back", self.light2d.back()), ("light2d-fill-third", self.light2d.third())] {
+        for (k, (label, layer)) in [("light2d-fill-back", self.light2d.back()), ("light2d-fill-third", self.light2d.third())].into_iter().enumerate() {
             let Some((back_albedo, back_surface, back_depth, front)) = layer else { return };
+            // Left out at this quality: the shading reads no layer this deep.
+            if (k as u32) + skipped >= 2 {
+                continue;
+            }
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[attach(back_albedo), attach(back_surface)],
@@ -6539,6 +6595,14 @@ impl Raster {
                 }
                 counts.add(&b.n);
             }
+        }
+        // The fill on its own, so a profile's marks bracket it.
+        if let Some(m) = mark.as_deref_mut() {
+            self.submit(gpu, encoder);
+            encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("light2d-shade") });
+            m("2D lighting: shade");
         }
         // The caster map, once for the frame: which layers cast in each square,
         // so the shadow march can step over open air a square at a time. Only
