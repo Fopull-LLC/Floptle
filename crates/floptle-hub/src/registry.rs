@@ -109,11 +109,7 @@ pub fn scan_installs(versions_dir: &Path) -> Vec<Install> {
             if name.starts_with('.') {
                 continue;
             }
-            let from_json = std::fs::read_to_string(path.join("version.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(String::from))
-                .filter(|v| !v.is_empty());
+            let from_json = bundle_version(&path);
             let looks_versioned = name.chars().next().is_some_and(|c| c.is_ascii_digit());
             let version = match (from_json, looks_versioned) {
                 (Some(v), _) => v,
@@ -127,6 +123,67 @@ pub fn scan_installs(versions_dir: &Path) -> Vec<Install> {
     }
     out.sort_by_key(|i| crate::releases::version_key(&i.version));
     out
+}
+
+/// The `version` a bundle's own `version.json` names, if it has one.
+fn bundle_version(dir: &Path) -> Option<String> {
+    std::fs::read_to_string(dir.join("version.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(String::from))
+        .filter(|v| !v.is_empty())
+}
+
+/// Engine bundles a project carries with it, so it opens on a machine whose Hub has
+/// never installed that engine (a project handed over in a repository, a zip or on a
+/// stick).
+///
+/// Looks in `<project>/engine/*` and then `<project>/../engine/*`: the second is for a
+/// repository whose project is one folder of several, with the engine beside it
+/// (`repo/game/project.ron`, `repo/engine/0.122.0-windows-x86_64/`). A folder counts
+/// only with a `version.json` — the release bundles all have one, and anything else in
+/// an `engine/` folder is not the Hub's to guess about. Hidden folders are skipped.
+/// Every bundle found is listed, valid or not, in that order; the first of a version
+/// wins. Nothing is copied: the project's bundle is run where it is.
+pub fn bundled_installs(project_dir: &Path) -> Vec<Install> {
+    let mut out: Vec<Install> = Vec::new();
+    let mut roots = vec![project_dir.join("engine")];
+    if let Some(parent) = project_dir.parent() {
+        roots.push(parent.join("engine"));
+    }
+    for root in roots {
+        let Ok(rd) = std::fs::read_dir(&root) else { continue };
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.')))
+            .collect();
+        dirs.sort();
+        for path in dirs {
+            let Some(version) = bundle_version(&path) else { continue };
+            if !out.iter().any(|i| i.version == version) {
+                out.push(Install { version, path });
+            }
+        }
+    }
+    out
+}
+
+/// The engine to open a project with: the install under `versions/` for its pinned
+/// version when that is usable, else a usable bundle of that version that the project
+/// carries (see [`bundled_installs`]). An install under `versions/` whose binary is
+/// missing still wins when there is no usable bundle, so the error names it.
+pub fn resolve_pinned(installs: &[Install], bundled: &[Install], version: &str) -> Option<Install> {
+    let installed = installs.iter().find(|i| i.version == version);
+    if let Some(i) = installed.filter(|i| i.is_valid()) {
+        return Some(i.clone());
+    }
+    bundled
+        .iter()
+        .find(|i| i.version == version && i.is_valid())
+        .or(installed)
+        .cloned()
 }
 
 #[cfg(test)]
@@ -176,5 +233,67 @@ mod tests {
         assert!(!inst.is_valid(), "no binary yet");
         std::fs::write(inst.editor_bin(), b"#!/bin/sh\n").unwrap();
         assert!(inst.is_valid());
+    }
+
+    fn bundle(dir: &Path, version: &str, with_editor: bool) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("version.json"),
+            format!(r#"{{ "version": "{version}", "target": "windows-x86_64", "commit": "abc1234" }}"#),
+        )
+        .unwrap();
+        if with_editor {
+            std::fs::write(dir.join(editor_bin_name()), b"#!/bin/sh\n").unwrap();
+        }
+    }
+
+    /// A repository with the project in `game/` and the engine in `engine/` beside it,
+    /// and a project with its own `engine/` folder: both are found, the project's own
+    /// first. Folders without a version.json, and hidden ones, are not bundles.
+    #[test]
+    fn bundled_installs_look_inside_and_beside_the_project() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        bundle(&tmp.path().join("engine/0.122.0-rc3-windows-x86_64"), "0.122.0-rc3", true);
+        bundle(&game.join("engine/mine"), "0.121.0", true);
+        std::fs::create_dir_all(tmp.path().join("engine/notes")).unwrap();
+        bundle(&tmp.path().join("engine/.staging-1"), "0.1.0", true);
+        let found = bundled_installs(&game);
+        let versions: Vec<&str> = found.iter().map(|i| i.version.as_str()).collect();
+        assert_eq!(versions, ["0.121.0", "0.122.0-rc3"]);
+        assert_eq!(found[1].path, tmp.path().join("engine/0.122.0-rc3-windows-x86_64"));
+        let empty = tempfile::tempdir().unwrap();
+        assert!(bundled_installs(&empty.path().join("game")).is_empty());
+    }
+
+    /// An installed engine is used when it works; the project's bundle stands in when the
+    /// version is not installed or its install is broken; a bundle of another version is
+    /// never used for a pinned project.
+    #[test]
+    fn resolve_pinned_prefers_a_working_install_then_the_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installed = tmp.path().join("versions/0.122.0-rc3");
+        let carried = tmp.path().join("game/engine/0.122.0-rc3-windows-x86_64");
+        let other = tmp.path().join("game/engine/0.121.0");
+        bundle(&carried, "0.122.0-rc3", true);
+        bundle(&other, "0.121.0", true);
+        let bundled = bundled_installs(&tmp.path().join("game"));
+
+        // Not installed: the bundle opens it.
+        let got = resolve_pinned(&[], &bundled, "0.122.0-rc3").unwrap();
+        assert_eq!(got.path, carried);
+        // Installed but broken: still the bundle.
+        bundle(&installed, "0.122.0-rc3", false);
+        let installs = scan_installs(&tmp.path().join("versions"));
+        assert_eq!(resolve_pinned(&installs, &bundled, "0.122.0-rc3").unwrap().path, carried);
+        // Installed and working: the install.
+        std::fs::write(installed.join(editor_bin_name()), b"x").unwrap();
+        assert_eq!(resolve_pinned(&installs, &bundled, "0.122.0-rc3").unwrap().path, installed);
+        // A version nobody has.
+        assert!(resolve_pinned(&installs, &bundled, "0.130.0").is_none());
+        // Broken install and no bundle: the broken install, so the error can name it.
+        std::fs::remove_file(installed.join(editor_bin_name())).unwrap();
+        assert_eq!(resolve_pinned(&installs, &[], "0.122.0-rc3").unwrap().path, installed);
     }
 }
