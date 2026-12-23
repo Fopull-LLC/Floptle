@@ -253,6 +253,9 @@ pub struct HubApp {
     paths: Paths,
     config: HubConfig,
     installs: Vec<Install>,
+    /// Engine bundles each tracked project carries (see
+    /// [`registry::bundled_installs`]), by project path; refreshed with the projects.
+    bundled: std::collections::HashMap<PathBuf, Vec<Install>>,
     /// The lockup for the About page, at the pixel size it was last drawn.
     logo: Option<BrandTexture>,
     /// The icon mark for the header, at the pixel size it was last drawn.
@@ -379,6 +382,7 @@ impl HubApp {
             paths,
             config,
             installs,
+            bundled: std::collections::HashMap::new(),
             logo: None,
             mark: None,
             tab: Tab::Projects,
@@ -488,10 +492,25 @@ impl HubApp {
     }
 
     fn refresh_projects(&mut self) {
+        self.bundled.clear();
         for p in &mut self.config.projects {
             if p.exists() {
                 p.refresh();
+                self.bundled.insert(p.path.clone(), registry::bundled_installs(&p.path));
             }
+        }
+    }
+
+    /// The engine a project opens with: for a pinned project, its version from
+    /// `versions/`, or the bundle of that version it carries when that is not installed
+    /// (or is broken); for an unpinned one, the default install.
+    fn install_for_project(&self, project: &Project) -> Option<Install> {
+        match project.engine_version.as_deref() {
+            Some(v) => {
+                let bundled = self.bundled.get(&project.path).map(Vec::as_slice).unwrap_or(&[]);
+                registry::resolve_pinned(&self.installs, bundled, v)
+            }
+            None => self.install_for(None).cloned(),
         }
     }
 
@@ -1292,7 +1311,7 @@ impl HubApp {
 
     fn launch_project(&mut self, idx: usize) {
         let Some(project) = self.config.projects.get(idx).cloned() else { return };
-        let install = self.install_for(project.engine_version.as_deref()).cloned();
+        let install = self.install_for_project(&project);
         match install {
             Some(install) => match launch::launch(&install, &project, &self.paths.logs_dir()) {
                 Ok(launched) => {
@@ -1749,6 +1768,7 @@ impl HubApp {
                         self.config.mark_opened(&path, now_iso8601());
                         self.save();
                         self.add_path.clear();
+                        self.refresh_projects();
                     }
                     Err(e) => self.toast = Some((e, true)),
                 }
@@ -1918,10 +1938,16 @@ impl HubApp {
                                 .as_deref()
                                 .map(|v| self.installs.iter().any(|i| i.version == v))
                                 .unwrap_or(!self.installs.is_empty());
+                            // Not installed, but the project carries its own engine.
+                            let carried = !installed
+                                && p.engine_version.is_some()
+                                && self.install_for_project(p).is_some_and(|i| i.is_valid());
                             let (mark, kind) = if !p.exists() {
                                 ("folder missing", look::Chip::Bad)
                             } else if installed {
                                 ("installed", look::Chip::Good)
+                            } else if carried {
+                                ("engine bundled with project", look::Chip::Good)
                             } else {
                                 ("engine not installed", look::Chip::Warn)
                             };

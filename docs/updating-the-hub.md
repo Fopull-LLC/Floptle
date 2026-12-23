@@ -158,6 +158,40 @@ From here on, when a new Hub ships you get:
 
 One click, and it reopens itself.
 
+## A project that carries its own engine
+
+A Hub from 0.122.0-rc3 on can open a project with an engine the project brings
+along, so a project handed over in a repository or a zip opens without
+installing anything first.
+
+When it lists or opens a project, the Hub looks for engine bundles in two
+places:
+
+- `<project>/engine/*`
+- `<project>/../engine/*` — for a repository whose project is one folder among
+  several, with the engine beside it
+
+A bundle is an unpacked release folder with its `version.json` in it, exactly as
+the release archive unpacks (`floptle.exe`, the players, `version.json`).
+Folders without a `version.json` are ignored. For example:
+
+```
+my-game-repo/
+  game/                          <- add this folder in the Hub
+    project.ron                  <- engine_version: "0.122.0-rc3"
+  engine/
+    0.122.0-rc3-windows-x86_64/
+      floptle.exe
+      version.json               <- { "version": "0.122.0-rc3", ... }
+```
+
+The bundle is used only for a project pinned to its exact version, and only when
+that version is not installed under `versions/` or its install is broken; an
+installed engine always wins. The project's row then says **engine bundled with
+project**, and **Open** runs the bundle where it is. Nothing is copied. To
+install it for every project, copy the bundle folder into the installed-engines
+folder from the table at the top of this page.
+
 ## The install ping
 
 The Hub sends an anonymous ping to fopull.com once a day, so we can count
