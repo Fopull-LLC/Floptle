@@ -1,5 +1,11 @@
 ## Just shipped
 
+**v0.122.0-rc3 — "Open Studio"** (beta). Alt-click anything in the Game
+view while the game plays to open its picture, clip one sprite by another
+sprite's shape with `node:setMask`, and SVG art is drawn at finer size steps
+and up to 8192 pixels. A reloaded SVG frees the texture it replaces, and
+kept SVG parts no longer grow on every save.
+
 **v0.122.0-rc2 — "Open Studio"** (beta). SVG art lets go of the memory it
 was drawn at once nothing draws it, so a game drawn all in SVG holds steady
 from room to room. Particles, UI images and 9-slices are sharp from an
