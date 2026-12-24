@@ -194,6 +194,8 @@ mod assembly_script_tests;
 #[cfg(test)]
 mod arrival_tests;
 #[cfg(test)]
+mod texture_stream_tests;
+#[cfg(test)]
 mod quality_change_tests;
 #[cfg(test)]
 mod scene_texture_gate_tests;
@@ -281,6 +283,7 @@ mod place;
 mod material_bank;
 mod warm;
 mod svg_textures;
+mod texture_stream;
 mod vertex_snap;
 mod play;
 mod prefab;
@@ -3929,6 +3932,9 @@ struct Editor {
     warm: warm::Warm,
     /// Vector textures, drawn again at the size they cover on screen.
     svg_textures: svg_textures::SvgTextures,
+    /// The scene's pictures loaded off the frame, for the switched-on nodes
+    /// near the camera only (`texture_streaming`).
+    texture_stream: texture_stream::TextureStream,
     /// Compiled `stage post` `.flsl` screen shaders by path (mtime hot reload).
     post_flsl_cache: shaders::PostFlslCache,
     /// The pipelines behind them, and this frame's ordered pass list. one

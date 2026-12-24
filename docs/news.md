@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc5 — "Open Studio"** (beta). A big 2D world no longer stops
+the game while it loads. With `texture_streaming` on, pictures stream in off
+the frame, only for nodes that are switched on and near the camera, and are
+let go of once nothing near wears them. `app.textureStreaming()` gives a
+loading screen its progress. The window comes up sooner too, with the
+renderer's pipelines compiled side by side.
+
 **v0.122.0-rc4 — "Open Studio"** (beta). A settings menu can make a 2D game
 light enough for an integrated GPU. `app.setLight2dQuality` peels fewer
 lighting layers, SVG art follows the render scale, and

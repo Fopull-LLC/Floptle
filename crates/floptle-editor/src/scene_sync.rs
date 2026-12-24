@@ -601,6 +601,17 @@ impl Editor {
             return;
         }
         self.textures_warmed_frame = self.frame_no;
+        // Streaming: the pictures plain materials wear are loaded off the
+        // frame, for the switched-on nodes near the camera only (see
+        // `texture_stream`). What a material with a shader of its own names,
+        // and every tileset sheet, still comes through here.
+        let streaming = self.texture_streaming();
+        if streaming {
+            self.stream_scene_textures();
+        } else if self.texture_stream.turned_off() {
+            // What streaming left for later is wanted now: look at everything.
+            self.scene_tex_gate.cursor = None;
+        }
         // `None`: look at every material. `Some`: only the nodes whose
         // materials, overrides, patches or matter may have changed since the
         // last look. A texture dropped from the registry (reloaded from disk,
@@ -658,6 +669,9 @@ impl Editor {
                 }
             };
             let mut images = |m: &Material| {
+                if streaming && m.shader.is_none() {
+                    return;
+                }
                 want(m.texture.as_ref());
                 for p in m.maps() {
                     want(p);

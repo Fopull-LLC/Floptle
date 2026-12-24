@@ -3979,6 +3979,30 @@ pub struct ProjectConfigDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svg_detail: Option<f32>,
 
+    /// **Texture streaming.** On: the pictures the scene's nodes wear are
+    /// loaded off the frame, on workers, and only for nodes that are switched
+    /// on (and, with [`Self::texture_stream_radius`], near the camera); a node
+    /// draws nothing until its picture has arrived, and a picture no
+    /// switched-on node wears any more is let go of after
+    /// [`Self::texture_unload_seconds`]. A world that switches off the rooms
+    /// far from its players then holds only the pictures of the rooms near
+    /// them, and loading it never stops a frame to read every picture in it.
+    /// `None` is off: every picture any node wears is loaded on the frame
+    /// that first draws the scene, as before this setting existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_streaming: Option<bool>,
+
+    /// With texture streaming on: only nodes within this many units of the
+    /// active camera have their pictures loaded. `None` (or 0) is no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_stream_radius: Option<f32>,
+
+    /// With texture streaming on: seconds a streamed picture no switched-on
+    /// node near the camera wears is kept before it is let go of. `None` is
+    /// the engine's default (8 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_unload_seconds: Option<f32>,
+
     /// The 2D lighting quality: 0 High, 1 Medium, 2 Low (see the renderer's
     /// `Raster::set_light2d_quality`). `None` is High.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4235,6 +4259,9 @@ impl ProjectConfigDoc {
             svg_idle_seconds: None,
             svg_budget_mb: None,
             svg_detail: None,
+            texture_streaming: None,
+            texture_stream_radius: None,
+            texture_unload_seconds: None,
             light_2d_quality: None,
             probe_detail: ProbeDetailDoc::default(),
             matter: true,

@@ -1893,6 +1893,7 @@ impl Editor {
         // What comes before the node walk: the world passes the walk reads
         // (2D order and lights, paint bases, the drag ghost), as a part.
         let setup_t = floptle_core::profile::Span::new();
+        let streaming = self.texture_streaming();
         let (Some(gpu), Some(raster), Some(egui)) =
             (self.gpu.as_mut(), self.raster.as_mut(), self.egui.as_ref())
         else {
@@ -2039,6 +2040,16 @@ impl Editor {
             // Unlike `Visible`, this also takes the node out of physics and stops its
             // scripts; see `floptle_core::Disabled`.
             if node.disabled {
+                continue;
+            }
+            // A streamed picture still on its way (or let go of): the node
+            // draws nothing until it lands, rather than a plain white quad.
+            if streaming
+                && let Some(m) = self.world.get::<Material>(*e)
+                && m.shader.is_none()
+                && let Some(p) = m.texture.as_deref()
+                && self.texture_stream.waits_for(p, self.texture_registry.contains_key(p))
+            {
                 continue;
             }
             // The active camera's layer cull mask (fullscreen game view only).

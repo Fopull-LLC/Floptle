@@ -511,6 +511,12 @@ impl Warm {
 }
 
 impl Warm {
+    /// Whether warming the picture at `path` failed (a missing file, a
+    /// picture that does not decode).
+    pub(crate) fn has_failed(&self, path: &str) -> bool {
+        self.failed.contains(path)
+    }
+
     /// How many loaded pictures have yet to reach the texture quality now
     /// set: still to be read again, being read, or waiting to upload.
     pub(crate) fn requality_pending(&self) -> usize {
@@ -579,6 +585,11 @@ impl Editor {
             Some(r) => r.to_string(),
             None => rel,
         }
+    }
+
+    /// Whether warming `path` (as a scene names it) failed.
+    pub(crate) fn warm_failed(&self, path: &str) -> bool {
+        self.warm.has_failed(&self.warm_key(path))
     }
 
     /// Begin warming one path.

@@ -2733,9 +2733,10 @@ impl Raster {
         let build = |vs_entry: &'static str, tag: &str| {
             Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref()), module, globals_layout, tex_layout, field_layout, vs_entry, tag)
         };
-        let (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline) = build("vs", "");
-        let (skin_pipeline, skin_transparent_pipeline, skin_mask_pipeline, skin_prepass_pipeline, skin_primed_pipeline) =
-            build("vs_skin", "-skin");
+        let (
+            (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline),
+            (skin_pipeline, skin_transparent_pipeline, skin_mask_pipeline, skin_prepass_pipeline, skin_primed_pipeline),
+        ) = crate::par::join2(|| build("vs", ""), || build("vs_skin", "-skin"));
         CorePipelines {
             pipeline,
             transparent_pipeline,
@@ -2836,7 +2837,7 @@ impl Raster {
             immediate_size: 0,
         });
 
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&format!("raster{tag}")),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -2871,7 +2872,7 @@ impl Raster {
             cache,
         });
 
-        let primed_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let primed_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&format!("raster-primed{tag}")),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -2912,7 +2913,7 @@ impl Raster {
             bind_group_layouts: &[Some(globals_layout), Some(tex_layout)],
             immediate_size: 0,
         });
-        let prepass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let prepass_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&format!("raster-prepass{tag}")),
             layout: Some(&prepass_layout),
             vertex: wgpu::VertexState {
@@ -2944,7 +2945,7 @@ impl Raster {
         // write depth, so an object behind it still shows through and later opaque draws
         // aren't occluded by it. (No back-to-front sort yet, so overlapping transparent
         // surfaces are approximate — enough for the basic transparency this exposes.)
-        let transparent_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let transparent_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&format!("raster-transparent{tag}")),
             layout: Some(&layout),
             vertex: wgpu::VertexState {
@@ -2989,7 +2990,7 @@ impl Raster {
             bind_group_layouts: &[Some(globals_layout)],
             immediate_size: 0,
         });
-        let mask_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mask_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(&format!("raster-mask{tag}")),
             layout: Some(&mask_layout),
             vertex: wgpu::VertexState {
@@ -3014,7 +3015,11 @@ impl Raster {
             multiview_mask: None,
             cache,
         });
-            (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
+            // Compiled side by side: each is the whole ubershader, and a
+            // driver compiling one at a time kept the window from opening for
+            // as long as it took them all (most of a minute on a software
+            // GPU, seconds on a laptop's own one without a pipeline cache).
+            crate::par::join5(pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
     }
 
     /// How many texture slots a material shader can use on this device.
