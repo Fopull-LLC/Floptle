@@ -176,6 +176,9 @@ pub struct TickLoad {
     frames: u32,
     /// Consecutive frames whose own per-tick cost was over the slice.
     over_run: u32,
+    /// Wall milliseconds the last frame fed spent running ticks (0 when it
+    /// ran none): what [`frame_tick_budget`] takes off the frame's length.
+    last_spent_ms: f32,
 }
 
 /// What changed on one [`TickLoad::record`].
@@ -200,6 +203,7 @@ impl TickLoad {
     /// Fold in one frame: `ticks` ticks took `spent_ms` of wall time, each
     /// simulating `step_s` seconds; the frame itself was `frame_s` of wall time.
     pub fn record(&mut self, ticks: u32, spent_ms: f32, step_s: f32, frame_s: f32) -> Option<LoadChange> {
+        self.last_spent_ms = if ticks == 0 { 0.0 } else { spent_ms.max(0.0) };
         if ticks == 0 {
             return None;
         }
@@ -245,6 +249,37 @@ impl TickLoad {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Wall milliseconds the last frame fed spent on its ticks.
+    pub fn last_spent_ms(&self) -> f32 {
+        self.last_spent_ms
+    }
+}
+
+/// The most a frame's catch-up budget grows to with the frame's own length:
+/// the longest frame [`Time`] lets through.
+pub const FRAME_BUDGET_CAP_MS: f32 = 250.0;
+
+/// The catch-up budget one frame runs its ticks under: the project's
+/// `budget_ms`, or, when the rest of the last frame (its length `frame_s`
+/// less the `prev_ticks_ms` its ticks took) was longer, that.
+///
+/// A budget is there to stop ticks compounding: a 14 ms tick in a frame that
+/// does little else makes the frame long, which banks more ticks. A frame that
+/// is long for another reason (a GPU taking 50 ms to draw, a slow display) is
+/// not compounding, and it owes three 60 Hz ticks at 20 fps. Under a fixed
+/// 12 ms budget an 8 ms tick then runs once a frame, and the game plays at a
+/// third of its speed on exactly the machines that draw slowly. Letting the
+/// ticks take as long as everything else did keeps real time whenever a tick
+/// costs less than half its slice of such a frame, and still bounds the frame:
+/// the ticks never make it more than twice what the rest of it costs.
+///
+/// `None` or a budget of zero or less is no budget, as for
+/// [`within_tick_budget`].
+pub fn frame_tick_budget(budget_ms: Option<f32>, frame_s: f32, prev_ticks_ms: f32) -> Option<f32> {
+    let budget = budget_ms.filter(|b| *b > 0.0)?;
+    let rest = (frame_s * 1000.0 - prev_ticks_ms).clamp(0.0, FRAME_BUDGET_CAP_MS);
+    Some(budget.max(rest))
 }
 
 /// May a frame that has already run `ticks_run` ticks, costing `spent_ms` of
@@ -370,6 +405,59 @@ mod load_tests {
         assert!(within_tick_budget(0, 0.0, Some(1.0)));
         assert!(within_tick_budget(5, 500.0, Some(0.0)));
         assert!(within_tick_budget(5, 500.0, None));
+    }
+
+    /// **A frame that is long for another reason gets the time to keep up.**
+    /// A frame that waits 40 ms on the GPU, plus 8 ms ticks, owes three or
+    /// four a frame; under a fixed 12 ms budget it ran one (about a third of
+    /// real time), under the frame's budget it runs all it owes and the game
+    /// keeps real time. A frame that is long because of its ticks gets no more
+    /// than the project's budget.
+    #[test]
+    fn a_long_frame_that_is_not_its_ticks_runs_every_tick_it_owes() {
+        fn run(frame_budget: bool) -> (f64, f64) {
+            let mut t = FixedTimestep::new(60.0);
+            let mut load = TickLoad::default();
+            let (tick_ms, gpu_ms) = (8.0f32, 40.0f32);
+            let mut frame_s = 0.05f32;
+            let (mut ran_total, mut wall) = (0u32, 0.0f64);
+            for _ in 0..200 {
+                t.accumulate(frame_s);
+                let budget = if frame_budget {
+                    frame_tick_budget(Some(12.0), frame_s, load.last_spent_ms())
+                } else {
+                    Some(12.0)
+                };
+                let mut ran = 0u32;
+                loop {
+                    if !within_tick_budget(ran, ran as f32 * tick_ms, budget) {
+                        t.drop_backlog();
+                        break;
+                    }
+                    if !t.tick() {
+                        break;
+                    }
+                    ran += 1;
+                }
+                load.record(ran, ran as f32 * tick_ms, STEP, frame_s);
+                ran_total += ran;
+                wall += frame_s as f64;
+                // Nothing overlaps here: the frame is the ticks, then the
+                // wait for the GPU.
+                frame_s = (gpu_ms + ran as f32 * tick_ms) / 1000.0;
+            }
+            (ran_total as f64 * STEP as f64, wall)
+        }
+        let (sim, wall) = run(false);
+        assert!(sim / wall < 0.45, "a fixed budget kept {:.2} of real time", sim / wall);
+        let (sim, wall) = run(true);
+        assert!(sim / wall > 0.97, "the frame's budget kept only {:.2} of real time", sim / wall);
+        // A frame that was all ticks gets the project's budget and no more.
+        assert_eq!(frame_tick_budget(Some(12.0), 0.030, 28.0), Some(12.0));
+        assert_eq!(frame_tick_budget(Some(12.0), 0.050, 6.0), Some(44.0));
+        assert_eq!(frame_tick_budget(Some(12.0), 5.0, 0.0), Some(FRAME_BUDGET_CAP_MS));
+        assert_eq!(frame_tick_budget(None, 0.050, 6.0), None);
+        assert_eq!(frame_tick_budget(Some(0.0), 0.050, 6.0), None);
     }
 
     #[test]

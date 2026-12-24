@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc6 — "Open Studio"** (beta). A game held to 20 or 30 frames a
+second by its GPU plays at full speed: the catch-up budget now covers the
+ticks a slow frame owes. `perf.device()` names the GPU, its API and how it
+presents, and `app.copyText` and `app.showDataFolder` let a game hand a
+player a report to send. 2D overlap queries skip colliders out of reach, and
+floating or still sleeping bodies stay asleep.
+
 **v0.122.0-rc5 — "Open Studio"** (beta). A big 2D world no longer stops
 the game while it loads. With `texture_streaming` on, pictures stream in off
 the frame, only for nodes that are switched on and near the camera, and are

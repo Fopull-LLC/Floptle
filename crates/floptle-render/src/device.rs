@@ -196,6 +196,9 @@ pub struct Gpu {
     scene_format: wgpu::TextureFormat,
     /// The present modes this surface actually supports, so a requested one can
     /// fall back rather than fail.
+    /// Every adapter the primary APIs offered when the GPU was made
+    /// ([`Gpu::device_info`]); empty for a headless GPU.
+    adapter_list: Vec<String>,
     present_modes: Vec<wgpu::PresentMode>,
     vsync: Vsync,
     /// The format the frame's view has — what every pass that targets the
@@ -253,6 +256,51 @@ pub enum Vsync {
 }
 
 /// The wgpu mode a [`Vsync`] asks for, before availability is considered.
+/// A backend as `perf.device()` names it.
+pub fn backend_name(b: wgpu::Backend) -> &'static str {
+    match b {
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Metal => "metal",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::BrowserWebGpu => "webgpu",
+        _ => "none",
+    }
+}
+
+/// A device type as `perf.device()` names it.
+pub fn device_type_name(t: wgpu::DeviceType) -> &'static str {
+    match t {
+        wgpu::DeviceType::DiscreteGpu => "discrete",
+        wgpu::DeviceType::IntegratedGpu => "integrated",
+        wgpu::DeviceType::VirtualGpu => "virtual",
+        wgpu::DeviceType::Cpu => "cpu",
+        wgpu::DeviceType::Other => "other",
+    }
+}
+
+/// Every adapter the primary APIs (Vulkan, DirectX 12, Metal) offer, as
+/// `name (backend, type)`. Not GL: opening it on Windows makes a hidden
+/// window, and the report only needs to show what else could have been used.
+/// Asked once, when the window's GPU is made. Empty in a browser, which offers
+/// one adapter and no list.
+async fn list_adapters(instance: &wgpu::Instance) -> Vec<String> {
+    if cfg!(target_arch = "wasm32") {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = instance
+        .enumerate_adapters(wgpu::Backends::PRIMARY)
+        .await
+        .iter()
+        .map(|a| {
+            let i = a.get_info();
+            format!("{} ({}, {})", i.name, backend_name(i.backend), device_type_name(i.device_type))
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
 fn wanted_mode(v: Vsync) -> wgpu::PresentMode {
     match v {
         Vsync::On => wgpu::PresentMode::Fifo,
@@ -638,6 +686,7 @@ impl Gpu {
             })
             .await
             .expect("no compatible GPU adapter");
+        let adapter_list = list_adapters(&instance).await;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -716,6 +765,30 @@ impl Gpu {
             pipeline_cache_file: None,
             present_modes,
             vsync,
+            adapter_list,
+        }
+    }
+
+    /// What this GPU is, for `perf.device()` and a player's performance
+    /// report: the adapter and its driver, the API it is driven through, the
+    /// swapchain, whether it can time its passes, and every adapter the
+    /// primary APIs offered (so a laptop drawing on its integrated GPU while
+    /// a discrete one idles can be told from one that has only the one).
+    pub fn device_info(&self) -> floptle_core::profile::DeviceInfo {
+        let info = self.adapter.get_info();
+        let adapters = self.adapter_list.clone();
+        floptle_core::profile::DeviceInfo {
+            adapter: info.name.clone(),
+            backend: backend_name(info.backend),
+            device_type: device_type_name(info.device_type),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+            vendor: info.vendor,
+            device: info.device,
+            surface_format: if self.surface.is_some() { format!("{:?}", self.config.format) } else { String::new() },
+            frame_latency: if self.surface.is_some() { self.config.desired_maximum_frame_latency } else { 0 },
+            timestamps: self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY),
+            adapters,
         }
     }
 
@@ -848,6 +921,7 @@ impl Gpu {
             config,
             // Headless has no surface, so no presentation to configure.
             present_modes: Vec::new(),
+            adapter_list: Vec::new(),
             vsync: Vsync::On,
         }
     }

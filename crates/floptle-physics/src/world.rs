@@ -1021,7 +1021,8 @@ pub fn overlap_sphere_colliders(
 ) -> Vec<ShapeHit> {
     let mut out = Vec::new();
     for c in colliders {
-        if (mask >> c.layer) & 1 == 0 || excluded(c, exclude) {
+        // A collider whose box is farther than the radius cannot be touched.
+        if (mask >> c.layer) & 1 == 0 || excluded(c, exclude) || !c.may_reach(center, center, radius.max(0.0)) {
             continue;
         }
         let d = c.distance(center);
@@ -1322,8 +1323,13 @@ pub fn overlap_box_2d(
         points.iter().map(|p| (dist(*p), *p)).fold((f32::INFINITY, centre), |a, b| if b.0 < a.0 { b } else { a })
     };
     let mut out = Vec::new();
+    // Only a collider whose box reaches the query's can hold one of its
+    // points: without this every point was asked of every collider in the
+    // world, 20-odd mesh distances each for a 2D level's hundreds of room
+    // meshes, and a melee hitbox cost a tenth of a millisecond.
+    let (lo, hi) = (centre - Vec3::new(half[0], half[1], 0.0), centre + Vec3::new(half[0], half[1], 0.0));
     for c in colliders {
-        if (mask >> c.layer) & 1 == 0 || c.sensor || excluded(c, exclude) {
+        if (mask >> c.layer) & 1 == 0 || c.sensor || excluded(c, exclude) || !c.may_reach(lo, hi, 0.0) {
             continue;
         }
         let (d, p) = deepest(&|q| c.distance(q));
@@ -1728,7 +1734,12 @@ impl PhysicsWorld {
                 continue;
             }
             let fresh = self.find_resting_contacts(bi);
-            if fresh.is_empty() && !self.held_by_a_joint(crate::joints::Link::Body(bi)) {
+            // A body gravity does not pull (a flyer, a hovering prop) cannot
+            // fall off anything, so nothing under it going away is a reason to
+            // wake it: slept in mid-air, it stays where it was put. Waking it
+            // put every dozing flyer of a level back into the solver at the
+            // next check, a body step each per tick for nothing.
+            if fresh.is_empty() && self.bodies[bi].use_gravity && !self.held_by_a_joint(crate::joints::Link::Body(bi)) {
                 self.bodies[bi].wake_for(crate::body::WakeReason::Ground);
             } else {
                 self.resting[bi] = fresh;
@@ -4336,7 +4347,7 @@ impl PhysicsWorld {
                     // call, so this adds one bounded broadphase query, cheap
                     // because driven bodies are few.
                     let fresh = self.find_resting_contacts(bi);
-                    if fresh.is_empty() {
+                    if fresh.is_empty() && self.bodies[bi].use_gravity {
                         self.bodies[bi].wake_for(crate::body::WakeReason::Ground);
                         // Falls through to the ordinary step below, same as
                         // the has_velocity/kin_hull wake path just below.
@@ -5370,6 +5381,30 @@ mod step_body_tests {
         w.bodies[bi].vel = Vec3::new(2.0, 0.0, 0.0);
         w.step(dt);
         assert!(w.bodies[bi].pos.x > at.x, "woken, it did not move");
+    }
+
+    /// **A body gravity does not pull stays asleep in mid-air.** It cannot
+    /// fall, so having nothing under it is no reason to wake it: a dozing
+    /// flyer put to sleep stays out of the solver through every ground check.
+    /// A body gravity does pull, slept in the same place, wakes and falls.
+    #[test]
+    fn a_floating_body_slept_in_mid_air_stays_asleep() {
+        let mut w = PhysicsWorld::new(GravityField::uniform(Vec3::new(0.0, -9.81, 0.0)));
+        w.add_collider(Box::new(Plane::ground(0.0)));
+        let flyer = w.add_body(Body::sphere(Vec3::new(0.0, 5.0, 0.0), 0.5));
+        w.bodies[flyer].use_gravity = false;
+        let rock = w.add_body(Body::sphere(Vec3::new(3.0, 5.0, 0.0), 0.5));
+        let dt = 1.0 / 120.0;
+        w.step(dt);
+        w.set_asleep(flyer, true);
+        w.set_asleep(rock, true);
+        let at = w.bodies[flyer].pos;
+        for _ in 0..(3.0 * SLEEP_REVALIDATE_INTERVAL / dt) as usize {
+            w.step(dt);
+        }
+        assert!(w.bodies[flyer].asleep, "a floating body woke with nothing under it: {:?}", w.bodies[flyer].wake);
+        assert_eq!(w.bodies[flyer].pos, at, "asleep, the flyer moved");
+        assert!(w.bodies[rock].pos.y < 1.0, "a falling body slept in mid-air must wake and fall to the floor: at {:?}", w.bodies[rock].pos);
     }
 
     /// Criterion 2: a chunk's colliders unloading out from under a sleeping

@@ -256,6 +256,11 @@ pub struct AppRequests {
     pub svg_cache: Option<SvgCacheRequest>,
     /// New texture streaming settings, from `app.setTextureStreaming`.
     pub texture_stream: Option<TextureStreamRequest>,
+    /// Text for the system clipboard, from `app.copyText`.
+    pub copy_text: Option<String>,
+    /// Open the player's own folder (`app.dataPath`) in the system's file
+    /// browser, from `app.showDataFolder`.
+    pub show_data_folder: bool,
 }
 
 /// What `app.svgCache()` reads: the vector picture cache's settings and what
@@ -346,6 +351,8 @@ impl AppRequests {
     /// ordinary frame, which is every frame but the one somebody clicks in.
     pub fn is_empty(&self) -> bool {
         !self.quit
+            && !self.show_data_folder
+            && self.copy_text.is_none()
             && self.vsync.is_none()
             && self.retro.is_none()
             && self.retro_height.is_none()
@@ -503,6 +510,37 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
             lua.create_function(move |_, ()| {
                 r.borrow_mut().quit = true;
                 Ok(())
+            })?,
+        )?;
+    }
+
+    // app.copyText(text) — put text on the system clipboard, for a screen
+    // whose whole point is "send us this" (a performance report, a bug
+    // report's details, a share code). Applied after the scripts' pass.
+    {
+        let r = req.clone();
+        t.set(
+            "copyText",
+            lua.create_function(move |_, text: mlua::String| {
+                r.borrow_mut().copy_text = Some(text.to_string_lossy().to_string());
+                Ok(true)
+            })?,
+        )?;
+    }
+    // app.showDataFolder() — open the player's own folder (where `user://`
+    // points, `app.dataPath()`) in the system's file browser, so a file the
+    // game wrote there can be found and sent. false in a browser, which has
+    // no folder to open.
+    {
+        let r = req.clone();
+        t.set(
+            "showDataFolder",
+            lua.create_function(move |_, ()| {
+                if cfg!(target_arch = "wasm32") {
+                    return Ok(false);
+                }
+                r.borrow_mut().show_data_folder = true;
+                Ok(true)
             })?,
         )?;
     }

@@ -314,8 +314,41 @@ impl crate::Editor {
                 d
             });
         }
+        if let Some(text) = req.copy_text {
+            self.os_clipboard_set(text);
+        }
+        if req.show_data_folder {
+            self.app_show_data_folder();
+        }
         if req.quit {
             self.app_quit();
+        }
+    }
+
+    /// Open the player's own folder in the system's file browser
+    /// (`app.showDataFolder`). Made first, so a game that has written
+    /// nothing there yet still opens it. Only where there is a window to come
+    /// back to: `floptle run` and a dedicated server open nothing.
+    pub(crate) fn app_show_data_folder(&mut self) {
+        let dir = self.script_host.user_dir();
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        if self.window.is_none() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(target_os = "windows")]
+        let cmd = "explorer";
+        #[cfg(target_os = "macos")]
+        let cmd = "open";
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let cmd = "xdg-open";
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Err(e) = std::process::Command::new(cmd).arg(&dir).spawn() {
+            self.console.push(
+                floptle_script::LogLevel::Warn,
+                format!("app.showDataFolder: could not open {} ({e})", dir.display()),
+                None,
+            );
         }
     }
 

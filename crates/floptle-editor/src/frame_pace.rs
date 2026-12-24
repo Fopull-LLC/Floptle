@@ -73,6 +73,30 @@ impl crate::Editor {
     }
 }
 
+/// A GPU time for dynamic resolution where the GPU cannot time itself, from
+/// the smoothed frame time `frame_ms`, the part of it spent blocked waiting
+/// for the GPU (`wait_ms`: a swapchain image, or presenting) and the frame's
+/// period. `None` when the frames say nothing about the GPU.
+///
+/// - Missing frames and waiting on the GPU for a good part of each: the GPU is
+///   what the frame waits for, so it took about the whole frame.
+/// - Missing frames with little waiting: the CPU is late, and fewer pixels
+///   would not help. `None`, so the scale holds.
+/// - Keeping up: the work apart from waiting, which is at most what the GPU
+///   had; the scale climbs back while it stays well inside the budget, and a
+///   step too far shows as missed frames and comes back down.
+pub(crate) fn estimated_gpu_ms(frame_ms: f32, wait_ms: f32, period_ms: f32) -> Option<f32> {
+    if !(frame_ms.is_finite() && frame_ms > 0.0) {
+        return None;
+    }
+    let period = if period_ms > 0.0 { period_ms } else { 1000.0 / 60.0 };
+    let wait = wait_ms.clamp(0.0, frame_ms);
+    if frame_ms > period * 1.1 {
+        return (wait >= frame_ms * 0.25).then_some(frame_ms);
+    }
+    Some((frame_ms - wait).max(0.1))
+}
+
 /// When a capped frame may start: its booked slot, unless that slot is more
 /// than a period gone, in which case now. Late by less than a period, the
 /// frame starts at once but keeps the slot, so the next is still booked a
@@ -86,6 +110,29 @@ fn frame_slot(
     match booked {
         Some(t) if now < t + period => t,
         _ => now,
+    }
+}
+
+#[cfg(test)]
+mod estimate_tests {
+    use super::estimated_gpu_ms;
+
+    /// **Without timestamps, the frames still say when the GPU is the
+    /// bottleneck.** 45 ms frames mostly waiting on the GPU read as a 45 ms
+    /// GPU (over a 60 Hz budget: the scale steps down); 45 ms frames that
+    /// barely wait are the CPU's, and leave the scale alone; frames that keep
+    /// up report their own work, small enough to let the scale climb.
+    #[test]
+    fn the_frame_time_stands_in_for_the_gpu_only_when_it_waited_on_it() {
+        let p = 1000.0 / 60.0;
+        assert_eq!(estimated_gpu_ms(45.0, 30.0, p), Some(45.0));
+        assert_eq!(estimated_gpu_ms(45.0, 3.0, p), None);
+        let keep = estimated_gpu_ms(16.6, 12.0, p).unwrap();
+        assert!(keep < p * 0.7, "a frame that kept up read as {keep} ms of GPU");
+        assert_eq!(estimated_gpu_ms(0.0, 0.0, p), None);
+        assert_eq!(estimated_gpu_ms(f32::NAN, 0.0, p), None);
+        // No known period counts against 60 Hz.
+        assert_eq!(estimated_gpu_ms(40.0, 20.0, 0.0), Some(40.0));
     }
 }
 

@@ -257,6 +257,24 @@ fn a_catch_up_budget_bounds_the_ticks_a_frame_runs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **A frame that is slow for another reason still keeps real time.** 40 ms
+/// of `update` a frame (standing in for a GPU that draws slowly) with a 5 ms
+/// tick owes three or four ticks a frame. A fixed 12 ms budget ran two and
+/// dropped the rest, so a machine that drew slowly played in slow motion;
+/// the frame's budget lets the ticks take as long as the rest of the frame
+/// did, and nothing is dropped once the first frames are past.
+#[test]
+fn a_slow_frame_that_is_not_its_ticks_keeps_real_time_under_the_budget() {
+    let dir = std::env::temp_dir().join(format!("floptle_tick_budget_slow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (ticks, said, dropped) = ticks_and_drops(&dir, 5.0, 40.0, Some(12.0), 2.0);
+    assert!(ticks.len() > 10, "too few frames: {}", ticks.len());
+    let mean = ticks.iter().sum::<u64>() as f64 / ticks.len() as f64;
+    assert!(mean >= 2.6, "a 45 ms frame should run about three 60 Hz ticks, ran {mean:.2}: {ticks:?}");
+    assert!(dropped <= 4 && said <= 1, "the budget dropped {dropped} ticks of a frame that was slow for another reason");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// **A physics frame names its stages and the body that cost it.** A ball
 /// dropped onto a blockout floor, played with the profiler on: every frame
 /// that ran a tick records physics parts, the static stage among them, and
