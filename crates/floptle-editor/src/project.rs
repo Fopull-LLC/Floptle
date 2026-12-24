@@ -274,8 +274,17 @@ impl Editor {
         want: crate::assets::TexSetting,
     ) -> Option<TexId> {
         let upload = floptle_core::profile::Span::new();
+        // A streamed picture coming back goes into the slot it left.
+        let slot = self.texture_stream.take_slot(path, want);
         let (gpu, raster) = (self.gpu.as_ref()?, self.raster.as_mut()?);
-        let id = raster.register_texture(gpu, data, want.to_sampling());
+        let id = match slot {
+            Some(id) => {
+                raster.replace_texture(gpu, id, data);
+                id
+            }
+            None => raster.register_texture(gpu, data, want.to_sampling()),
+        };
+        self.texture_stream.landed(path);
         self.note_asset(path, "assetUpload", upload.ms());
         self.texture_registry.insert(path.to_string(), id);
         self.texture_registry_setting.insert(path.to_string(), want);
@@ -2269,6 +2278,7 @@ impl Editor {
                 ed.load_texture_settings();
                 ed.texture_registry.clear();
                 ed.texture_registry_setting.clear();
+                ed.texture_stream.reset();
                 // Shader pipelines/bindings live in the (kept) raster pass but their
                 // TexIds and paths belong to the old project — recompile fresh.
                 ed.clear_flsl_state();

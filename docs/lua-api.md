@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 242
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 244
 - [node — transform & body fields](#node--transform--body-fields) — 48
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -299,6 +299,10 @@ app.setSvgCache{ idleSeconds =, budgetMb =, detail = } — how SVG textures let 
 
 app.setTextureQuality("High" | "Medium" | "Low") — a settings screen's texture quality. Medium halves the sides of every smooth (mipmapped, filter SmoothMipmaps) texture on the GPU, a quarter of its memory and bandwidth; Low quarters them, a sixteenth. Pixel-art and plain smooth textures (UI images, sprites) are left whole, and nothing is cut below 256 texels a side. Textures loaded from files are read again at the new quality in the background and change over the frames that follow, a few a frame, so changing it while the game runs does not stop a frame (each still draws at the quality it had until its turn); a model's own pictures take it when a model is next loaded, so set it at start, before the scene's models load, from the player's saved choice (save.*). For this session, as the other video settings are. perf.counts().textureBytes shows what it saved. Refuses: any other name.
 
+### `app.setTextureStreaming`
+
+app.setTextureStreaming{ on =, radius =, unloadSeconds = } — stream the pictures the scene's nodes wear: while the game plays, a node's texture is read and decoded on worker threads and put on the GPU a few milliseconds a frame, only for nodes that are switched on (node.enabled, their parents' too) and, with radius > 0, within radius units of the active camera; until it lands the node draws nothing, never a frame stopped to read it. A streamed picture no switched-on node near the camera wears for unloadSeconds (default 8) is let go of: its GPU memory is freed, and it is read again if something wears it later. So a world made of many rooms holds only the pictures of the rooms around the player, and switching far rooms off (node.enabled = false) is what lets their pictures go. Materials with a shader of their own, tilemap sheets, UI images, particles and decals load as they always have. floptle shot finishes every load before its picture. Any key may be left out. For this session; the project's texture_streaming, texture_stream_radius and texture_unload_seconds set it for good. Refuses: an unknown key, a negative or non-finite number.
+
 ### `app.setVsync`
 
 app.setVsync("Adaptive") — set the frame pacing. "On" is classic vsync; "Adaptive" renders freely and lets the display take the newest frame; "Off" presents the instant a frame is ready, tearing and all. A name it does not recognise RAISES and lists the three — a control that silently kept the old value is a control that appears to work. For this session only: Stop puts the project back, so persist the choice with save.*.
@@ -310,6 +314,10 @@ app.svgCache() → { idleSeconds=, budgetMb=, detail=, pictures=, enlarged=, cel
 ### `app.textureQuality`
 
 app.textureQuality() → "High", "Medium" or "Low": the texture quality app.setTextureQuality set ("High" until it does).
+
+### `app.textureStreaming`
+
+app.textureStreaming() → { on=, active=, radius=, unloadSeconds=, wanted=, pending=, resident=, residentBytes=, loads=, unloads= } — the texture streaming app.setTextureStreaming (or the project's texture_streaming) set, and what it holds. active is whether it streams now: on, the game playing, and a GPU to stream to (never under floptle run or on a dedicated server, where every count is 0). wanted is how many pictures the switched-on nodes near the camera wear, pending how many of those are still on their way: a loading screen waits for pending to reach 0, and shows 1 - pending / wanted. resident is how many streamed pictures are on the GPU and residentBytes what they hold (mips included); loads and unloads count pictures streamed in and let go of since start. Works with perf off.
 
 ### `app.title`
 

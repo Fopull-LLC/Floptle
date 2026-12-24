@@ -780,8 +780,11 @@ pub(crate) fn render_frame_pixels(
     // frames `--after` played were never drawn, and drawing is when props
     // settle, so the field is settled whole for this one.
     ed.scatter_cache.settle_all = true;
-    // …and none for a texture-quality change to finish over either.
+    // …and none for a texture-quality change to finish over either, nor for
+    // a streamed picture to arrive on.
     ed.finish_texture_requality();
+    ed.ensure_scene_textures();
+    ed.finish_texture_stream();
     let mut color = crate::capture::render_frame_texture(ed, cam, stack_of, w, h, cull_mask, ui, true);
     // A vector texture is drawn at the size a frame shows it, which takes a
     // frame to measure. That frame is this one: a scene's textures are first

@@ -135,6 +135,8 @@ pub struct AppInfo {
     pub light_2d_quality: u32,
     /// The vector picture cache: its settings and what it holds.
     pub svg_cache: SvgCacheInfo,
+    /// Texture streaming: its settings and what it holds.
+    pub texture_stream: TextureStreamInfo,
     /// Whether the game's window currently covers the screen. Always `false`
     /// where there is no window (`floptle run`).
     pub fullscreen: bool,
@@ -252,6 +254,8 @@ pub struct AppRequests {
     pub light_2d_quality: Option<u32>,
     /// New vector picture cache settings, from `app.setSvgCache`.
     pub svg_cache: Option<SvgCacheRequest>,
+    /// New texture streaming settings, from `app.setTextureStreaming`.
+    pub texture_stream: Option<TextureStreamRequest>,
 }
 
 /// What `app.svgCache()` reads: the vector picture cache's settings and what
@@ -288,6 +292,45 @@ pub struct SvgCacheRequest {
     pub detail: Option<f32>,
 }
 
+/// What `app.textureStreaming()` reads: whether the scene's pictures are
+/// streamed, its settings, and how far along the pictures the switched-on
+/// nodes near the camera wear are.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextureStreamInfo {
+    pub on: bool,
+    /// Whether it is streaming now: on, the game playing, and a GPU to stream
+    /// to (never under `floptle run` or on a dedicated server).
+    pub active: bool,
+    /// Units from the camera within which a node's pictures are loaded; 0 is
+    /// no limit.
+    pub radius: f32,
+    /// Seconds a picture nothing near wears is kept before it is let go of.
+    pub unload_seconds: f32,
+    /// Pictures the switched-on nodes near the camera wear now.
+    pub wanted: usize,
+    /// Of those, the ones not on the GPU yet (being read, or waiting their
+    /// turn to upload).
+    pub pending: usize,
+    /// Streamed pictures on the GPU now, and the bytes they hold.
+    pub resident: usize,
+    pub resident_bytes: u64,
+    /// Pictures streamed in, and let go of, since start.
+    pub loads: u64,
+    pub unloads: u64,
+}
+
+/// `app.setTextureStreaming{ on =, radius =, unloadSeconds = }`: each field
+/// changes only when given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextureStreamRequest {
+    pub on: Option<bool>,
+    pub radius: Option<f32>,
+    pub unload_seconds: Option<f32>,
+}
+
+/// Every key `app.setTextureStreaming{...}` reads.
+pub const TEXTURE_STREAM_KEYS: &[&str] = &["on", "radius", "unloadSeconds"];
+
 /// Every key `app.setSvgCache{...}` reads.
 pub const SVG_CACHE_KEYS: &[&str] = &["idleSeconds", "budgetMb", "detail"];
 
@@ -319,6 +362,7 @@ impl AppRequests {
             && self.anisotropy.is_none()
             && self.light_2d_quality.is_none()
             && self.svg_cache.is_none()
+            && self.texture_stream.is_none()
     }
 }
 
@@ -646,6 +690,76 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                     info.svg_cache.detail = v;
                 }
                 r.borrow_mut().svg_cache = Some(ask);
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        // app.textureStreaming() / app.setTextureStreaming{ on =, radius =,
+        // unloadSeconds = }: the scene's pictures loaded off the frame, only
+        // for switched-on nodes near the camera, and let go of once nothing
+        // near wears them. For this session.
+        let i = info.clone();
+        t.set(
+            "textureStreaming",
+            lua.create_function(move |lua, ()| {
+                let c = i.borrow().texture_stream;
+                let t = lua.create_table()?;
+                t.set("on", c.on)?;
+                t.set("active", c.active)?;
+                t.set("radius", c.radius)?;
+                t.set("unloadSeconds", c.unload_seconds)?;
+                t.set("wanted", c.wanted)?;
+                t.set("pending", c.pending)?;
+                t.set("resident", c.resident)?;
+                t.set("residentBytes", c.resident_bytes)?;
+                t.set("loads", c.loads)?;
+                t.set("unloads", c.unloads)?;
+                Ok(t)
+            })?,
+        )?;
+        let (r, i) = (req.clone(), info.clone());
+        t.set(
+            "setTextureStreaming",
+            lua.create_function(move |_, opts: mlua::Table| {
+                for pair in opts.clone().pairs::<mlua::Value, mlua::Value>() {
+                    let (k, _) = pair?;
+                    let name = k.as_str().map(|s| s.to_string()).unwrap_or_default();
+                    if !TEXTURE_STREAM_KEYS.contains(&name.as_str()) {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "app.setTextureStreaming: no setting {name:?} — the settings are on, radius and unloadSeconds"
+                        )));
+                    }
+                }
+                let on: Option<bool> = opts.get("on")?;
+                let radius: Option<f64> = opts.get("radius")?;
+                let unload: Option<f64> = opts.get("unloadSeconds")?;
+                if let Some(v) = radius
+                    && !(v.is_finite() && v >= 0.0)
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setTextureStreaming: radius is {v} — give a distance in units, 0 or more (0 is no limit)"
+                    )));
+                }
+                if let Some(v) = unload
+                    && !(v.is_finite() && v >= 0.0)
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setTextureStreaming: unloadSeconds is {v} — give a number of seconds, 0 or more"
+                    )));
+                }
+                let ask = TextureStreamRequest { on, radius: radius.map(|v| v as f32), unload_seconds: unload.map(|v| v as f32) };
+                let mut info = i.borrow_mut();
+                if let Some(v) = ask.on {
+                    info.texture_stream.on = v;
+                }
+                if let Some(v) = ask.radius {
+                    info.texture_stream.radius = v;
+                }
+                if let Some(v) = ask.unload_seconds {
+                    info.texture_stream.unload_seconds = v;
+                }
+                r.borrow_mut().texture_stream = Some(ask);
                 Ok(())
             })?,
         )?;
@@ -1134,6 +1248,31 @@ mod tests {
         let err = lua.load("app.setLight2dQuality(\"Ultra\")").exec().unwrap_err().to_string();
         assert!(err.contains("High") && err.contains("Low"), "{err}");
         assert_eq!(req.borrow().light_2d_quality, Some(0), "a refused name changed the request");
+    }
+
+    /// **`app.setTextureStreaming{...}` queues what it was given, reads it
+    /// back, and refuses an unknown key or a negative number.**
+    #[test]
+    fn set_texture_streaming_queues_reads_back_and_refuses_bad_settings() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::default();
+        let req: SharedAppRequests = Rc::default();
+        install(&lua, &info, &req).unwrap();
+        assert!(!lua.load("return app.textureStreaming().on").eval::<bool>().unwrap());
+        assert!(req.borrow().is_empty());
+        let r: f64 = lua
+            .load("app.setTextureStreaming{ on = true, radius = 60 } return app.textureStreaming().radius")
+            .eval()
+            .unwrap();
+        assert!((r - 60.0).abs() < 1e-6, "{r}");
+        assert!(lua.load("return app.textureStreaming().on").eval::<bool>().unwrap());
+        let ask = req.borrow().texture_stream.expect("the request was not queued");
+        assert_eq!((ask.on, ask.radius, ask.unload_seconds), (Some(true), Some(60.0), None));
+        assert!(!req.borrow().is_empty(), "a streaming request read as an empty frame");
+        let err = lua.load("app.setTextureStreaming{ radios = 3 }").exec().unwrap_err().to_string();
+        assert!(err.contains("radios") && err.contains("unloadSeconds"), "{err}");
+        let err = lua.load("app.setTextureStreaming{ unloadSeconds = -1 }").exec().unwrap_err().to_string();
+        assert!(err.contains("unloadSeconds is -1"), "{err}");
     }
 
     /// **`app.setSvgCache{ detail = }` reads back and refuses a share outside

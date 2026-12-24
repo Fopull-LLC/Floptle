@@ -202,6 +202,7 @@ impl crate::Editor {
             anisotropy: self.project.anisotropy_resolved(),
             light_2d_quality: u32::from(self.project.light_2d_quality.unwrap_or(0).min(2)),
             svg_cache: self.svg_cache_info(),
+            texture_stream: self.texture_stream_info(),
             frame_cap: self.frame_cap,
             refresh_hz: (self.refresh_period > 0.0).then(|| 1.0 / self.refresh_period),
             dynamic_resolution: self.dyn_res.is_some(),
@@ -284,6 +285,18 @@ impl crate::Editor {
             }
             if let Some(v) = c.detail {
                 self.project.svg_detail = Some(v);
+            }
+        }
+        // Into the project for the run, as the SVG cache's settings are.
+        if let Some(t) = req.texture_stream {
+            if let Some(on) = t.on {
+                self.project.texture_streaming = Some(on);
+            }
+            if let Some(v) = t.radius {
+                self.project.texture_stream_radius = Some(v);
+            }
+            if let Some(v) = t.unload_seconds {
+                self.project.texture_unload_seconds = Some(v);
             }
         }
         // Into the project for the run as well; each draw path hands it to

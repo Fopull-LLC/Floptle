@@ -249,6 +249,23 @@ impl SvgTextures {
         self.entries.get(path).filter(|e| e.id == id).map(|e| e.drawn)
     }
 
+    /// Whether something drew the picture at `path` within `secs` of `now`.
+    pub(crate) fn seen_within(&self, path: &str, now: Instant, secs: f32) -> bool {
+        self.entries
+            .get(path)
+            .and_then(|e| e.seen)
+            .is_some_and(|t| now.duration_since(t).as_secs_f32() < secs)
+    }
+
+    /// Forget the picture at `path` and its cells: its texture was let go of
+    /// by whoever loaded it (texture streaming), which frees it.
+    pub(crate) fn forget(&mut self, path: &str) {
+        if let Some(e) = self.entries.remove(path) {
+            self.by_id.remove(&e.id.0);
+        }
+        self.drop_cells_of(path);
+    }
+
     /// Whether any vector texture is loaded: when none is, a frame does no
     /// work here at all.
     pub(crate) fn is_empty(&self) -> bool {
