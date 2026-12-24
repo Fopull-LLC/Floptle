@@ -448,6 +448,7 @@ mod tests {
             cloud_layer: None,
             camera_2d: None,
             camera_room: None,
+            stream_region: None,
             joint: None,
             sort_mode: None,
             parallax: None,

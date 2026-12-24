@@ -77,6 +77,7 @@ pub(crate) const LUA_ANNOTATIONS: &str = "\
 ---@field up_z number Physics: body up (−gravity) Z.
 ---@field visible boolean Show / hide this node's geometry and everything under it (Inspector eye toggle). Reads back the node's own flag.
 ---@field castShadow boolean Whether this node casts sun shadows (default true).
+---@field childrenEnabled boolean Everything under this node switched on (read/write); false switches the children off at once, the node itself staying on. The region streaming writes it on a stream region it puts away.
 ---@field persistent boolean Carry this node — and everything under it — across a `scene.load` swap. Its scripts keep RUNNING (`start` does not re-fire), because the node never stopped existing.
 ---@field pos Vec3 The node's position as a vec3 (read/write: `node.pos = node.pos + dir * dt`). Accepts any {x=,y=,z=} value.
 ---@field vel Vec3 The body's velocity as a vec3 (read/write) — one write instead of vx/vy/vz: `node.vel = node.vel + node.up * jump`.

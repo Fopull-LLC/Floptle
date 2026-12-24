@@ -381,18 +381,20 @@ impl Editor {
                 ents.push(e);
             }
         }
-        // A switched-off node is off for physics too. An invisible wall standing
-        // where a disabled node was is the bug people spend an evening on.
-        ents.retain(|e| !floptle_core::is_disabled(&self.world, *e));
+        // A switched-off node is off for physics too — an invisible wall
+        // standing where a disabled node was is the bug people spend an evening
+        // on — but its collider is still made now, and parked below with the
+        // rest of what is off. Switching a streamed room on is then a move from
+        // one list to another, never a bake (a model's collision is an import).
         for e in ents {
             self.add_static_collider_for(sim, e);
-
         }
         // Static bodies the sim baked itself are followed the same way.
         let statics: Vec<Entity> = self.world.query::<floptle_core::RigidBody>().map(|(e, _)| e).collect();
         for e in statics {
             self.track_static_body(e);
         }
+        sim.park_switched_off(&self.world);
     }
 
     /// Remember a Static-mode body's pose so its collider follows its node
@@ -401,10 +403,10 @@ impl Editor {
     /// where it was drawn and blocked nothing there.
     pub(crate) fn track_static_body(&self, e: Entity) {
         let is_static = self.world.get::<floptle_core::RigidBody>(e).is_some_and(|rb| rb.mode == floptle_core::BodyMode::Static);
-        if is_static
-            && !matches!(self.world.get::<Matter>(e), Some(Matter::Tilemap { .. }))
-            && !floptle_core::is_disabled(&self.world, e)
-        {
+        // Switched-off ones too: theirs is baked and parked, and follows its
+        // node once it is on again (`follow_static_colliders` skips it while
+        // it is off).
+        if is_static && !matches!(self.world.get::<Matter>(e), Some(Matter::Tilemap { .. })) {
             let wt = floptle_core::world_transform(&self.world, e);
             self.static_baked.borrow_mut().insert(e.index(), BakedStatic::of(wt));
         }
@@ -525,8 +527,19 @@ impl Editor {
         }
         // This frame's turn: every piece in a level of up to `FOLLOW_BUDGET`,
         // else the next slice of a list refreshed each time round.
+        // Only switched-on pieces: a switched-off one's collider is parked, and
+        // is caught up with its node the first round after it is on again.
         if self.follow_cursor >= self.follow_keys.len() {
-            self.follow_keys = self.static_baked.borrow().keys().copied().collect();
+            let mut sw = self.switch_index.borrow_mut();
+            sw.refresh(&self.world);
+            let w = &self.world;
+            self.follow_keys = self
+                .static_baked
+                .borrow()
+                .keys()
+                .copied()
+                .filter(|&eid| w.entity_at(eid).is_none_or(|e| !sw.is_off(e)))
+                .collect();
             self.follow_cursor = 0;
         }
         let end = (self.follow_cursor + FOLLOW_BUDGET).min(self.follow_keys.len());
@@ -663,11 +676,15 @@ impl Editor {
         for &e in ents {
             let geometry = self.world.get::<floptle_core::Collidable>(e).is_some()
                 || self.world.get::<floptle_core::MeshCollider>(e).is_some();
-            if geometry
-                && self.world.get::<floptle_core::RigidBody>(e).is_none()
-                && !floptle_core::is_disabled(&self.world, e)
-            {
+            if geometry && self.world.get::<floptle_core::RigidBody>(e).is_none() {
                 self.add_static_collider_for(&mut sim, e);
+                // Made and parked, if its node is off (see `add_static_colliders`).
+                if floptle_core::is_disabled(&self.world, e) {
+                    let w = &self.world;
+                    sim.sync_parked_colliders(|eid| {
+                        w.entity_with::<floptle_core::transform::Transform>(eid).is_some_and(|x| floptle_core::is_disabled(w, x))
+                    });
+                }
             }
         }
         self.sim = Some(sim);
@@ -1182,6 +1199,7 @@ impl Editor {
             if let Some(snap) = self.play_snapshot.take() {
                 self.restore(snap);
             }
+            self.stream_reset();
             // Any environment an additive layer was holding goes back with the
             // rest of Play: the restored world is the authored one, whose
             // environment was never lent out.
@@ -1374,6 +1392,10 @@ impl Editor {
             // volume (its own anchored SDF collider, native resolution) + the gravity
             // field from GravityVolume nodes + static colliders — all under the
             // project's layer table (collision matrix + raycast filters).
+            // What is far from the players is off before anything is built:
+            // its bodies are not made, its scripts never seeded.
+            self.stream_reset();
+            self.stream_prime();
             let sim = self.build_play_sim();
             self.sim = Some(sim);
             // Start play with a clean Console so you only see this run's output.
@@ -1710,7 +1732,9 @@ impl Editor {
         self.selection.clear();
         self.grabbed = None;
         self.drag = None;
-        // …and rebuild the play session against it (the same steps as Play).
+        // …and rebuild the play session against it (the same steps as Play),
+        // with what is far from the players switched off first.
+        self.stream_prime();
         let sim = self.build_play_sim();
         self.sim = Some(sim);
         part(self, "scenePhysics");

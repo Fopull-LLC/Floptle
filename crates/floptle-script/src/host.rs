@@ -14,7 +14,7 @@ use mlua::{Lua, RegistryKey, Table, Value, Variadic};
 
 use crate::api::{apply_component_field, mirror_components};
 use crate::env::{
-    apply_node, build_env, lifecycle_fn, material_key, new_node_handle, node_pre, node_table,
+    apply_node, build_env, build_env_compiled, lifecycle_fn, material_key, new_node_handle, node_pre, node_table,
     params_table,
 };
 use crate::preprocess::preprocess;
@@ -68,7 +68,7 @@ type GizmoRayArgs = (f64, f64, f64, f64, f64, f64, Option<f64>, Option<f64>, Opt
 type GizmoBallArgs = (f64, f64, f64, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
 use crate::{
     error_line, gizmo_color, install_handle_api, AnimCmd, AnimInfo, BodyState, GizmoCmd,
-    InputSnapshot, Instance, LogLevel, SceneMirror, ScriptHost, ScriptLog, Shared, Source,
+    CompiledChunk, InputSnapshot, Instance, LogLevel, SceneMirror, ScriptHost, ScriptLog, Shared, Source,
     VfxCmd, VfxInfo,
 };
 
@@ -3441,6 +3441,7 @@ impl ScriptHost {
             visible_changes: Rc::new(RefCell::new(HashMap::new())),
             cast_shadow_changes: Rc::new(RefCell::new(HashMap::new())),
             enabled_changes: Rc::new(RefCell::new(HashMap::new())),
+            children_changes: Rc::new(RefCell::new(HashMap::new())),
             persistent_changes: Rc::new(RefCell::new(HashMap::new())),
             layer_changes: Rc::new(RefCell::new(HashMap::new())),
             tag_changes: Rc::new(RefCell::new(HashMap::new())),
@@ -3745,6 +3746,11 @@ impl ScriptHost {
         ) {
             floptle_say::say_err!("[lua] failed to install the script API: {e}");
         }
+        // `stream.*`: the region streaming's requests and what it published.
+        let stream: crate::SharedStream = Rc::default();
+        if let Err(e) = crate::stream_api::install(&lua, stream.clone(), shared.scene.clone()) {
+            floptle_say::say_err!("[lua] failed to install the stream API: {e}");
+        }
         // `script.generation(kind)`: a number that moves whenever
         // `findScripts(kind)` could answer differently, so a game that asks
         // for the same list every frame can keep it until it does.
@@ -3896,6 +3902,7 @@ impl ScriptHost {
             sampler: sampler.clone(),
             extra_script_dirs: Vec::new(),
             sources: HashMap::new(),
+            chunks: HashMap::new(),
             alloc_by_kind: RefCell::new(HashMap::new()),
             alloc_track: std::cell::Cell::new(false),
             memcats,
@@ -3968,7 +3975,12 @@ impl ScriptHost {
             visible_changes: shared.visible_changes.clone(),
             cast_shadow_changes: shared.cast_shadow_changes.clone(),
             enabled_changes: shared.enabled_changes.clone(),
+            children_changes: shared.children_changes.clone(),
             enabled_toggled: std::cell::Cell::new(false),
+            switches: RefCell::new(floptle_core::SwitchIndex::new()),
+            mirror_switch_rev: std::cell::Cell::new(0),
+            work_cache: RefCell::new(crate::WorkCache::default()),
+            sweep_cursor: None,
             persistent_changes: shared.persistent_changes.clone(),
             layer_changes: shared.layer_changes.clone(),
             tag_changes: shared.tag_changes.clone(),
@@ -3985,6 +3997,7 @@ impl ScriptHost {
             save_state,
             sched,
             sleepers,
+            stream,
             destroy_told: std::collections::HashSet::new(),
             kinds_this_frame: Default::default(),
             kind_direct: Default::default(),
@@ -5673,6 +5686,11 @@ impl ScriptHost {
     }
 
     /// Whether a script switched a node on or off since the last call.
+    /// The region streaming's link with the scripts (`stream.*`).
+    pub fn stream_link(&self) -> &crate::SharedStream {
+        &self.stream
+    }
+
     pub fn take_enabled_toggled(&self) -> bool {
         self.enabled_toggled.replace(false)
     }
@@ -7546,8 +7564,27 @@ impl ScriptHost {
         self.sprite_draws.borrow_mut().clear();
         self.sprites_written = None;
         self.bone_poses.borrow_mut().frame_pass_starts();
-        for inst in self.instances.values_mut() {
-            inst.seen = false;
+        // The sweep for instances whose node or script is gone (below, after
+        // the pass) has something to find only when a node was spawned or
+        // despawned or a node's scripts changed since the last one; otherwise
+        // it is skipped, and with it a walk over every instance ever built.
+        let sweep = {
+            let scripts = std::any::TypeId::of::<Scripts>();
+            let due = self.sweep_cursor.is_none_or(|cur| {
+                world.changes_since(cur).is_none_or(|ch| {
+                    ch.iter().any(|x| {
+                        matches!(x.kind, floptle_core::ChangeKind::Lifetime)
+                            || matches!(x.kind, floptle_core::ChangeKind::Component(t) if t == scripts)
+                    })
+                })
+            });
+            self.sweep_cursor = Some(world.change_cursor());
+            due || self.last_scripts_dir.as_deref() != Some(scripts_dir)
+        };
+        if sweep {
+            for inst in self.instances.values_mut() {
+                inst.seen = false;
+            }
         }
         // Mirror the scene graph (names / parents / transforms / scripts) so node handles
         // can traverse and reference any node this frame.
@@ -7601,7 +7638,9 @@ impl ScriptHost {
             }
         }
         self.charge_memory_to(None);
-        self.keep_switched_off_instances(world);
+        if sweep {
+            self.keep_switched_off_instances(world);
+        }
         if let Ok(mut p) = self.profile.try_borrow_mut() {
             p.set_seed_counts(seeded, skipped);
         }
@@ -7677,8 +7716,11 @@ impl ScriptHost {
         // deleted some way that did not call `onDestroy` first, or a script
         // taken off its node. Told now, with the environment still intact;
         // the node itself may already be gone.
-        let stale_ids: Vec<(u32, KindId)> =
-            self.instances.iter().filter(|(_, i)| !i.seen).map(|(k, _)| *k).collect();
+        let stale_ids: Vec<(u32, KindId)> = if sweep {
+            self.instances.iter().filter(|(_, i)| !i.seen).map(|(k, _)| *k).collect()
+        } else {
+            Vec::new()
+        };
         let stale: Vec<(u32, String)> = stale_ids.iter().map(|k| self.named_key(*k)).collect();
         if !stale.is_empty() {
             self.call_on_destroy(world, &stale);
@@ -7694,6 +7736,28 @@ impl ScriptHost {
             self.drop_scatter_of(&k, u32::MAX);
             self.sleepers.borrow_mut().forget(k.0, &k.1);
         }
+        self.publish_world_counts(world);
+    }
+
+    /// `perf.world()`'s script and node counts, after the frame pass.
+    fn publish_world_counts(&self, world: &World) {
+        let (nodes, nodes_on) = {
+            let sw = self.switches.borrow();
+            ((sw.on().len() + sw.off_count()) as u32, sw.on().len() as u32)
+        };
+        let scripts_on: u32 = {
+            let c = self.work_cache.borrow();
+            c.on.iter().filter_map(|&e| world.get::<Scripts>(e)).map(|s| s.0.iter().filter(|x| x.enabled).count() as u32).sum()
+        };
+        let asleep: u32 = self.sleepers.borrow().asleep.values().map(|v| v.len() as u32).sum();
+        let built = self.instances.len() as u32;
+        self.profile.borrow_mut().set_world(|w| {
+            w.nodes = nodes;
+            w.nodes_on = nodes_on;
+            w.scripts_built = built;
+            w.scripts_on = scripts_on;
+            w.scripts_asleep = asleep;
+        });
     }
 
     /// `drawDt`: seconds the drawn world moved between the last two frames
@@ -7914,18 +7978,64 @@ impl ScriptHost {
     /// pass's work list. Its ancestors are worked out once for the whole list
     /// ([`floptle_core::TreeCache`]): asking each node climbed its chain once
     /// per pass, three passes a frame. The time goes to `scriptsWorkList`.
+    /// The switched-on scripted nodes, in scene order (the order every pass
+    /// runs them in).
+    ///
+    /// Kept between passes: worked out again only when the switch index
+    /// moved (something was switched on or off, reparented, spawned or
+    /// despawned) or a node gained or lost its scripts. A world with most of
+    /// its rooms put away paid, every pass, for a walk over every scripted
+    /// node in it and each one's ancestors, to learn that most were off.
     fn scripted_and_on(&self, world: &World) -> Vec<Entity> {
         let span = self.profile.borrow().enabled().then(floptle_core::profile::Span::new);
-        let mut tree = floptle_core::TreeCache::new();
-        let work = world
-            .query::<Scripts>()
-            .filter(|(e, _)| !tree.resolve(world, *e).disabled)
-            .map(|(e, _)| e)
-            .collect();
+        self.refresh_work(world);
+        let work = self.work_cache.borrow().on.clone();
         if let Some(span) = span {
             self.profile.borrow_mut().record_part("scriptsWorkList", span.ms());
         }
         work
+    }
+
+    /// Bring [`Self::work_cache`] up to date (see [`Self::scripted_and_on`]).
+    fn refresh_work(&self, world: &World) {
+        let mut sw = self.switches.borrow_mut();
+        sw.refresh(world);
+        let mut c = self.work_cache.borrow_mut();
+        let scripts = std::any::TypeId::of::<Scripts>();
+        let stale = c.rev != sw.revision()
+            || c.cursor.is_none_or(|cur| {
+                world.changes_since(cur).is_none_or(|ch| {
+                    ch.iter().any(|x| match x.kind {
+                        floptle_core::ChangeKind::Lifetime => true,
+                        // A write to a node's scripts (a param) leaves the list
+                        // as it was; attaching or taking off the component
+                        // does not.
+                        floptle_core::ChangeKind::Component(t) if t == scripts => {
+                            let has = world.entity_at(x.index).is_some_and(|e| world.get::<Scripts>(e).is_some());
+                            let listed = c.on.iter().chain(c.off.iter()).any(|e| e.index() == x.index);
+                            has != listed
+                        }
+                        _ => false,
+                    })
+                })
+            });
+        c.cursor = Some(world.change_cursor());
+        if !stale {
+            return;
+        }
+        c.rev = sw.revision();
+        c.on.clear();
+        c.off.clear();
+        for (e, _) in world.query::<Scripts>() {
+            // The index knows the nodes with a transform; a scripted entity
+            // without one (rare) is asked the slow way.
+            let off = if world.get::<Transform>(e).is_some() { sw.is_off(e) } else { floptle_core::is_disabled(world, e) };
+            if off {
+                c.off.push(e);
+            } else {
+                c.on.push(e);
+            }
+        }
     }
 
     fn run_pass(
@@ -8270,13 +8380,30 @@ impl ScriptHost {
             // `node.enabled = …`. Absence is enabled, so turning one on removes the
             // marker rather than storing a `true` — same rule as `layer`, and it keeps
             // scene files free of a field that means nothing.
+            // A write that changes nothing writes nothing: a switch logged is
+            // every cache of what is switched off worked out again.
             for (eid, on) in self.enabled_changes.borrow().iter() {
-                self.enabled_toggled.set(true);
                 if let Some(&ent) = scene.ents.get(eid) {
-                    if *on {
+                    let off = world.get::<floptle_core::Disabled>(ent).is_some();
+                    if *on && off {
                         world.remove::<floptle_core::Disabled>(ent);
-                    } else {
+                        self.enabled_toggled.set(true);
+                    } else if !*on && !off {
                         world.insert(ent, floptle_core::Disabled);
+                        self.enabled_toggled.set(true);
+                    }
+                }
+            }
+            // `node.childrenEnabled = …`: the same, for everything under it.
+            for (eid, on) in self.children_changes.borrow().iter() {
+                if let Some(&ent) = scene.ents.get(eid) {
+                    let off = world.get::<floptle_core::ChildrenOff>(ent).is_some();
+                    if *on && off {
+                        world.remove::<floptle_core::ChildrenOff>(ent);
+                        self.enabled_toggled.set(true);
+                    } else if !*on && !off {
+                        world.insert(ent, floptle_core::ChildrenOff);
+                        self.enabled_toggled.set(true);
                     }
                 }
             }
@@ -8611,6 +8738,7 @@ impl ScriptHost {
         self.visible_changes.borrow_mut().clear();
         self.cast_shadow_changes.borrow_mut().clear();
         self.enabled_changes.borrow_mut().clear();
+        self.children_changes.borrow_mut().clear();
         self.persistent_changes.borrow_mut().clear();
         self.layer_changes.borrow_mut().clear();
         self.tag_changes.borrow_mut().clear();
@@ -8758,9 +8886,30 @@ impl ScriptHost {
         };
         let refreshed = std::mem::take(&mut s.refreshed_now);
         let Some(cause) = cause else {
-            for (e, tr) in world.query::<Transform>() {
-                s.transforms.insert(e.index(), *tr);
+            // Where things are: the switched-on nodes' transforms only. A
+            // switched-off node cannot move (its body is out of the sim and
+            // its scripts do not run, and a script that moves one writes the
+            // copy itself), so its copy stays as it was; every transform is
+            // copied again on a pass after something was switched.
+            let mut sw = self.switches.borrow_mut();
+            sw.refresh(world);
+            let mut copied = 0u32;
+            if self.mirror_switch_rev.get() != sw.revision() {
+                self.mirror_switch_rev.set(sw.revision());
+                for (e, tr) in world.query::<Transform>() {
+                    s.transforms.insert(e.index(), *tr);
+                    copied += 1;
+                }
+            } else {
+                for &e in sw.on() {
+                    if let Some(tr) = world.get::<Transform>(e) {
+                        s.transforms.insert(e.index(), *tr);
+                        copied += 1;
+                    }
+                }
             }
+            drop(sw);
+            self.profile.borrow_mut().set_mirror_copied(copied);
             s.dirty.clear();
             self.profile.borrow_mut().record_mirror(None, refreshed);
             return;
@@ -8783,6 +8932,7 @@ impl ScriptHost {
         s.visible.clear();
         s.cast_shadow.clear();
         s.disabled.clear();
+        s.children_off.clear();
         s.persistent.clear();
         s.layers.clear();
         s.tags.clear();
@@ -8939,6 +9089,7 @@ impl ScriptHost {
         s.tags.remove(&id);
         s.set_parent(id, None);
         s.set_disabled(id, false);
+        s.set_children_off(id, false);
         s.scripts.remove(&id);
         s.tilemaps.remove(&id);
         s.dirty.remove(&id);
@@ -9369,6 +9520,7 @@ impl ScriptHost {
                 s.cast_shadow.insert(id, c.0);
             }
             s.set_disabled(id, world.get::<floptle_core::Disabled>(e).is_some());
+            s.set_children_off(id, world.get::<floptle_core::ChildrenOff>(e).is_some());
             if world.get::<floptle_core::Persistent>(e).is_some() {
                 s.persistent.insert(id);
             }
@@ -9490,8 +9642,15 @@ impl ScriptHost {
     /// made into it (`handle.follow(x)` on the frame before a rig was switched
     /// off), because switching back on built a fresh environment.
     fn keep_switched_off_instances(&mut self, world: &World) {
-        for (e, scripts) in world.query::<Scripts>() {
-            let off = floptle_core::is_disabled(world, e);
+        self.refresh_work(world);
+        let (on, off) = {
+            let c = self.work_cache.borrow();
+            (c.on.clone(), c.off.clone())
+        };
+        // The switched-off nodes' instances, and the switched-off instances
+        // on switched-on nodes.
+        for (e, off) in off.into_iter().map(|e| (e, true)).chain(on.into_iter().map(|e| (e, false))) {
+            let Some(scripts) = world.get::<Scripts>(e) else { continue };
             for s in &scripts.0 {
                 if !(off || !s.enabled) {
                     continue;
@@ -9618,11 +9777,38 @@ impl ScriptHost {
                 self.errors.push(err);
                 return false;
             }
-            let src = match floptle_vfs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(err) => {
-                    self.fail_load(name, format!("{name}.lua could not be read: {err}"), generation);
-                    return false;
+            // The kind's chunk, compiled once per generation (see `chunks`);
+            // the first instance of a generation reads, scans and compiles.
+            let cached = self.chunks.get(name).filter(|c| c.generation == generation).cloned();
+            let (chunk, src) = match cached {
+                Some(c) => (Some(c), None),
+                None => {
+                    let src = match floptle_vfs::read_to_string(&path) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            self.fail_load(name, format!("{name}.lua could not be read: {err}"), generation);
+                            return false;
+                        }
+                    };
+                    // A source that does not compile keeps the old path, which
+                    // raises the error in the words it always has.
+                    let chunk = mlua::Compiler::new().compile(preprocess(&src)).ok().map(|bc| CompiledChunk {
+                        generation,
+                        bytecode: bc.into(),
+                        writes_params: source_writes_params(&src),
+                        rebinds_globals: source_may_assign_global(&src, "node")
+                            || source_may_assign_global(&src, "params"),
+                        fenv: src.contains("getfenv") || src.contains("setfenv"),
+                    });
+                    match &chunk {
+                        Some(c) => {
+                            self.chunks.insert(name.to_string(), c.clone());
+                        }
+                        None => {
+                            self.chunks.remove(name);
+                        }
+                    }
+                    (chunk, Some(src))
                 }
             };
             // Mark the current instance while top-level code runs, so a
@@ -9632,7 +9818,11 @@ impl ScriptHost {
             *self.net.current.borrow_mut() = Some((e.index(), name.to_string()));
             let registered_from = self.net.handlers.borrow().len();
             let scatter_upto = self.scatter_next_id.get();
-            let built = build_env(&self.lua, &src, name);
+            let built = match (&chunk, &src) {
+                (Some(c), _) => build_env_compiled(&self.lua, &c.bytecode, name),
+                (None, Some(src)) => build_env(&self.lua, src, name),
+                (None, None) => unreachable!("a chunk not cached was read"),
+            };
             *self.net.current.borrow_mut() = None;
             match built {
                 Ok(env) => {
@@ -9643,8 +9833,11 @@ impl ScriptHost {
                         self.broken_read_warned.borrow_mut().retain(|(k, _)| k != name);
                     }
                     self.stopped.remove(name);
-                    self.warn_upvalue_pressure(name, generation, &src);
-                    self.warn_sleep_numbers(name, generation, &src);
+                    // Once a generation: they say so once each anyway.
+                    if let Some(src) = &src {
+                        self.warn_upvalue_pressure(name, generation, src);
+                        self.warn_sleep_numbers(name, generation, src);
+                    }
                     if let Some(old) = self.instances.remove(&id) {
                         let _ = self.lua.remove_registry_value(old.env);
                     }
@@ -9659,10 +9852,16 @@ impl ScriptHost {
                     self.drop_scatter_of(&key, scatter_upto);
                     self.setup_synced(&env, &key);
                     let hooks = Hooks::of(&env);
-                    let writes_params = source_writes_params(&src);
-                    let rebinds_globals =
-                        source_may_assign_global(&src, "node") || source_may_assign_global(&src, "params");
-                    if src.contains("getfenv") || src.contains("setfenv") {
+                    let (writes_params, rebinds_globals, fenv) = match (&chunk, &src) {
+                        (Some(c), _) => (c.writes_params, c.rebinds_globals, c.fenv),
+                        (None, Some(src)) => (
+                            source_writes_params(src),
+                            source_may_assign_global(src, "node") || source_may_assign_global(src, "params"),
+                            src.contains("getfenv") || src.contains("setfenv"),
+                        ),
+                        (None, None) => (true, true, true),
+                    };
+                    if fenv {
                         self.any_fenv = true;
                     }
                     // A fresh instance has told nobody anything yet, even

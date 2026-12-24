@@ -637,6 +637,10 @@ pub struct FrameProfile {
     /// The script mirror's work this frame, and last frame's once folded.
     mirror_frame: MirrorWork,
     mirror_last: MirrorWork,
+    /// What the world holds and what a frame touched of it (`perf.world()`),
+    /// kept whether collection is on or not: each is one store by the system
+    /// that knows it.
+    world: WorldCounts,
     /// Why the mirror last rebuilt from scratch. Kept whether or not the
     /// profiler is on: it is written only when a rebuild happens, and the
     /// question is usually asked after the fact.
@@ -744,6 +748,37 @@ pub struct FrameProfile {
     /// What the frame's unnamed `untimed` was, when the driver knows only
     /// that something happened in it ([`Self::name_untimed_rest`]).
     untimed_rest: Option<&'static str>,
+}
+
+/// What the world holds and what a frame touched of it: `perf.world()`. Each
+/// field is written by the system that knows it, as it goes (no walk to
+/// count), and kept whether the profiler is on or not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldCounts {
+    /// Nodes with a transform, and those of them switched on.
+    pub nodes: u32,
+    pub nodes_on: u32,
+    /// Transforms the scripts' copy of the scene took at its last refresh.
+    pub mirror_copied: u32,
+    /// Script instances built (ever started and still alive), on switched-on
+    /// nodes this frame, and asleep (`script.sleep`).
+    pub scripts_built: u32,
+    pub scripts_on: u32,
+    pub scripts_asleep: u32,
+    /// Dynamic and kinematic bodies: all, simulated (not switched off),
+    /// switched off, and asleep among the simulated.
+    pub bodies: u32,
+    pub bodies_live: u32,
+    pub bodies_off: u32,
+    pub bodies_asleep: u32,
+    /// Static colliders in the simulation, and parked for switched-off nodes.
+    pub colliders_live: u32,
+    pub colliders_parked: u32,
+    /// Stream regions, and those whose contents are on.
+    pub regions: u32,
+    pub regions_on: u32,
+    /// Nodes the last draw's walk visited (windowed builds).
+    pub draw_walk: u32,
 }
 
 /// What the script mirror did over one frame.
@@ -1042,6 +1077,21 @@ impl FrameProfile {
     /// mirror from scratch. A game doing something structural every frame.
     pub fn mirror_rebuild_streak(&self) -> u32 {
         self.rebuild_streak
+    }
+
+    /// `perf.world()`'s counts, as the systems last wrote them.
+    pub fn world_counts(&self) -> WorldCounts {
+        self.world
+    }
+
+    /// Write `perf.world()`'s counts: `f` sets the fields its caller knows.
+    pub fn set_world(&mut self, f: impl FnOnce(&mut WorldCounts)) {
+        f(&mut self.world);
+    }
+
+    /// The transforms the scripts' copy of the scene took at its last refresh.
+    pub fn set_mirror_copied(&mut self, n: u32) {
+        self.world.mirror_copied = n;
     }
 
     pub fn record_mirror(&mut self, rebuilt: Option<String>, refreshed: u32) {

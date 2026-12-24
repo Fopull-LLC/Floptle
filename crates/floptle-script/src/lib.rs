@@ -406,6 +406,8 @@ mod save_api;
 mod scatter_api;
 mod sched_api;
 mod sleep_api;
+pub mod stream_api;
+pub use stream_api::{SharedStream, StreamConfig, StreamLink};
 mod shape_api;
 mod assembly_api;
 mod space_api;
@@ -532,6 +534,18 @@ pub struct TouchPoint {
     /// It landed on an interactive game-UI element and is driving the UI as
     /// the mouse would — a game's own touch controls should skip it.
     pub ui: bool,
+}
+
+/// A script kind's compiled chunk (see `ScriptHost::chunks`): the bytecode of
+/// one generation of its source and the facts its instances' build reads off
+/// that source.
+#[derive(Clone)]
+pub(crate) struct CompiledChunk {
+    pub(crate) generation: u64,
+    pub(crate) bytecode: std::rc::Rc<[u8]>,
+    pub(crate) writes_params: bool,
+    pub(crate) rebinds_globals: bool,
+    pub(crate) fenv: bool,
 }
 
 /// A script source file's reload state: a generation that bumps whenever the file
@@ -784,6 +798,17 @@ fn seed_fingerprint(
 /// `physics.ignorePair` requests: (node, node, seconds or `None` for good).
 pub(crate) type IgnorePairs = Rc<RefCell<Vec<(u32, u32, Option<f32>)>>>;
 
+/// The passes' list of switched-on scripted nodes, kept between passes (see
+/// `ScriptHost::scripted_and_on`).
+#[derive(Default)]
+pub(crate) struct WorkCache {
+    /// The switch index's revision it was built at (0: never built).
+    pub(crate) rev: u64,
+    pub(crate) cursor: Option<floptle_core::ChangeCursor>,
+    pub(crate) on: Vec<floptle_core::Entity>,
+    pub(crate) off: Vec<floptle_core::Entity>,
+}
+
 /// Embeds Lua and runs the scripts attached to a world's nodes.
 pub struct ScriptHost {
     lua: Lua,
@@ -801,6 +826,14 @@ pub struct ScriptHost {
     /// an existing script name means.
     extra_script_dirs: Vec<std::path::PathBuf>,
     sources: HashMap<String, Source>,
+    /// Each script kind's compiled chunk for its current generation, and what
+    /// the build reads off its source. A kind attached to many nodes (an
+    /// enemy, a room) was read from disk, preprocessed, compiled and scanned
+    /// once per instance; with the chunk kept, every instance after the first
+    /// runs the same bytecode in an environment of its own. That is what a
+    /// streamed region coming on for the first time costs, so it is what a
+    /// teleport or a room crossing waits on.
+    chunks: HashMap<String, CompiledChunk>,
     instances: rustc_hash::FxHashMap<(u32, KindId), Instance>,
     /// Every script kind seen, by name — see [`KindId`].
     kind_ids: rustc_hash::FxHashMap<String, KindId>,
@@ -989,9 +1022,24 @@ pub struct ScriptHost {
     /// `node.enabled = …` — switches the node (and its subtree) off/on. Separate from
     /// `visible`: that one only stops the draw, this also stops physics and scripts.
     enabled_changes: Rc<RefCell<HashMap<u32, bool>>>,
+    /// `node.childrenEnabled = …` — switches everything under the node off/on,
+    /// the node itself staying on (`floptle_core::ChildrenOff`).
+    children_changes: Rc<RefCell<HashMap<u32, bool>>>,
     /// A `node.enabled` write landed since the driver last asked: its
     /// colliders have to leave the sim (or come back).
     enabled_toggled: std::cell::Cell<bool>,
+    /// Which nodes are switched off, kept from the change log: what the
+    /// mirror's transform copy and the passes' work list read instead of
+    /// asking every node.
+    switches: RefCell<floptle_core::SwitchIndex>,
+    /// The switch index's revision the mirror last copied every transform at.
+    mirror_switch_rev: std::cell::Cell<u64>,
+    /// The switched-on scripted nodes, in scene order, and the switched-off
+    /// ones, kept until a switch moves or a node gains or loses its scripts.
+    work_cache: RefCell<WorkCache>,
+    /// Where the change log stood at the last frame pass's sweep of
+    /// instances whose node or script is gone.
+    sweep_cursor: Option<floptle_core::ChangeCursor>,
     /// `node.persistent = …` — whether the node (and its subtree) survives a
     /// scene swap. Applied as a `Persistent` marker; absence means "ordinary".
     persistent_changes: Rc<RefCell<HashMap<u32, bool>>>,
@@ -1059,6 +1107,8 @@ pub struct ScriptHost {
     sched: Rc<RefCell<sched_api::SchedState>>,
     /// Instances put to sleep or slowed down by `script.*` — see `sleep_api`.
     sleepers: Rc<RefCell<sleep_api::Sleepers>>,
+    /// `stream.*`: the scripts' side of the region streaming.
+    stream: SharedStream,
     /// Every (node, script) whose `onDestroy` has already run, so the several
     /// ways a node can go never tell it twice.
     destroy_told: std::collections::HashSet<(u32, String)>,
@@ -2190,6 +2240,9 @@ pub(crate) struct SceneMirror {
     /// Nodes carrying `floptle_core::Disabled` themselves (not inherited) — what
     /// `node.enabled` reads back. Inheritance is resolved by the engine, not mirrored.
     disabled: std::collections::HashSet<u32>,
+    /// Nodes carrying `floptle_core::ChildrenOff` (their children are off, they
+    /// are not) — what `node.childrenEnabled` reads back.
+    children_off: std::collections::HashSet<u32>,
     /// Nodes carrying `floptle_core::Persistent` themselves — what
     /// `node.persistent` reads back. Same rule as `disabled`: the subtree
     /// inheritance is the engine's to resolve, not the mirror's to duplicate.
@@ -2316,6 +2369,20 @@ impl SceneMirror {
         }
     }
 
+    /// Whether `id` carries `ChildrenOff` itself.
+    pub(crate) fn children_off_of(&self, id: u32) -> bool {
+        self.children_off.contains(&id)
+    }
+
+    /// Set whether `id` carries `ChildrenOff`, moving the scope's clock only
+    /// when that changed.
+    pub(crate) fn set_children_off(&mut self, id: u32, off: bool) {
+        let changed = if off { self.children_off.insert(id) } else { self.children_off.remove(&id) };
+        if changed {
+            self.bump_scope();
+        }
+    }
+
     /// Set `id`'s parent, moving the scope's clock only when it changed.
     pub(crate) fn set_parent(&mut self, id: u32, p: Option<u32>) -> Option<u32> {
         let old = match p {
@@ -2403,13 +2470,18 @@ impl SceneMirror {
     /// parent walk in the engine, and only for candidates a lookup already
     /// matched — never per node per frame.
     pub(crate) fn off(&self, id: u32) -> bool {
+        if self.disabled.contains(&id) {
+            return true;
+        }
         let mut cur = id;
         for _ in 0..64 {
-            if self.disabled.contains(&cur) {
-                return true;
-            }
             match self.parent.get(&cur) {
-                Some(&p) => cur = p,
+                Some(&p) => {
+                    if self.disabled.contains(&p) || self.children_off.contains(&p) {
+                        return true;
+                    }
+                    cur = p;
+                }
                 None => return false,
             }
         }
@@ -3000,6 +3072,8 @@ struct Shared {
     /// `node.enabled = …` — switches the node (and its subtree) off/on. Separate from
     /// `visible`: that one only stops the draw, this also stops physics and scripts.
     enabled_changes: Rc<RefCell<HashMap<u32, bool>>>,
+    /// `node.childrenEnabled = …`.
+    children_changes: Rc<RefCell<HashMap<u32, bool>>>,
     /// `node.persistent = …` — whether the node (and its subtree) survives a
     /// scene swap. Applied as a `Persistent` marker; absence means "ordinary".
     persistent_changes: Rc<RefCell<HashMap<u32, bool>>>,

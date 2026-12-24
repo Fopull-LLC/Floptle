@@ -4807,6 +4807,7 @@ let node_mt = lua.create_table()?;
     let ui_focus = shared.ui_focus.clone();
     let layer_changes = shared.layer_changes.clone();
     let enabled_changes = shared.enabled_changes.clone();
+    let children_r = shared.children_changes.clone();
     let cast_shadow_r = shared.cast_shadow_changes.clone();
     let persistent_changes = shared.persistent_changes.clone();
     let tag_changes = shared.tag_changes.clone();
@@ -4982,6 +4983,16 @@ let node_mt = lua.create_table()?;
                     .get(&e)
                     .copied()
                     .unwrap_or_else(|| !scene.borrow().disabled.contains(&e));
+                return Ok(Value::Boolean(v));
+            }
+            // Whether the node's children are on (its own `ChildrenOff`; the
+            // region streaming writes one on a room it puts away).
+            "childrenEnabled" => {
+                let v = children_r
+                    .borrow()
+                    .get(&e)
+                    .copied()
+                    .unwrap_or_else(|| !scene.borrow().children_off.contains(&e));
                 return Ok(Value::Boolean(v));
             }
             // Whether the node casts sun shadows (read-your-writes, then the
@@ -5307,6 +5318,7 @@ let node_mt = lua.create_table()?;
     let visible_changes = shared.visible_changes.clone();
     let cast_shadow_changes = shared.cast_shadow_changes.clone();
     let enabled_changes = shared.enabled_changes.clone();
+    let children_changes = shared.children_changes.clone();
     let persistent_changes = shared.persistent_changes.clone();
     let layer_changes = shared.layer_changes.clone();
     let tag_changes = shared.tag_changes.clone();
@@ -5627,6 +5639,17 @@ let node_mt = lua.create_table()?;
                 if let Value::Boolean(b) = val {
                     enabled_changes.borrow_mut().insert(e, b);
                 }
+                return Ok(());
+            }
+            // Switch everything under the node off or on, the node itself
+            // staying on: one write for a whole room (`floptle_core::ChildrenOff`).
+            // The children's own `enabled` is untouched, so a child switched off
+            // stays off when its parent's children come back.
+            "childrenEnabled" => {
+                let Value::Boolean(b) = val else {
+                    return Err(mlua::Error::runtime("node.childrenEnabled takes true or false"));
+                };
+                children_changes.borrow_mut().insert(e, b);
                 return Ok(());
             }
             // Carry the node — and everything under it — across a scene

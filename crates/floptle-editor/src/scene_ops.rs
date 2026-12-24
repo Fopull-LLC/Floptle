@@ -228,6 +228,11 @@ impl Editor {
                 .world
                 .get::<floptle_core::camera_rooms::CameraRoom>(e)
                 .map(floptle_scene::CameraRoomDoc::from),
+            // …and the stream region it is, so a duplicated room streams.
+            stream_region: self
+                .world
+                .get::<floptle_core::StreamRegion>(e)
+                .map(|r| floptle_scene::StreamRegionDoc { min: r.min, max: r.max }),
             // …and its joint, so a duplicated wheel is still a wheel.
             joint: self.world.get::<floptle_core::joint::Joint>(e).map(floptle_scene::JointDoc::from),
             terrain_gen,
@@ -431,6 +436,9 @@ impl Editor {
         if let Some(r) = node.camera_room.as_ref() {
             self.world.insert(e, floptle_core::camera_rooms::CameraRoom::from(r));
         }
+        if let Some(r) = node.stream_region.as_ref() {
+            self.world.insert(e, floptle_core::StreamRegion { min: r.min, max: r.max });
+        }
         if let Some((x, y)) = node.parallax {
             let p = floptle_core::Parallax { factor: [x, y] };
             if !p.is_identity() {
@@ -543,6 +551,7 @@ impl Editor {
             camera_2d,
             camera_room,
             joint,
+            stream_region,
         } = doc;
 
         // `name`, `transform` and `matter` are always written by `insert_doc`,
@@ -570,6 +579,7 @@ impl Editor {
         self.world.remove::<floptle_core::Tags>(e);
         self.world.remove::<floptle_core::camera2d::Camera2D>(e);
         self.world.remove::<floptle_core::camera_rooms::CameraRoom>(e);
+        self.world.remove::<floptle_core::StreamRegion>(e);
         self.world.remove::<floptle_core::joint::Joint>(e);
         self.world.remove::<floptle_core::Sorting>(e);
         self.world.remove::<floptle_core::Parallax>(e);
@@ -657,6 +667,7 @@ impl Editor {
             parent_id: None,
             camera_2d: None,
             camera_room: None,
+            stream_region: None,
             joint: None,
             terrain_gen: None,
             terrain_fine_paint: None,
@@ -913,6 +924,7 @@ impl Editor {
                 parent_id: None,
                 camera_2d: None,
                 camera_room: None,
+                stream_region: None,
                 joint: None,
                 terrain_gen: None,
                 terrain_fine_paint: None,

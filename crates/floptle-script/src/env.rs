@@ -40,6 +40,17 @@ pub(crate) fn build_env(lua: &Lua, src: &str, name: &str) -> mlua::Result<Table>
     Ok(env)
 }
 
+/// [`build_env`] from a chunk compiled already (`mlua::Compiler` on the
+/// preprocessed source): the same environment, without compiling again.
+pub(crate) fn build_env_compiled(lua: &Lua, bytecode: &[u8], name: &str) -> mlua::Result<Table> {
+    let env = lua.create_table()?;
+    let mt = lua.create_table()?;
+    mt.set("__index", lua.globals())?;
+    env.set_metatable(Some(mt));
+    lua.load(bytecode).set_name(name).set_mode(mlua::ChunkMode::Binary).set_environment(env.clone()).exec()?;
+    Ok(env)
+}
+
 /// The first of `names` that's a function in `env` (lets a hook have aliases).
 ///
 /// Raw first. A script's own `update` is a direct field of its env — running the

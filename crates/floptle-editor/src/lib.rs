@@ -196,6 +196,8 @@ mod arrival_tests;
 #[cfg(test)]
 mod texture_stream_tests;
 #[cfg(test)]
+mod region_stream_tests;
+#[cfg(test)]
 mod quality_change_tests;
 #[cfg(test)]
 mod scene_texture_gate_tests;
@@ -284,6 +286,7 @@ mod material_bank;
 mod warm;
 mod svg_textures;
 mod texture_stream;
+mod region_stream;
 mod vertex_snap;
 mod play;
 mod prefab;
@@ -3140,6 +3143,9 @@ struct Editor {
     /// translation, rotation and scale it was built at. A `RefCell` because
     /// the bake runs from `&self` paths. See `follow_static_colliders`.
     static_baked: std::cell::RefCell<HashMap<u32, crate::play::BakedStatic>>,
+    /// Which nodes are switched off, kept from the change log: what the
+    /// per-frame systems here ask instead of walking every node's ancestors.
+    switch_index: std::cell::RefCell<floptle_core::SwitchIndex>,
     /// Each colliding tilemap's cells as of its last collider build, as a
     /// fingerprint: a script's `tm:set` changes them, and the colliders are
     /// rebuilt to match. See `Editor::follow_tile_colliders`.
@@ -3935,6 +3941,8 @@ struct Editor {
     /// The scene's pictures loaded off the frame, for the switched-on nodes
     /// near the camera only (`texture_streaming`).
     texture_stream: texture_stream::TextureStream,
+    /// The region streaming (`stream_region` nodes, `stream.*`).
+    region_stream: region_stream::RegionStreamer,
     /// Compiled `stage post` `.flsl` screen shaders by path (mtime hot reload).
     post_flsl_cache: shaders::PostFlslCache,
     /// The pipelines behind them, and this frame's ordered pass list. one

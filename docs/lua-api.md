@@ -14,8 +14,8 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 246
-- [node — transform & body fields](#node--transform--body-fields) — 48
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 255
+- [node — transform & body fields](#node--transform--body-fields) — 49
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
 - [scene lookups & raycast](#scene-lookups--raycast) — 23
@@ -37,7 +37,7 @@ each group, and meant to be searched.
 - [vessels — assembly.*](#vessels--assembly) — 17
 - [the camera & the screen](#the-camera--the-screen) — 9
 - [physics controls — pause & step](#physics-controls--pause--step) — 5
-- [frame cost — perf.*](#frame-cost--perf) — 28
+- [frame cost — perf.*](#frame-cost--perf) — 29
 - [accessibility — access.*](#accessibility--access) — 11
 - [persistence — save.*](#persistence--save) — 11
 - [timers — after, every, tween](#timers--after-every-tween) — 4
@@ -1000,6 +1000,42 @@ steam.unlockAchievement(id) -> ok, err — unlocks LOCALLY (cheap, in-memory); r
 
 steam.uploadScore(boardId, score, opts, cb) — uploads a score for the local user. opts (optional): method = "keepBest" (default — keeps whichever score ranks better) or "forceUpdate" (overwrite even with a worse one, for a "most recent run" board); details = a list of whole numbers stored alongside the score (ghost data, a replay seed), up to 64. cb(res, err) with res = { score, changed, rank, previousRank } — score is what is STORED, which under keepBest is not necessarily what you uploaded, and changed is how a "new personal best!" banner knows.
 
+### `stream`
+
+The engine's region streaming. A node with a stream_region (a box in its own frame, set in the scene) is a region: the engine keeps the contents of every region near a focus node (by default every node tagged "player") switched on, and switches the contents of the others off (node.childrenEnabled = false on the region; the region node itself stays on). Off means what node.enabled = false means: not drawn, no pictures held, no colliders, no bodies, no scripts, not found by an ordinary find. At Play and at every scene swap what is far from the foci is off before the physics is built and before any script starts, so a script in a room nobody has been near never runs its start until that room comes on. Every physics tick, right before the step, a focus standing in a region that is off has that region and those near it switched on, colliders and all, so a teleport always lands on a floor. A region comes on once the gap between its box and a focus (or where the focus's velocity takes it in lookAhead seconds) is within near on every axis, and goes off once it has been beyond far of every focus for linger seconds; the look that is not urgent switches at most perFrame regions a frame, nearest first. Each machine streams around its own focus nodes: nothing is replicated. The project's stream_regions (project.ron) sets the defaults; stream.configure changes them for the session. perf.world() counts what is on.
+
+### `stream.configure`
+
+stream.configure{ near =, far =, linger =, lookAhead =, perFrame =, focusTag =, every = } — change how regions stream, for this session (the project's stream_regions sets them for good). near and far are distances from a region's box on each axis: one number for all three, {x, y, z} or a vec3 (far is never less than near). linger: seconds a region beyond far waits before going off. lookAhead: seconds of a focus's velocity looked ahead. perFrame: regions the look that is not urgent switches a frame at most. focusTag: the tag that makes a node a focus. every: seconds between looks. Any key may be left out. Refuses: an unknown key, a negative or non-finite distance, an empty focusTag.
+
+### `stream.enabled`
+
+stream.enabled() → whether regions stream (the project's stream_regions.enabled, or the last stream.setEnabled).
+
+### `stream.ensure`
+
+stream.ensure(x, y[, z]) / stream.ensure(vec3) / stream.ensure(node) — switch on every region within near of that point, before the next physics step (a teleport's destination, ahead of moving a player there). The streaming already does this for a focus that stands in a region that is off; this is for a point no focus is at yet. Refuses: a point that is not finite, a node that is gone.
+
+### `stream.info`
+
+stream.info() → { enabled=, regions=, regionsOn=, ready=, near={x,y,z}, far={x,y,z}, linger=, lookAhead=, perFrame=, focusTag=, every= }: the settings in force, and how many regions there are and have their contents on.
+
+### `stream.isOn`
+
+stream.isOn(node) → whether that region's contents are on; for a node that is not a region, whether it is switched on (itself and its parents).
+
+### `stream.progress`
+
+stream.progress() → 0..1, the share of the regions within near of the foci that are on.
+
+### `stream.ready`
+
+stream.ready() → true when every focus has a focus node standing where every region within near of it is on (and when there are no regions, or streaming is off). A loading screen holds until it is true; pictures still on their way are app.textureStreaming()'s pending.
+
+### `stream.setEnabled`
+
+stream.setEnabled(on) — false: every region's contents on, and streaming stops (a test that wants the whole world awake); true: streaming again from the next look.
+
 ### `tickAlpha`
 
 How far the drawn frame stands into the gameplay tick after the last one, 0 to 1 (number): the fraction every dynamic body, and every node fixedUpdate moved, is drawn at between the pose the last tick started from and the pose it left. Set after the frame's ticks, so lateUpdate reads the fraction this frame is drawn at and update the last frame's; 0 inside fixedUpdate, which stands on its own tick. Blend your own tick-rate state by it to draw it as smoothly: a + (b - a) * tickAlpha.
@@ -1107,6 +1143,10 @@ How far the world under this node was carried since the last pass, as a vec3 in 
 ### `node.castShadow`
 
 Whether the node casts sun shadows (read/write, default true) — the Inspector's casts-shadows checkbox. A body or collider's stand-in in the shadow march, or a mesh's baked shadow volume. Turn it off for bodies that are dormant or far away: the march takes the 32 casters nearest the camera, so a crowd of idle ones spends nothing once they are out of it.
+
+### `node.childrenEnabled`
+
+Whether everything under the node is switched on (read/write), the node itself staying on. node.childrenEnabled = false switches the node's children and everything under them off at once, exactly as node.enabled = false on each would (not drawn, no pictures held, out of physics, scripts stopped), with one write; true switches them back. The children's own node.enabled is untouched, so one a script switched off itself stays off when its parent's children come back. It is what the engine's region streaming writes on a stream region it puts away (see stream).
 
 ### `node.contactForce`
 
@@ -4021,6 +4061,10 @@ perf.scripts() → { {name=, ms=, worstMs=, engineMs=, calls={ {script=, call="s
 ### `perf.slowestScript`
 
 perf.slowestScript() → the name of the costliest script, or nil if none have run. The one-liner you actually put in an assertion message.
+
+### `perf.world`
+
+perf.world() → { nodes=, nodesOn=, mirrorCopied=, scriptsBuilt=, scriptsOn=, scriptsAsleep=, bodies=, bodiesLive=, bodiesOff=, bodiesAsleep=, collidersLive=, collidersParked=, regions=, regionsOn=, drawWalk= }: what the world holds and what a frame touches of it. nodes are the nodes with a transform, nodesOn those switched on; mirrorCopied the transforms the scripts' copy of the scene took at its last refresh (the switched-on nodes', or every node's on a frame something was switched); scriptsBuilt the script instances ever started and still alive, scriptsOn those on switched-on nodes, scriptsAsleep those asleep (script.sleep); bodies the dynamic and kinematic bodies and assemblies, bodiesLive those simulated, bodiesOff those switched off, bodiesAsleep the simulated ones asleep; collidersLive the static colliders in the physics, collidersParked those set aside for switched-off nodes; regions the stream regions, regionsOn those whose contents are on; drawWalk the nodes the last draw visited (windowed builds). Kept by each system as it goes, so it answers with the profiler off: a test asserts that a bigger world does not reach the frame (see stream).
 
 ### `perf.worstMs`
 

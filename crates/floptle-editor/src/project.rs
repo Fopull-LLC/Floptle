@@ -3150,6 +3150,7 @@ fn default_camera_node() -> floptle_scene::NodeDoc {
         cloud_layer: None,
         camera_2d: None,
         camera_room: None,
+        stream_region: None,
         joint: None,
         sort_mode: None,
         parallax: None,

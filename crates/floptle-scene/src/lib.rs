@@ -261,6 +261,10 @@ pub struct NodeDoc {
     /// camera's room tag makes it one). See [`floptle_core::camera_rooms::CameraRoom`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_room: Option<CameraRoomDoc>,
+    /// A region whose contents the engine streams: its box, in the node's own
+    /// frame (`None` = not a region). See [`floptle_core::StreamRegion`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_region: Option<StreamRegionDoc>,
     /// A joint holding this node's body to another node or to the world. See
     /// [`floptle_core::joint::Joint`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1118,6 +1122,92 @@ pub struct CameraRoomDoc {
     /// The section it belongs to; empty = a room on its own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub section: String,
+}
+
+/// `project.ron`'s `stream_regions`: how stream regions stream. Every field
+/// may be left out (the engine's default).
+///
+/// ```ron
+/// stream_regions: Some((near: (36, 26, 50), far: (48, 36, 60), linger: 3.0)),
+/// ```
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StreamRegionsDoc {
+    /// A region's contents come on once the gap between its box and a focus
+    /// node is within this on every axis (units). Default 24 on each.
+    #[serde(default = "StreamRegionsDoc::default_near")]
+    pub near: [f32; 3],
+    /// …and go off once that gap is beyond this for every focus, for
+    /// `linger` seconds. Default 32 on each; never less than `near`.
+    #[serde(default = "StreamRegionsDoc::default_far")]
+    pub far: [f32; 3],
+    /// Default 3 s.
+    #[serde(default = "StreamRegionsDoc::default_linger")]
+    pub linger: f32,
+    /// Seconds of a focus's velocity looked ahead (default 0.5).
+    #[serde(default = "StreamRegionsDoc::default_look_ahead")]
+    pub look_ahead: f32,
+    /// Regions the look that is not urgent switches a frame at most (default 4).
+    #[serde(default = "StreamRegionsDoc::default_per_frame")]
+    pub per_frame: u32,
+    /// The tag of the focus nodes (default `"player"`).
+    #[serde(default = "StreamRegionsDoc::default_focus_tag")]
+    pub focus_tag: String,
+    /// Seconds between the looks that are not urgent (default 0.1).
+    #[serde(default = "StreamRegionsDoc::default_every")]
+    pub every: f32,
+    /// Stream at all (default true). Off: every region's contents stay on.
+    #[serde(default = "StreamRegionsDoc::default_enabled")]
+    pub enabled: bool,
+}
+
+impl StreamRegionsDoc {
+    fn default_near() -> [f32; 3] {
+        [24.0; 3]
+    }
+    fn default_far() -> [f32; 3] {
+        [32.0; 3]
+    }
+    fn default_linger() -> f32 {
+        3.0
+    }
+    fn default_look_ahead() -> f32 {
+        0.5
+    }
+    fn default_per_frame() -> u32 {
+        4
+    }
+    fn default_focus_tag() -> String {
+        "player".into()
+    }
+    fn default_every() -> f32 {
+        0.1
+    }
+    fn default_enabled() -> bool {
+        true
+    }
+}
+
+impl Default for StreamRegionsDoc {
+    fn default() -> Self {
+        Self {
+            near: Self::default_near(),
+            far: Self::default_far(),
+            linger: Self::default_linger(),
+            look_ahead: Self::default_look_ahead(),
+            per_frame: Self::default_per_frame(),
+            focus_tag: Self::default_focus_tag(),
+            every: Self::default_every(),
+            enabled: Self::default_enabled(),
+        }
+    }
+}
+
+/// A stream region's box, in the node's own frame: `stream_region: Some((min:
+/// (-8, -6, -1), max: (8, 6, 1)))`. See [`floptle_core::StreamRegion`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct StreamRegionDoc {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
 }
 
 impl From<&floptle_core::camera_rooms::CameraRoom> for CameraRoomDoc {
@@ -3997,6 +4087,13 @@ pub struct ProjectConfigDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture_stream_radius: Option<f32>,
 
+    /// **Region streaming.** How the contents of the scene's stream regions
+    /// (nodes with a `stream_region`) are switched on near the focus nodes and
+    /// off far from them. `None` is the engine's defaults; a scene with no
+    /// regions is untouched either way. See [`StreamRegionsDoc`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_regions: Option<StreamRegionsDoc>,
+
     /// With texture streaming on: seconds a streamed picture no switched-on
     /// node near the camera wears is kept before it is let go of. `None` is
     /// the engine's default (8 s).
@@ -4261,6 +4358,7 @@ impl ProjectConfigDoc {
             svg_detail: None,
             texture_streaming: None,
             texture_stream_radius: None,
+            stream_regions: None,
             texture_unload_seconds: None,
             light_2d_quality: None,
             probe_detail: ProbeDetailDoc::default(),
@@ -5749,6 +5847,9 @@ pub fn spawn_node(node: &NodeDoc, world: &mut World) -> floptle_core::Entity {
     if let Some(r) = node.camera_room.as_ref() {
         world.insert(e, floptle_core::camera_rooms::CameraRoom::from(r));
     }
+    if let Some(r) = node.stream_region.as_ref() {
+        world.insert(e, floptle_core::StreamRegion { min: r.min, max: r.max });
+    }
     if let Some(j) = node.joint.as_ref() {
         world.insert(e, floptle_core::joint::Joint::from(j));
     }
@@ -6047,6 +6148,7 @@ pub fn to_doc(name: impl Into<String>, world: &World) -> SceneDoc {
             parallax,
             camera_2d: world.get::<floptle_core::camera2d::Camera2D>(e).map(Camera2DDoc::from),
             camera_room: world.get::<floptle_core::camera_rooms::CameraRoom>(e).map(CameraRoomDoc::from),
+            stream_region: world.get::<floptle_core::StreamRegion>(e).map(|r| StreamRegionDoc { min: r.min, max: r.max }),
             joint: world.get::<floptle_core::joint::Joint>(e).map(JointDoc::from),
             matter: MatterDoc::from(matter),
             scripts,
@@ -6849,6 +6951,7 @@ mod tests {
                     cloud_layer: None,
                     camera_2d: None,
                     camera_room: None,
+                    stream_region: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -7019,6 +7122,7 @@ mod tests {
                     cloud_layer: None,
                     camera_2d: None,
                     camera_room: None,
+                    stream_region: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -7078,6 +7182,7 @@ mod tests {
                     cloud_layer: None,
                     camera_2d: None,
                     camera_room: None,
+                    stream_region: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
@@ -7134,6 +7239,7 @@ mod tests {
                     cloud_layer: None,
                     camera_2d: None,
                     camera_room: None,
+                    stream_region: None,
                     joint: None,
                     sort_mode: None,
                     parallax: None,
