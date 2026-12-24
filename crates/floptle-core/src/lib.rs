@@ -41,12 +41,14 @@ pub mod profile;
 pub mod script;
 pub mod spatial;
 pub mod swell;
+pub mod switch_index;
 pub mod tile;
 pub mod time;
 pub mod transform;
 pub mod water;
 pub mod water_ribbon;
 
+pub use switch_index::SwitchIndex;
 pub use ecs::{Change, ChangeCursor, ChangeKind, Entity, TransformBefore, World};
 pub use cloud_layer::{CloudGeometry, CloudLayer, CloudUnits};
 pub use layers::Layers;
@@ -57,10 +59,10 @@ pub use matter::{
     active_camera, is_disabled, is_drawn, is_hidden, is_persistent, is_spot, world_transform, Resolved, TreeCache, MIN_SPOT_ANGLE, OMNI_ANGLE, AnimController, AoMode, BodyKind, BodyMode, BoneAttach, Cast2D, SpringBones, SpringChainSpec, SpringColliderSpec,
     CastShadow,
     SurfaceFriction,
-    CelestialBody, Collidable, Disabled, GravityMode, Layer, Light, LightShape, Lighting2D, Lit2D, Lit2DFacts, Made, Matter,
+    CelestialBody, ChildrenOff, Collidable, Disabled, GravityMode, Layer, Light, LightShape, Lighting2D, Lit2D, Lit2DFacts, Made, Matter,
     MeshCollider, Name, NavMeshExclude,
     Parent,
-    Parallax, ParticleSystem, Persistent, RepeatIndex, RigidBody, SceneTag, ScreenShader, Shadow2D, Shape, SpriteMask, SortMode, Sorting, Spin, Sprite, Sprites,
+    Parallax, ParticleSystem, Persistent, RepeatIndex, RigidBody, SceneTag, ScreenShader, Shadow2D, Shape, SpriteMask, SortMode, Sorting, Spin, Sprite, Sprites, StreamRegion,
     Tags,
     TerrainFinePaint, TerrainGen, TexturePaint, Trigger, VertexPaint, WaterKind, TERRAIN_GENERATOR,
     Visible, DEFAULT_SORTING_LAYER, EMPTY_TILE, SORT_LAYER_STEP, SORT_ORDER_STEP,

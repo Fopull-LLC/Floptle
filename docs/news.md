@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc7 — "Open Studio"** (beta). A big world costs only what is
+near the players. Mark rooms as stream regions and the engine switches off
+everything in the far ones: no drawing, colliders, bodies or scripts. Far
+rooms are off before the first frame, so a world of a thousand scripted
+nodes starts in a fraction of a second, and a teleport always lands on a
+floor. Each script is compiled once per file, not once per node.
+
 **v0.122.0-rc6 — "Open Studio"** (beta). A game held to 20 or 30 frames a
 second by its GPU plays at full speed: the catch-up budget now covers the
 ticks a slow frame owes. `perf.device()` names the GPU, its API and how it

@@ -370,12 +370,26 @@ impl Sim {
         // A switched-off node has no body — same rule the editor applies to its static
         // colliders, and it has to be applied here too or a disabled rigidbody keeps
         // falling, pushing and reporting collisions while drawing nothing.
-        let found: Vec<(Entity, RigidBody)> = ecs
-            .query::<RigidBody>()
-            .filter(|(e, _)| !floptle_core::is_disabled(ecs, *e))
-            .filter(|(e, _)| !is_tilemap(ecs, *e))
-            .map(|(e, rb)| (e, *rb))
-            .collect();
+        //
+        // A switched-off *static* body is the exception: its collider is baked
+        // now with the rest and parked (see `parked`) — the caller parks what is
+        // off once it has added its own static colliders. Switching a streamed
+        // room on is then a move from one list to the other, not a bake.
+        let mut found: Vec<(Entity, RigidBody)> = Vec::new();
+        let mut off_statics: Vec<(Entity, RigidBody)> = Vec::new();
+        for (e, rb) in ecs.query::<RigidBody>() {
+            if is_tilemap(ecs, e) {
+                continue;
+            }
+            if !floptle_core::is_disabled(ecs, e) {
+                found.push((e, *rb));
+            } else if rb.mode == floptle_core::BodyMode::Static {
+                off_statics.push((e, *rb));
+            }
+        }
+        for (e, rb) in &off_statics {
+            Self::add_static_body_collider(&mut world, ecs, *e, rb, &layers);
+        }
         // Assembly pass first: a Dynamic RigidBody with `assembly` set roots a
         // Compound built from its RigidBody-bearing descendants — those part
         // nodes become the compound's shapes and are claimed out of the plain
@@ -426,6 +440,9 @@ impl Sim {
             joints_stale: false,
         };
         sim.build_joints(ecs);
+        if !off_statics.is_empty() {
+            sim.park_switched_off(ecs);
+        }
         sim
     }
 
@@ -921,6 +938,43 @@ impl Sim {
         self.parked.len()
     }
 
+    /// Park every collider and switch off every body whose node is switched
+    /// off in `ecs`, as of now: what a fresh build does once every static
+    /// collider is in (one walk of the scene, at build time).
+    pub fn park_switched_off(&mut self, ecs: &World) {
+        let mut sw = floptle_core::SwitchIndex::new();
+        sw.refresh(ecs);
+        let off = |eid: u32| ecs.entity_with::<floptle_core::transform::Transform>(eid).is_some_and(|e| sw.is_off(e));
+        self.sync_parked_colliders(off);
+        self.sync_switched_off(off);
+    }
+
+    /// What the sim holds, for `perf.world()`: `(bodies, simulated, switched
+    /// off, asleep, live static colliders, parked colliders)`. Bodies and
+    /// assemblies together.
+    pub fn census(&self) -> (u32, u32, u32, u32, u32, u32) {
+        let (mut all, mut live, mut off, mut asleep) = (0u32, 0u32, 0u32, 0u32);
+        for b in &self.world.bodies {
+            all += 1;
+            if b.off {
+                off += 1;
+            } else {
+                live += 1;
+                asleep += u32::from(b.asleep);
+            }
+        }
+        for c in &self.world.compounds {
+            all += 1;
+            if c.off {
+                off += 1;
+            } else {
+                live += 1;
+                asleep += u32::from(c.asleep);
+            }
+        }
+        (all, live, off, asleep, self.world.colliders.len() as u32, self.parked.len() as u32)
+    }
+
     /// Build every compound assembly: for each Dynamic `RigidBody` with
     /// `assembly` set, gather the RigidBody-bearing descendant nodes (nearest
     /// assembly ancestor wins when they nest), turn each into an oriented
@@ -1327,6 +1381,8 @@ impl Sim {
     /// static piece that moved is re-baked where it is now.
     pub fn remove_statics_of(&mut self, eid: u32) {
         self.world.colliders.retain(|c| c.eid != Some(eid));
+        // A parked one goes too, or it comes back for a node that is gone.
+        self.parked.retain(|c| c.eid != Some(eid));
         self.world.contacts.clear();
     }
 
@@ -1337,6 +1393,7 @@ impl Sim {
     /// (rebuilt every step), so the retain is safe between ticks.
     pub fn remove_body(&mut self, eid: u32) {
         self.world.colliders.retain(|c| c.eid != Some(eid));
+        self.parked.retain(|c| c.eid != Some(eid));
         let Some(li) = self.map.iter().position(|l| l.entity.index() == eid) else { return };
         let bi = self.map[li].body;
         let last = self.world.bodies.len() - 1;
@@ -3146,14 +3203,19 @@ impl Sim {
     /// not touched; their colliders come back through
     /// [`Self::sync_parked_colliders`].
     pub fn adopt_switched_on(&mut self, ecs: &World) {
+        self.adopt_switched_on_where(ecs, |e| floptle_core::is_disabled(ecs, e));
+    }
+
+    /// [`Self::adopt_switched_on`] with the caller's answer to "is this node
+    /// switched off" (an index it keeps, rather than a walk up every
+    /// candidate's parents).
+    pub fn adopt_switched_on_where(&mut self, ecs: &World, off: impl Fn(Entity) -> bool) {
         let have: std::collections::HashSet<Entity> =
             self.map.iter().map(|l| l.entity).chain(self.cmap.iter().map(|l| l.entity)).collect();
         let late: Vec<Entity> = ecs
             .query::<RigidBody>()
             .filter(|(e, rb)| {
-                rb.mode != floptle_core::BodyMode::Static
-                    && !have.contains(e)
-                    && !floptle_core::is_disabled(ecs, *e)
+                rb.mode != floptle_core::BodyMode::Static && !have.contains(e) && !off(*e)
             })
             .map(|(e, _)| e)
             .collect();

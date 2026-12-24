@@ -1171,6 +1171,18 @@ pub(crate) fn draw_offsets(
     project: &floptle_scene::ProjectConfigDoc,
     cam: DVec3,
 ) -> HashMap<Entity, DVec3> {
+    draw_offsets_where(world, project, cam, &|_| false)
+}
+
+/// [`draw_offsets`], skipping the nodes `off` says are switched off without
+/// asking each one's parents (a streamed world's far rooms, by the index the
+/// caller keeps). A node it does not skip is still asked.
+pub(crate) fn draw_offsets_where(
+    world: &World,
+    project: &floptle_scene::ProjectConfigDoc,
+    cam: DVec3,
+    off: &dyn Fn(Entity) -> bool,
+) -> HashMap<Entity, DVec3> {
     use floptle_core::{SORT_LAYER_STEP, SortMode, Sorting, rank_offset, sorting_offset};
 
     let mut out: HashMap<Entity, DVec3> = HashMap::new();
@@ -1206,7 +1218,7 @@ pub(crate) fn draw_offsets(
     let mut layers: HashMap<u32, Vec<Ranked>> = HashMap::new();
     let mut seen: std::collections::HashSet<Entity> = std::collections::HashSet::new();
     for (e, s) in world.query::<Sorting>() {
-        if !floptle_core::is_drawn(world, e) {
+        if off(e) || !floptle_core::is_drawn(world, e) {
             continue;
         }
         let rank = project.sorting_rank(&s.layer);
@@ -1216,7 +1228,7 @@ pub(crate) fn draw_offsets(
     }
     let default_rank = project.sorting_rank(floptle_core::DEFAULT_SORTING_LAYER);
     for (e, m) in world.query::<floptle_core::Matter>() {
-        if seen.contains(&e) || !is_flat_2d(m) || !floptle_core::is_drawn(world, e) {
+        if seen.contains(&e) || !is_flat_2d(m) || off(e) || !floptle_core::is_drawn(world, e) {
             continue;
         }
         let at = floptle_core::world_transform(world, e).translation;

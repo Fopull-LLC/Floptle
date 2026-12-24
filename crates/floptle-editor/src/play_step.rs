@@ -643,6 +643,9 @@ impl Editor {
                 ed.run_frame_scripts(sdt, &dir);
                 ed.queue_script_effects();
             });
+            // Region streaming on the real clock: a held world (a loading
+            // screen) still streams in around its players.
+            self.stream_frame(dt);
             self.timed_wait("frameTicks", |ed| ed.tick_loop(sdt, aim, game_focused));
             self.timed_wait("frameLate", |ed| ed.late_pass(sdt, frame_input));
             self.timed_wait("frameSettle", |ed| ed.settle_frame(sdt));
@@ -1414,17 +1417,12 @@ impl Editor {
                 }
                 // A node a script switched off takes its colliders and its
                 // body with it, and brings them back when switched on.
-                if self.script_host.take_enabled_toggled()
-                    && let Some(sim) = self.sim.as_mut()
-                {
-                    let world = &self.world;
-                    let off = |eid| {
-                        world.entity_with::<floptle_core::transform::Transform>(eid)
-                            .is_some_and(|e| floptle_core::is_disabled(world, e))
-                    };
-                    sim.sync_parked_colliders(off);
-                    sim.sync_switched_off(off);
-                    sim.adopt_switched_on(world);
+                // …and so does a room the streaming switched this tick: it runs
+                // here, before the step, so a player teleported this tick
+                // stands on a floor that is in the sim this tick.
+                let streamed = self.stream_tick();
+                if self.script_host.take_enabled_toggled() | streamed {
+                    self.sync_switches_to_physics();
                 }
                 // `physics.ignorePair` requests from this tick's scripts.
                 if let Some(sim) = self.sim.as_mut() {

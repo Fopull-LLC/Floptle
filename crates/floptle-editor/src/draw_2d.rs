@@ -189,6 +189,18 @@ pub(crate) fn lit_2d_ranks(
     flat_camera: bool,
     reach: u64,
 ) -> HashMap<Entity, (u32, floptle_render::Casts2d)> {
+    lit_2d_ranks_where(world, project, flat_camera, reach, &|_| false)
+}
+
+/// [`lit_2d_ranks`] for the nodes `off` does not say are switched off: what
+/// the draw walks, which never visits a switched-off one.
+pub(crate) fn lit_2d_ranks_where(
+    world: &floptle_core::World,
+    project: &floptle_scene::ProjectConfigDoc,
+    flat_camera: bool,
+    reach: u64,
+    off: &dyn Fn(Entity) -> bool,
+) -> HashMap<Entity, (u32, floptle_render::Casts2d)> {
     if reach == 0 {
         return HashMap::new();
     }
@@ -198,11 +210,11 @@ pub(crate) fn lit_2d_ranks(
         // it: it is flat, so a 2D light should reach it. Leaving it out would
         // make the one node type actually called "Sprite" the one a torch does
         // not touch.
-        .filter(|(_, m)| {
+        .filter(|(e, m)| {
             matches!(
                 m,
                 Matter::Tilemap { .. } | Matter::SpriteBatch { .. } | Matter::Sprite { .. }
-            )
+            ) && !off(*e)
         })
         .filter_map(|(e, _)| {
             lit_2d_rank(world, project, e, flat_camera, reach).map(|r| (e, (r, casts_2d(world, e))))

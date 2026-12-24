@@ -1090,6 +1090,40 @@ impl RigidBody {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Disabled;
 
+/// Marks a node whose **children** are switched off, while the node itself
+/// stays on: everything under it is off exactly as if each child carried
+/// [`Disabled`], and the node keeps drawing, colliding and running its own
+/// scripts.
+///
+/// What the engine's region streaming writes on a stream region it has put
+/// away (see [`StreamRegion`]), and what `node.childrenEnabled = false` writes
+/// from a script. One component on one node switches a whole room, and it
+/// never touches a child's own `Disabled`: a script that switched one of the
+/// children off keeps its setting through any number of streaming switches.
+///
+/// A runtime flag, like [`Persistent`]: never authored in a scene file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChildrenOff;
+
+/// A node whose contents the engine streams: while no focus node (by default
+/// every node tagged `player`) is near its box, its children are switched off
+/// ([`ChildrenOff`]) and cost nothing; the node itself stays on.
+///
+/// The box is in the node's own frame (`min`..`max`, before its rotation and
+/// scale are applied, which streaming ignores: it measures the box at the
+/// node's position). Authored in the scene (`stream_region`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StreamRegion {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl Default for StreamRegion {
+    fn default() -> Self {
+        Self { min: [-8.0, -6.0, -1.0], max: [8.0, 6.0, 1.0] }
+    }
+}
+
 /// Marks a node (and everything under it) as surviving a scene swap — the
 /// DontDestroyOnLoad equivalent. A persistent node keeps its entity, its
 /// components, its physics body and its running scripts: `start` does not
@@ -2923,13 +2957,18 @@ pub fn is_hidden(world: &crate::ecs::World, e: crate::ecs::Entity) -> bool {
     false
 }
 
+/// Is this node switched off — its own [`Disabled`], an ancestor's, or an
+/// ancestor's [`ChildrenOff`]? (A node's own `ChildrenOff` leaves it on.)
 pub fn is_disabled(world: &crate::ecs::World, e: crate::ecs::Entity) -> bool {
+    if world.get::<Disabled>(e).is_some() {
+        return true;
+    }
     let mut cur = e;
     for _ in 0..64 {
-        if world.get::<Disabled>(cur).is_some() {
+        let Some(Parent(p)) = world.get::<Parent>(cur).copied() else { break };
+        if world.get::<Disabled>(p).is_some() || world.get::<ChildrenOff>(p).is_some() {
             return true;
         }
-        let Some(Parent(p)) = world.get::<Parent>(cur).copied() else { break };
         cur = p;
     }
     false
@@ -3124,7 +3163,8 @@ impl TreeCache {
         for &n in todo.iter().rev() {
             let t = world.get::<Transform>(n).copied().unwrap_or(Transform::IDENTITY);
             let hidden = matches!(world.get::<crate::Visible>(n), Some(crate::Visible(false)));
-            let disabled = world.get::<Disabled>(n).is_some();
+            // What a child of `n` sees: `n` switched off, or its children.
+            let disabled = world.get::<Disabled>(n).is_some() || world.get::<ChildrenOff>(n).is_some();
             let c = match chain {
                 Some(up) => up.then(&t, hidden, disabled),
                 None => Chain {

@@ -148,6 +148,7 @@ impl Editor {
                     TypeId::of::<floptle_core::ObjectMaterials>(),
                     TypeId::of::<floptle_core::MaterialPatch>(),
                     TypeId::of::<floptle_core::Disabled>(),
+                    TypeId::of::<floptle_core::ChildrenOff>(),
                     TypeId::of::<floptle_core::Parent>(),
                 ];
                 changes.iter().any(|c| matches!(c.kind, floptle_core::ChangeKind::Component(t) if read.contains(&t)))
@@ -239,18 +240,24 @@ impl Editor {
                 }
             }
         };
-        for (e, m) in self.world.query::<Material>() {
-            if near(e, &mut tree) {
+        // The switched-on nodes only: a streamed world's rooms far away are
+        // not visited at all.
+        let mut sw = self.switch_index.borrow_mut();
+        sw.refresh(&self.world);
+        for &e in sw.on() {
+            let m = self.world.get::<Material>(e);
+            let om = self.world.get::<floptle_core::ObjectMaterials>(e);
+            let p = self.world.get::<floptle_core::MaterialPatch>(e);
+            if (m.is_none() && om.is_none() && p.is_none()) || !near(e, &mut tree) {
+                continue;
+            }
+            if let Some(m) = m {
                 take(m, &mut wanted);
             }
-        }
-        for (e, om) in self.world.query::<floptle_core::ObjectMaterials>() {
-            if near(e, &mut tree) {
+            if let Some(om) = om {
                 om.0.values().for_each(|m| take(m, &mut wanted));
             }
-        }
-        for (e, p) in self.world.query::<floptle_core::MaterialPatch>() {
-            if near(e, &mut tree) {
+            if let Some(p) = p {
                 take(&p.mat, &mut wanted);
             }
         }

@@ -102,6 +102,38 @@ pub fn install(lua: &Lua, profile: &SharedProfile, sampler: &Rc<Sampler>) -> mlu
         })?,
     )?;
 
+    // perf.world() -> what the world holds and what a frame touched of it:
+    // nodes (and switched on), bodies (simulated, switched off, asleep),
+    // static colliders (live, parked), script instances (built, on switched-on
+    // nodes, asleep), the transforms the scripts' copy of the scene took at
+    // its last refresh, stream regions (and on). Kept by the systems as they
+    // go, so it answers with the profiler off too: a test asserts a world's
+    // size does not reach the frame with it.
+    let p = profile.clone();
+    t.set(
+        "world",
+        lua.create_function(move |lua, ()| {
+            let w = p.borrow().world_counts();
+            let out = lua.create_table()?;
+            out.set("nodes", w.nodes)?;
+            out.set("nodesOn", w.nodes_on)?;
+            out.set("mirrorCopied", w.mirror_copied)?;
+            out.set("scriptsBuilt", w.scripts_built)?;
+            out.set("scriptsOn", w.scripts_on)?;
+            out.set("scriptsAsleep", w.scripts_asleep)?;
+            out.set("bodies", w.bodies)?;
+            out.set("bodiesLive", w.bodies_live)?;
+            out.set("bodiesOff", w.bodies_off)?;
+            out.set("bodiesAsleep", w.bodies_asleep)?;
+            out.set("collidersLive", w.colliders_live)?;
+            out.set("collidersParked", w.colliders_parked)?;
+            out.set("regions", w.regions)?;
+            out.set("regionsOn", w.regions_on)?;
+            out.set("drawWalk", w.draw_walk)?;
+            Ok(out)
+        })?,
+    )?;
+
     // perf.hitchThreshold([ms]) -> the frame time a hitch starts at, after
     // setting it when given: 50 by default, 33 to catch what makes a 30 fps
     // game miss, 20 for 60.
@@ -867,14 +899,17 @@ fn require_on(
 /// then: the switch itself, whether it is on, the bucket names, and the counts
 /// (which are free to keep and obviously not a measurement when zero), and
 /// the settings a game makes before it turns collection on (`hitchThreshold`,
-/// `sampleLimit`), which read back what was set, not a measurement.
+/// `sampleLimit`), which read back what was set, not a measurement. `world`
+/// is counts too: what the world holds (nodes, bodies, colliders, script
+/// instances, stream regions), kept every frame whether or not anything is
+/// being timed.
 ///
 /// Everything else refuses, and the test below enumerates the real `perf` table
 /// against this list — so a getter added later cannot quietly default to
 /// answering zero without somebody deciding it should.
 #[cfg(test)]
 const READABLE_WHILE_OFF: &[&str] =
-    &["enable", "enabled", "buckets", "counts", "mirrorCause", "overloaded", "hitchThreshold", "fogPaths", "sampleLimit"];
+    &["enable", "enabled", "buckets", "counts", "world", "mirrorCause", "overloaded", "hitchThreshold", "fogPaths", "sampleLimit"];
 
 #[cfg(test)]
 mod tests {

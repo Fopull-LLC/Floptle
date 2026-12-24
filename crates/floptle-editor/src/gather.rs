@@ -31,7 +31,7 @@ use crate::{Editor, anim};
 #[cfg(feature = "editor-ui")]
 use crate::scene_hit;
 use crate::mesh_instances::{apply_node_tint, count_draw_batches, push_mesh_instances, resolve_mesh_particles};
-use crate::draw_2d::{primitive_draw, water_draw, lit_2d_ranks, light2d_uniform};
+use crate::draw_2d::{primitive_draw, water_draw, light2d_uniform};
 use crate::render_frame::light_cap_warning;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -1934,14 +1934,24 @@ impl Editor {
         // preview pose if the Animating tab is scrubbing, else the rig's rest pose).
         anim::resolve_attachments(&self.anim, &mut self.world, &self.mesh_registry);
 
-        let ents: Vec<(Entity, Matter)> =
-            self.world.query::<Matter>().map(|(e, m)| (e, m.clone())).collect();
+        // The switched-on nodes' only: a switched-off one (a streamed world's
+        // far rooms) is not cloned, resolved or tested. In the world's order,
+        // which ties between equal sorting keys are drawn in.
+        let ents: Vec<(Entity, Matter)> = {
+            let mut sw = self.switch_index.borrow_mut();
+            sw.refresh(&self.world);
+            self.world.query::<Matter>().filter(|(e, _)| !sw.is_off(*e)).map(|(e, m)| (e, m.clone())).collect()
+        };
+        self.script_host.profile().borrow_mut().set_world(|w| w.draw_walk = ents.len() as u32);
         // Per-node vertex-paint bases, resolved before the draw loop (which borrows
         // `raster` mutably, so it can't call &self helpers). Empty for unpainted scenes.
         // Every node's sorting-layer Z, resolved before the draw loop borrows
         // `raster` mutably. Empty for a scene that uses no sorting layers, which
         // is every scene until one opts in.
-        let sort_z = crate::sprite2d::draw_offsets(&self.world, &self.project, cam.world_position);
+        let sort_z = {
+            let sw = self.switch_index.borrow();
+            crate::sprite2d::draw_offsets_where(&self.world, &self.project, cam.world_position, &|e| sw.is_off(e))
+        };
 
         // This frame's 2D lights, built once. The pass below is handed this very
         // value, so what the gather filtered by and what the shader accumulates
@@ -1951,7 +1961,10 @@ impl Editor {
         // Which flat nodes take part in 2D lighting, and at which sorting rank —
         // resolved here for the same reason `sort_z` is: the draw loop below
         // borrows `raster` mutably and cannot call an `&self` helper.
-        let lit2d = lit_2d_ranks(&self.world, &self.project, flat_camera, reach_2d);
+        let lit2d = {
+            let sw = self.switch_index.borrow();
+            crate::draw_2d::lit_2d_ranks_where(&self.world, &self.project, flat_camera, reach_2d, &|e| sw.is_off(e))
+        };
         let paint_bases: std::collections::HashMap<Entity, Vec<u32>> = self
             .world
             .query::<floptle_core::VertexPaint>()

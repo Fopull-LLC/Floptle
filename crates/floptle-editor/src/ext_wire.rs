@@ -1018,6 +1018,7 @@ fn known_doc_fields() -> &'static [&'static str] {
             camera_2d,
             camera_room,
             joint,
+            stream_region,
         } = d;
         let _ = (
             name, transform, matter, scripts, material, object_materials, tint, tint_rim,
@@ -1027,7 +1028,7 @@ fn known_doc_fields() -> &'static [&'static str] {
             attachment, net, ui_layer, ui, audio, layer, tags, sorting, sort_mode, parallax, lit_2d,
             light_layers,
             shadow_2d, mask, light_inner, light_falloff, light_shadows, light_sun, light_shadow_strength,
-            light_height, light_follow_sun, camera_2d, camera_room, joint,
+            light_height, light_follow_sun, camera_2d, camera_room, joint, stream_region,
         );
     }
     &[
@@ -1087,6 +1088,7 @@ fn known_doc_fields() -> &'static [&'static str] {
         "light_follow_sun",
         "camera_2d",
         "camera_room",
+        "stream_region",
         "joint",
         // `id`, `parent_id`, `parent` and `attachment` are the scene file's
         // linkage between nodes. A package addresses a node by the id `scene.*`
