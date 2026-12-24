@@ -3413,6 +3413,15 @@ impl Sim {
         }
         for l in &self.map {
             if l.entity.index() == eid {
+                // A sleeping body handed a velocity too slow to keep it awake
+                // (a script stopping it before it dozes, `node.vel = vec3(0,
+                // 0, 0)`) stays asleep: waking it for nothing put it back in
+                // the solver until it settled again, every time.
+                let still = vel.length_squared() <= crate::world::SLEEP_LINEAR_SPEED * crate::world::SLEEP_LINEAR_SPEED;
+                if self.world.bodies[l.body].asleep && still {
+                    self.world.bodies[l.body].vel = Vec3::ZERO;
+                    return;
+                }
                 self.world.bodies[l.body].vel = vel;
                 // A script that just handed a sleeping body a velocity means
                 // it, and the next step must actually integrate it rather
@@ -4214,6 +4223,26 @@ mod runtime_body_tests {
             (rendered - server.pos).length() > 1.0,
             "render anchor must have LEFT the restored server pose"
         );
+    }
+
+    /// **Stopping a sleeping body does not wake it; moving it does.** A
+    /// script that zeroes a body's velocity as it puts it to sleep (a dozing
+    /// enemy) must leave it asleep; a real velocity still wakes it.
+    #[test]
+    fn a_still_velocity_write_leaves_a_sleeping_body_asleep() {
+        let (ecs, ents) = world_with_bodies(1);
+        let e = ents[0];
+        let mut sim =
+            Sim::build(&ecs, &[], GravityField::uniform(Vec3::new(0.0, -10.0, 0.0)), DVec3::ZERO);
+        let bi = sim.map.iter().find(|l| l.entity == e).map(|l| l.body).expect("body mapped");
+        sim.world.bodies[bi].asleep = true;
+        sim.set_body_velocity(e.index(), Vec3::ZERO);
+        assert!(sim.world.bodies[bi].asleep, "a zero velocity woke a sleeping body");
+        sim.set_body_velocity(e.index(), Vec3::new(0.01, 0.0, 0.0));
+        assert!(sim.world.bodies[bi].asleep, "a velocity under the sleep threshold woke it");
+        sim.set_body_velocity(e.index(), Vec3::new(2.0, 0.0, 0.0));
+        assert!(!sim.world.bodies[bi].asleep, "a real velocity must wake it");
+        assert_eq!(sim.world.bodies[bi].vel, Vec3::new(2.0, 0.0, 0.0));
     }
 
     /// the rollback checkpoint (`rollback.rs`'s `SavedTick`)

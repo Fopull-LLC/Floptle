@@ -396,6 +396,15 @@ one, and two settings in **Project Settings → Game** decide what happens:
   ticks so far plus one more fit inside it (the first always runs), and drops the
   time that does not fit.
 
+  Since 0.122.0-rc6 the budget is never less than **the part of the last frame
+  that was not ticks**: the GPU, the display, the frame cap, the rendering.
+  A frame that took 40 ms because the GPU is slow, while its ticks took 8 ms,
+  owes two or three ticks, and it runs them, so a game held to 20 or 30 frames
+  a second by its GPU still plays in real time. Before, a 12 ms budget ran one
+  tick there and the whole game played at a third to two thirds of its speed.
+  The budget still bounds the spiral it exists for: a frame made long by its
+  own ticks does not raise it (capped at 250 ms).
+
 What a budget costs: while the ticks are expensive the game runs **slower than
 real time**, the way slow motion does, and the dropped time is not made up
 afterwards. Physics and `fixedUpdate` see fewer ticks per second of wall time.

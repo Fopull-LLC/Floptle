@@ -372,8 +372,16 @@ pub fn shape_overlap(
             out.push(ShapeHit { eid: m.eid(), point: (g.at - n * g.raw).into(), normal: n.into(), distance: -g.d });
         }
     };
+    // A collider whose box is farther from the centre than the shape reaches
+    // is not touched: skipped before it is asked a distance.
+    let reach_box = if reach.is_finite() { Some(reach.max(0.0)) } else { None };
     for c in colliders {
         if (mask >> c.layer) & 1 == 0 || (c.sensor && !sensors) || c.eid.is_some_and(|e| exclude.contains(&e)) {
+            continue;
+        }
+        if let Some(r) = reach_box
+            && !c.may_reach(centre, centre, r)
+        {
             continue;
         }
         test(Met::Collider(c));

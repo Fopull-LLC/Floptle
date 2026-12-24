@@ -245,6 +245,38 @@ impl FrameRecord {
     }
 }
 
+/// The machine the game is drawn on, as the driver found it: what
+/// `perf.device()` reports, so a player's own machine can say what it is
+/// (the adapter, the API it is driven through, the swapchain) in a report
+/// they send back. Strings rather than wgpu types: this crate does not know
+/// the renderer. Empty fields are unknown; a headless run has no adapter.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeviceInfo {
+    /// The GPU's name as the driver gives it.
+    pub adapter: String,
+    /// `vulkan`, `dx12`, `metal`, `gl`, `webgpu`, or `none` headless.
+    pub backend: &'static str,
+    /// `discrete`, `integrated`, `virtual`, `cpu` (a software renderer) or
+    /// `other`.
+    pub device_type: &'static str,
+    /// The driver's name and its own version string.
+    pub driver: String,
+    pub driver_info: String,
+    /// PCI vendor and device ids (0 when the backend does not say).
+    pub vendor: u32,
+    pub device: u32,
+    /// The swapchain's colour format and how many frames may be queued
+    /// ahead of the display.
+    pub surface_format: String,
+    pub frame_latency: u32,
+    /// Whether the GPU can time its own passes (`perf.gpu`).
+    pub timestamps: bool,
+    /// Every adapter the primary APIs offered, as `name (backend, type)`:
+    /// a laptop drawing on its integrated GPU while a discrete one sits idle
+    /// shows here.
+    pub adapters: Vec<String>,
+}
+
 /// How the frame is shown, as the driver set it up: what
 /// [`FrameProfile::pacing`] reports beside its verdict.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -701,6 +733,8 @@ pub struct FrameProfile {
     /// When the driver began this frame ([`Self::begin_frame`]): the time
     /// before it, back to the last frame's end, was spent outside the frame.
     began: Option<crate::time::Instant>,
+    /// The machine, as the driver found it ([`Self::set_device`]).
+    device: DeviceInfo,
     /// How frames are shown, as the driver last said, and the last verdict.
     pacing_setup: PacingSetup,
     pacing_last: Pacing,
@@ -908,6 +942,16 @@ impl FrameProfile {
     /// [`Self::pacing`] and by each frame's verdict.
     pub fn set_pacing_setup(&mut self, setup: PacingSetup) {
         self.pacing_setup = setup;
+    }
+
+    /// Say what the game is drawn on ([`DeviceInfo`]).
+    pub fn set_device(&mut self, device: DeviceInfo) {
+        self.device = device;
+    }
+
+    /// What the game is drawn on, as the driver last said.
+    pub fn device(&self) -> &DeviceInfo {
+        &self.device
     }
 
     /// The last frame's pacing and the recent share of frames something other

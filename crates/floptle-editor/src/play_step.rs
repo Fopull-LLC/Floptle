@@ -44,7 +44,22 @@ impl Editor {
         if self.gpu_timing_headless || !(perf_on || self.wants_gpu_for_resolution()) {
             return false;
         }
-        let Some(t) = self.gpu_timer.as_mut() else { return false };
+        let Some(t) = self.gpu_timer.as_mut() else {
+            // A GPU that cannot time its passes (no timestamp queries, which
+            // some integrated GPUs and drivers lack) still gets dynamic
+            // resolution: from how long frames take and how much of that was
+            // spent waiting for the GPU. Without it the scale never moved.
+            if self.wants_gpu_for_resolution()
+                && let Some(ms) = crate::frame_pace::estimated_gpu_ms(
+                    self.frame_ms,
+                    self.present_wait_ms + self.present_block_ms,
+                    self.frame_period_ms(),
+                )
+            {
+                self.feed_dynamic_resolution(ms);
+            }
+            return false;
+        };
         t.poll();
         let landed: Vec<(String, f32)> = t.spans().iter().map(|s| (s.label.clone(), s.ms)).collect();
         let total = (!landed.is_empty()).then(|| t.total_ms());
@@ -110,7 +125,21 @@ impl Editor {
     /// a frame's end, the first frame answered `none` with a refresh of 0.
     /// A few field copies; done whether or not anyone is profiling.
     pub(crate) fn publish_pacing_setup(&self) {
-        self.script_host.profile().borrow_mut().set_pacing_setup(self.pacing_setup());
+        let mut p = self.script_host.profile().borrow_mut();
+        p.set_pacing_setup(self.pacing_setup());
+        // What the game is drawn on, for `perf.device()`: once, the first
+        // time there is a GPU to ask (it does not change while it runs).
+        if p.device().backend.is_empty()
+            && let Some(g) = self.gpu.as_ref()
+        {
+            let mut d = g.device_info();
+            if self.window.is_none() {
+                // An offscreen GPU (`floptle shot`) has no swapchain.
+                d.surface_format.clear();
+                d.frame_latency = 0;
+            }
+            p.set_device(d);
+        }
     }
 
     /// Run `f` and name its wall time, net of any bucket recorded inside it,
@@ -1123,8 +1152,15 @@ impl Editor {
             let slow_motion = self.tick_load.overloaded()
                 && self.overload_policy() == floptle_core::OverloadPolicy::SlowMotion;
             // The project's catch-up budget: a frame stops running ticks once
-            // another would take it past the budget, and drops the rest.
-            let budget = self.tick_budget_ms();
+            // another would take it past the budget, and drops the rest. A
+            // frame that was long for another reason (the GPU, the display)
+            // may spend as long on its ticks as the rest of it took, so a
+            // machine that draws slowly still plays in real time.
+            let budget = floptle_core::frame_tick_budget(
+                self.tick_budget_ms(),
+                sdt,
+                self.tick_load.last_spent_ms(),
+            );
             let ticks_began = floptle_core::time::Instant::now();
             let mut ticks_run = 0u32;
             let mut ticks_dropped = 0u32;

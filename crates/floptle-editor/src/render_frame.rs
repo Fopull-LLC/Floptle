@@ -1445,7 +1445,15 @@ impl Editor {
                 dump_presented_frame(gpu, &frame.surface.texture, self.frame_no, "frame");
                 let present_t = floptle_core::profile::Span::new();
                 frame.present();
-                self.script_host.profile().borrow_mut().record(floptle_core::profile::Bucket::Present, present_t.ms());
+                let present_ms = present_t.ms();
+                self.script_host.profile().borrow_mut().record(floptle_core::profile::Bucket::Present, present_ms);
+                // Some drivers block in present rather than acquire while the
+                // GPU is behind: dynamic resolution's estimate counts both.
+                self.present_block_ms = if self.present_block_ms > 0.0 {
+                    self.present_block_ms * 0.9 + present_ms * 0.1
+                } else {
+                    present_ms
+                };
             }
             None => {
                 let size = window.inner_size();

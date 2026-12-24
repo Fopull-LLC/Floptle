@@ -217,6 +217,42 @@ pub fn install(lua: &Lua, profile: &SharedProfile, sampler: &Rc<Sampler>) -> mlu
         })?,
     )?;
 
+    // perf.device() -> what the game is drawn on, and the machine around it:
+    // readable while collection is off, because it is a fact about the
+    // machine, not a measurement. What a player's performance report starts
+    // with: "the integrated GPU, through GL" answers more than any timing.
+    let p = profile.clone();
+    t.set(
+        "device",
+        lua.create_function(move |lua, ()| {
+            let prof = p.borrow();
+            let d = prof.device();
+            let out = lua.create_table()?;
+            out.set("adapter", d.adapter.as_str())?;
+            out.set("backend", if d.backend.is_empty() { "none" } else { d.backend })?;
+            out.set("deviceType", if d.device_type.is_empty() { "none" } else { d.device_type })?;
+            out.set("driver", d.driver.as_str())?;
+            out.set("driverInfo", d.driver_info.as_str())?;
+            out.set("vendor", d.vendor)?;
+            out.set("device", d.device)?;
+            out.set("surfaceFormat", d.surface_format.as_str())?;
+            out.set("frameLatency", d.frame_latency)?;
+            out.set("timestamps", d.timestamps)?;
+            let list = lua.create_table_with_capacity(d.adapters.len(), 0)?;
+            for (i, a) in d.adapters.iter().enumerate() {
+                list.set(i + 1, a.as_str())?;
+            }
+            out.set("adapters", list)?;
+            let pc = prof.pacing();
+            out.set("presentMode", if pc.setup.present_mode.is_empty() { "none" } else { pc.setup.present_mode })?;
+            out.set("refreshHz", pc.setup.refresh_hz)?;
+            out.set("os", std::env::consts::OS)?;
+            out.set("arch", std::env::consts::ARCH)?;
+            out.set("cpuThreads", std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))?;
+            Ok(out)
+        })?,
+    )?;
+
     // perf.enabled() -> bool
     let p = profile.clone();
     t.set("enabled", lua.create_function(move |_, ()| Ok(p.borrow().enabled()))?)?;

@@ -4266,6 +4266,9 @@ struct Editor {
     /// path pacing the engine, not an engine that is slow — and with only an fps
     /// number to go on there is no way to tell those apart.
     present_wait_ms: f32,
+    /// Smoothed time blocked in `present`, the same way: where a driver
+    /// waits for the GPU there instead (dynamic resolution's estimate).
+    present_block_ms: f32,
     /// Is the ⏱ frame-cost panel open? Opening it starts collecting and closing
     /// it stops, so the profiler costs nothing when nobody is looking.
     show_perf_panel: bool,
