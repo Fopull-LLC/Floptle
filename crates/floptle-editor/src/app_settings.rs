@@ -335,7 +335,7 @@ impl crate::Editor {
         if self.window.is_none() {
             return;
         }
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = floptle_vfs::create_dir_all(&dir);
         #[cfg(target_os = "windows")]
         let cmd = "explorer";
         #[cfg(target_os = "macos")]
