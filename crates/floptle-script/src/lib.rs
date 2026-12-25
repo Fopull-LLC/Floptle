@@ -3199,6 +3199,10 @@ pub fn option_keys(call: &str) -> Option<&'static [&'static str]> {
 /// 2 middle, 3 and 4 the side buttons), the pointer moved to a point in the
 /// pixels `input.mouse()` reports, the wheel turned, or text typed.
 ///
+/// `Touch(id, at, down)` is a finger: down at `at` (or moved there, if that
+/// finger is already down), or lifted with `down` false — where it was, or at
+/// `at` when given.
+///
 /// `Source` is a named action's binding, pressed as itself: `{ action =
 /// "Fire" }` resolves to the keyboard or mouse source the project bound, so a
 /// key that two script names share (left and right Shift are both `"shift"`)
@@ -3211,6 +3215,7 @@ pub enum SimulatedInput {
     Mouse(f32, f32),
     Scroll(f32),
     Text(String),
+    Touch(u64, Option<(f32, f32)>, bool),
 }
 
 /// One queued two-way `params.X = ...` write: a number or a string.

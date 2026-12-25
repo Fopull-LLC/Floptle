@@ -135,6 +135,22 @@ impl Editor {
                     self.input_typed.push_str(&t);
                     self.tick_typed.push_str(&t);
                 }
+                // A finger, through the window's own touch handler: listed in
+                // `input.touches()`, and working the game's UI when it lands
+                // on a button, exactly as a real one does.
+                floptle_script::SimulatedInput::Touch(id, at, down) => {
+                    use crate::touch::Phase;
+                    let held = self.touches.position(id);
+                    let Some((x, y)) = at.or(held) else { continue };
+                    let phase = match (down, held.is_some()) {
+                        (true, false) => Phase::Began,
+                        (true, true) => Phase::Moved,
+                        (false, true) => Phase::Ended,
+                        // Lifting a finger that is not down: nothing to lift.
+                        (false, false) => continue,
+                    };
+                    self.note_touch(id, phase, x, y, None);
+                }
             }
         }
     }

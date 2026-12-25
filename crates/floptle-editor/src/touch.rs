@@ -103,6 +103,11 @@ impl Touches {
         self.fingers.get(&id).is_none_or(|f| f.lifted.is_some())
     }
 
+    /// Where a finger that is down (and not lifted) is, if it is.
+    pub(crate) fn position(&self, id: u64) -> Option<(f32, f32)> {
+        self.fingers.get(&id).filter(|f| f.lifted.is_none()).map(|f| (f.x, f.y))
+    }
+
     /// Mark a finger as the one working the UI.
     pub(crate) fn set_ui(&mut self, id: u64) {
         if let Some(f) = self.fingers.get_mut(&id) {
@@ -255,6 +260,38 @@ mod tests {
         assert!(t.any(), "the frame it lifts still counts: its last move came with the lift");
         t.end_frame();
         assert!(!t.any(), "and the frame after, the mouse is the mouse again");
+    }
+
+    /// **`input.simulate{ touch = id, at = {x, y} }` is a finger.** A test can
+    /// put one down, drag it and lift it, and every script reads it in
+    /// `input.touches()` exactly as it reads a real one: began, moved, ended
+    /// once, at the points given, and the screen counts as a touch screen.
+    #[test]
+    fn a_simulated_finger_goes_down_moves_and_lifts_as_a_real_one_does() {
+        use floptle_script::SimulatedInput as Sim;
+        let mut ed = crate::Editor::default();
+        let step = |ed: &mut crate::Editor, ev: Sim| {
+            ed.script_host.simulate_input(ev);
+            ed.apply_simulated_input();
+            let s = ed.touches.snapshot();
+            ed.touches.end_frame();
+            s
+        };
+        let s = step(&mut ed, Sim::Touch(4, Some((100.0, 200.0)), true));
+        assert_eq!((s.len(), s[0].id, s[0].phase, s[0].began), (1, 4, "began", true));
+        assert_eq!((s[0].x, s[0].y), (100.0, 200.0));
+        assert!(ed.touch_device, "a simulated finger makes this a touch screen, as app.isTouch() reports");
+        let s = step(&mut ed, Sim::Touch(4, Some((130.0, 190.0)), true));
+        assert_eq!((s[0].phase, s[0].dx, s[0].dy, s[0].began), ("moved", 30.0, -10.0, false));
+        let s = step(&mut ed, Sim::Touch(4, None, false));
+        assert_eq!((s[0].phase, s[0].x, s[0].y), ("ended", 130.0, 190.0), "lifted where it was");
+        assert!(step(&mut ed, Sim::Touch(9, None, false)).is_empty(), "lifting a finger that is not down lifts nothing");
+        // Two fingers at once, the second lifted at a point of its own.
+        ed.script_host.simulate_input(Sim::Touch(1, Some((10.0, 10.0)), true));
+        let s = step(&mut ed, Sim::Touch(2, Some((50.0, 10.0)), true));
+        assert_eq!(s.len(), 2, "two simulated fingers are two fingers");
+        let s = step(&mut ed, Sim::Touch(2, Some((60.0, 12.0)), false));
+        assert_eq!((s[0].phase, s[1].phase, s[1].x), ("held", "ended", 60.0));
     }
 
     #[test]

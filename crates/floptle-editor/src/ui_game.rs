@@ -3857,6 +3857,40 @@ mod tests {
         assert_eq!(typed.as_deref(), Some("hello"), "the simulated text did not reach the focused field");
     }
 
+    /// **A simulated tap clicks the game's UI, as a real finger's does.**
+    /// `input.simulate{ touch = 1, at = … }` takes the window's touch path, so
+    /// a probe can tap a menu button on a phone layout without a mouse.
+    #[test]
+    fn a_simulated_tap_clicks_a_button() {
+        use floptle_script::SimulatedInput as Sim;
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        ed.player_mode = true;
+        ed.playing = true;
+        let layer = ed.world.spawn();
+        ed.world.insert(layer, Transform::IDENTITY);
+        ed.world.insert(layer, UiLayer::default());
+        let b = ed.world.spawn();
+        ed.world.insert(b, Transform::IDENTITY);
+        ed.world.insert(b, Parent(layer));
+        ed.world.insert(b, ElementSpec { button: true, size: [Size::Pct(0.5), Size::Pct(1.0)], ..Default::default() });
+        let (w, h) = ed.game_surface_px().expect("a player has a surface").1.into();
+        let frame = |ed: &mut crate::Editor, ev: Sim| {
+            ed.script_host.simulate_input(ev);
+            ed.apply_simulated_input();
+            ed.ui_interact();
+            let ev = std::mem::take(&mut ed.ui_events);
+            ed.touches.end_frame();
+            ev
+        };
+        let ev = frame(&mut ed, Sim::Touch(1, Some((w * 0.25, h * 0.5)), true));
+        assert!(ev.contains(&(b.index(), "pressed")), "the simulated finger missed the button: {ev:?}");
+        let ev = frame(&mut ed, Sim::Touch(1, None, false));
+        assert!(ev.contains(&(b.index(), "clicked")), "lifting it did not click: {ev:?}");
+        let ev = frame(&mut ed, Sim::Touch(2, Some((w * 0.75, h * 0.5)), true));
+        assert!(!ev.iter().any(|(_, e)| *e == "pressed"), "a simulated finger off the UI pressed something: {ev:?}");
+        assert_eq!(ed.touches.ui_finger, None, "a finger off the UI is the game's");
+    }
+
     /// **A finger scrolls a list full of buttons.** Put a finger on a row's
     /// button and drag up: the list follows, and the button is let go without
     /// a click. A tap still clicks, and a slider in the list still slides

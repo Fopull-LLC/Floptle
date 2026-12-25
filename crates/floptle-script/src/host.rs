@@ -385,7 +385,7 @@ fn install_console(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>, dropped_lines:
 }
 
 /// The option keys `input.simulate` takes.
-pub(crate) const SIMULATE_KEYS: &[&str] = &["key", "button", "action", "down", "mouse", "scroll", "text"];
+pub(crate) const SIMULATE_KEYS: &[&str] = &["key", "button", "action", "down", "mouse", "scroll", "text", "touch", "at"];
 
 /// The binding `input.simulate{ action = name }` presses: the first one a
 /// keyboard and mouse can reach (its source and every modifier a key or a
@@ -726,7 +726,7 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
         crate::input_api::install(lua, &t, &input_sys, &input_domain);
         // input.simulate{ key = "w", down = true } / { button = 0, down = … } /
         // { action = "Fire", down = … } / { mouse = {x, y} } / { scroll = n } /
-        // { text = "…" } — a testing aid: queues the input for the driver,
+        // { text = "…" } / { touch = id, at = {x, y}, down = … } — a testing aid: queues the input for the driver,
         // which feeds it through the same path a real keyboard and mouse
         // take, from the next frame on. Every script sees it, through
         // `input.key`, `input.pressed`, `input.action`, `input.mouse`,
@@ -804,9 +804,50 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
                         evs.extend(mods);
                     }
                 }
+                // A finger: `{ touch = id, at = {x, y} }` puts it down there,
+                // or moves it there if it is already down; `down = false`
+                // lifts it (where it is, or at `at`). It goes through the
+                // window's own touch path, so `input.touches()` lists it and
+                // a finger landing on a game-UI button works the button.
+                match opts.get::<Value>("touch")? {
+                    Value::Nil => {
+                        if !matches!(opts.get::<Value>("at")?, Value::Nil) {
+                            return Err(mlua::Error::runtime(format!("{CALL}: `at` is where a `touch` goes — name the finger with touch = id")));
+                        }
+                    }
+                    v => {
+                        let id = match v {
+                            Value::Integer(i) if i >= 0 => i as u64,
+                            Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => n as u64,
+                            _ => {
+                                return Err(mlua::Error::runtime(format!(
+                                    "{CALL}: `touch` is a finger's id, a whole number from 0 (the id input.touches() reports for it)"
+                                )));
+                            }
+                        };
+                        let at = match opts.get::<Value>("at")? {
+                            Value::Nil => None,
+                            v => {
+                                let listed = match &v {
+                                    Value::Table(t) => t.get::<Option<f64>>(1)?.zip(t.get::<Option<f64>>(2)?),
+                                    _ => None,
+                                };
+                                Some(listed.or_else(|| crate::math_api::vec3_of(&v).map(|p| (p.x, p.y))).map(|(x, y)| (x as f32, y as f32)).ok_or_else(|| {
+                                    mlua::Error::runtime(format!("{CALL}: `at` is a point, {{x, y}} or vec2(x, y), in the pixels input.mouse() reports"))
+                                })?)
+                            }
+                        };
+                        if down && at.is_none() {
+                            return Err(mlua::Error::runtime(format!(
+                                "{CALL}: a finger going down or moving needs `at = {{x, y}}`, where on the screen"
+                            )));
+                        }
+                        evs.push(crate::SimulatedInput::Touch(id, at, down));
+                    }
+                }
                 if evs.is_empty() {
                     return Err(mlua::Error::runtime(format!(
-                        "{CALL}{{ key = \"w\" }}, {{ button = 0 }}, {{ action = \"Fire\" }}, {{ mouse = {{x, y}} }}, {{ scroll = n }} or {{ text = \"...\" }}: say what to simulate"
+                        "{CALL}{{ key = \"w\" }}, {{ button = 0 }}, {{ action = \"Fire\" }}, {{ mouse = {{x, y}} }}, {{ scroll = n }}, {{ text = \"...\" }} or {{ touch = 1, at = {{x, y}} }}: say what to simulate"
                     )));
                 }
                 q.borrow_mut().extend(evs);
@@ -11457,6 +11498,34 @@ mod host_tests {
             host.lua.load("local c = perf.counts() return c.sweeps, c.sweepMs, c.rays").eval().unwrap();
         assert_eq!((sweeps, rays), (5, 1), "three spherecasts, a capsulecast and a boxcast are five sweeps");
         assert!(ms >= 0.0 && ms.is_finite(), "sweepMs reads {ms}");
+    }
+
+    /// `input.simulate{ touch = id, at = {x, y} }` queues a finger for the
+    /// driver: down at a point, or lifted where it is; a finger going down
+    /// with nowhere to go, or an `at` with no finger, is refused by name.
+    #[test]
+    fn a_simulated_touch_is_queued_and_a_malformed_one_refused() {
+        use crate::SimulatedInput as Sim;
+        let host = ScriptHost::new();
+        host.lua
+            .load("input.simulate{ touch = 3, at = {10, 20} } input.simulate{ touch = 3, at = vec2(12, 21) } input.simulate{ touch = 3, down = false }")
+            .exec()
+            .unwrap();
+        assert_eq!(
+            host.take_simulated_input(),
+            vec![Sim::Touch(3, Some((10.0, 20.0)), true), Sim::Touch(3, Some((12.0, 21.0)), true), Sim::Touch(3, None, false)]
+        );
+        for (bad, says) in [
+            ("input.simulate{ touch = 1 }", "needs `at"),
+            ("input.simulate{ touch = -1, at = {0, 0} }", "whole number"),
+            ("input.simulate{ touch = 1.5, at = {0, 0} }", "whole number"),
+            ("input.simulate{ at = {0, 0} }", "name the finger"),
+            ("input.simulate{ touch = 1, at = \"here\" }", "is a point"),
+        ] {
+            let e = host.lua.load(bad).exec().expect_err(bad).to_string();
+            assert!(e.contains(says), "{bad}: {e}");
+        }
+        assert!(host.take_simulated_input().is_empty(), "a refused call queues nothing");
     }
 
     /// The SDF field's slots read as one table each: what holds a slot, the
