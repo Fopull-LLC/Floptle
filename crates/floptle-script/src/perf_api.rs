@@ -902,14 +902,15 @@ fn require_on(
 /// `sampleLimit`), which read back what was set, not a measurement. `world`
 /// is counts too: what the world holds (nodes, bodies, colliders, script
 /// instances, stream regions), kept every frame whether or not anything is
-/// being timed.
+/// being timed. `device` is a fact about the machine (the GPU, its API), not a
+/// measurement.
 ///
 /// Everything else refuses, and the test below enumerates the real `perf` table
 /// against this list — so a getter added later cannot quietly default to
 /// answering zero without somebody deciding it should.
 #[cfg(test)]
 const READABLE_WHILE_OFF: &[&str] =
-    &["enable", "enabled", "buckets", "counts", "world", "mirrorCause", "overloaded", "hitchThreshold", "fogPaths", "sampleLimit"];
+    &["enable", "enabled", "buckets", "counts", "world", "device", "mirrorCause", "overloaded", "hitchThreshold", "fogPaths", "sampleLimit"];
 
 #[cfg(test)]
 mod tests {
