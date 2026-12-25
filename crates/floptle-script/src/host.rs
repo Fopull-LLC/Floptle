@@ -3979,6 +3979,7 @@ impl ScriptHost {
             enabled_toggled: std::cell::Cell::new(false),
             switches: RefCell::new(floptle_core::SwitchIndex::new()),
             mirror_switch_rev: std::cell::Cell::new(0),
+            off_moved: RefCell::new(Vec::new()),
             work_cache: RefCell::new(crate::WorkCache::default()),
             sweep_cursor: None,
             persistent_changes: shared.persistent_changes.clone(),
@@ -5689,6 +5690,15 @@ impl ScriptHost {
     /// The region streaming's link with the scripts (`stream.*`).
     pub fn stream_link(&self) -> &crate::SharedStream {
         &self.stream
+    }
+
+    /// Name switched-off nodes something outside the scripts moved (the
+    /// physics writes a switched-off body's pose back, so one on a moving
+    /// planet rides it): the scripts' copy of the scene, which skips
+    /// switched-off nodes, takes their transforms on its next pass. A few
+    /// entities a frame at most; what is never built is never named.
+    pub fn note_moved_while_off(&self, ents: impl IntoIterator<Item = floptle_core::Entity>) {
+        self.off_moved.borrow_mut().extend(ents);
     }
 
     pub fn take_enabled_toggled(&self) -> bool {
@@ -8886,14 +8896,17 @@ impl ScriptHost {
         };
         let refreshed = std::mem::take(&mut s.refreshed_now);
         let Some(cause) = cause else {
-            // Where things are: the switched-on nodes' transforms only. A
-            // switched-off node cannot move (its body is out of the sim and
-            // its scripts do not run, and a script that moves one writes the
-            // copy itself), so its copy stays as it was; every transform is
-            // copied again on a pass after something was switched.
+            // Where things are: the switched-on nodes' transforms, and the
+            // switched-off ones the physics said it moved (a switched-off body
+            // on a moving planet rides the planet, `note_moved_while_off`).
+            // Any other switched-off node cannot move (its scripts do not run,
+            // and a script that moves one writes the copy itself), so its copy
+            // stays as it was. Every transform is copied again on a pass after
+            // something was switched.
             let mut sw = self.switches.borrow_mut();
             sw.refresh(world);
             let mut copied = 0u32;
+            let off_moved = std::mem::take(&mut *self.off_moved.borrow_mut());
             if self.mirror_switch_rev.get() != sw.revision() {
                 self.mirror_switch_rev.set(sw.revision());
                 for (e, tr) in world.query::<Transform>() {
@@ -8907,6 +8920,14 @@ impl ScriptHost {
                         copied += 1;
                     }
                 }
+                for e in off_moved {
+                    if sw.is_off(e)
+                        && let Some(tr) = world.get::<Transform>(e)
+                    {
+                        s.transforms.insert(e.index(), *tr);
+                        copied += 1;
+                    }
+                }
             }
             drop(sw);
             self.profile.borrow_mut().set_mirror_copied(copied);
@@ -8914,6 +8935,8 @@ impl ScriptHost {
             self.profile.borrow_mut().record_mirror(None, refreshed);
             return;
         };
+        // A full rebuild copies every transform below.
+        self.off_moved.borrow_mut().clear();
         #[cfg(test)]
         FULL_SYNCS.with(|c| c.set(c.get() + 1));
         self.profile.borrow_mut().record_mirror(Some(cause), 0);

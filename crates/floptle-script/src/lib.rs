@@ -1034,6 +1034,10 @@ pub struct ScriptHost {
     switches: RefCell<floptle_core::SwitchIndex>,
     /// The switch index's revision the mirror last copied every transform at.
     mirror_switch_rev: std::cell::Cell<u64>,
+    /// Switched-off nodes the physics moved since the last pass
+    /// ([`ScriptHost::note_moved_while_off`]): the scripts' copy takes their
+    /// transforms too, though it skips every other switched-off node.
+    off_moved: RefCell<Vec<floptle_core::Entity>>,
     /// The switched-on scripted nodes, in scene order, and the switched-off
     /// ones, kept until a switch moves or a node gains or loses its scripts.
     work_cache: RefCell<WorkCache>,

@@ -2609,6 +2609,16 @@ impl Sim {
         self.writeback_dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
     }
 
+    /// The nodes of switched-off bodies whose pose the writeback still writes
+    /// (it carries them with their planet): built bodies only, so a region
+    /// never switched on names none.
+    pub fn switched_off_written(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.map.iter().filter_map(|link| {
+            let b = &self.world.bodies[link.body];
+            (b.off && b.active && !b.kinematic).then_some(link.entity)
+        })
+    }
+
     /// Write interpolated body transforms to the ECS: `alpha` in `[0,1)` is how far
     /// render time has progressed into the current gameplay tick, so each body renders
     /// `lerp(tick_start, tick_end, alpha)`. Pair with [`Self::step_tick`]; frames where

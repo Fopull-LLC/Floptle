@@ -1523,6 +1523,7 @@ impl Editor {
                 // What eases between frames eases over the frame's length.
                 sim.set_writeback_dt(sdt);
                 sim.writeback_interpolated(&mut self.world, self.game_tick.alpha());
+                self.script_host.note_moved_while_off(sim.switched_off_written());
             }
             // Prediction corrections render as a decaying nudge, not a snap:
             // the rendered transform carries the (shrinking) error offset.

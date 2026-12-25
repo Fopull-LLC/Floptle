@@ -970,6 +970,14 @@ impl Gpu {
         self.frame_format
     }
 
+    /// Whether pipelines may be compiled on several threads at once
+    /// ([`crate::par`]): not on OpenGL, where wgpu holds one context behind a
+    /// lock and compiles from several threads only queue for it, long enough
+    /// on a software GL for wgpu to abort.
+    pub fn compiles_side_by_side(&self) -> bool {
+        self.adapter.get_info().backend != wgpu::Backend::Gl
+    }
+
     /// The format every SCENE-space pass renders into, which is **not** the
     /// surface format.
     ///

@@ -1650,7 +1650,7 @@ pub fn array_source(code: Option<(&str, &str)>) -> String {
 /// Build the array family from `source` over the given group(0), array
 /// group(1) and group(2) layouts. A free function, so a worker can run it.
 fn build_array_passes(
-    target: (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>),
+    target: (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
     source: &str,
     (globals, arrays, field): (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
 ) -> ArrayPasses {
@@ -2731,12 +2731,12 @@ impl Raster {
         // shade, blend and silhouette from the same posed vertices — a prepass
         // that used the bind pose would depth-reject the pose that shades.
         let build = |vs_entry: &'static str, tag: &str| {
-            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref()), module, globals_layout, tex_layout, field_layout, vs_entry, tag)
+            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag)
         };
         let (
             (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline),
             (skin_pipeline, skin_transparent_pipeline, skin_mask_pipeline, skin_prepass_pipeline, skin_primed_pipeline),
-        ) = crate::par::join2(|| build("vs", ""), || build("vs_skin", "-skin"));
+        ) = crate::par::join2(gpu.compiles_side_by_side(), || build("vs", ""), || build("vs_skin", "-skin"));
         CorePipelines {
             pipeline,
             transparent_pipeline,
@@ -2764,7 +2764,7 @@ impl Raster {
         } else {
             let code = self.custom_field.as_ref().map(|(f, s)| (f.as_str(), s.as_str()));
             let made = build_array_passes(
-                (&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref()),
+                (&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()),
                 &array_source(code),
                 (&self.globals_layout, &self.pools.layout, &self.field_layout),
             );
@@ -2792,11 +2792,11 @@ impl Raster {
         }
         let code = self.custom_field.as_ref().map(|(f, s)| (f.as_str(), s.as_str()));
         let source = array_source(code);
-        let (device, format, cache) = (gpu.device.clone(), gpu.scene_format(), gpu.pipeline_cache.clone());
+        let (device, format, cache, side) = (gpu.device.clone(), gpu.scene_format(), gpu.pipeline_cache.clone(), gpu.compiles_side_by_side());
         let layouts = (self.globals_layout.clone(), self.pools.layout.clone(), self.field_layout.clone());
         let slot = self.array_passes.clone();
         let spawned = std::thread::Builder::new().name("raster-array-pipelines".into()).spawn(move || {
-            let made = build_array_passes((&device, format, cache.as_ref()), &source, (&layouts.0, &layouts.1, &layouts.2));
+            let made = build_array_passes((&device, format, cache.as_ref(), side), &source, (&layouts.0, &layouts.1, &layouts.2));
             let _ = slot.set(made);
         });
         if spawned.is_err() {
@@ -2823,7 +2823,7 @@ impl Raster {
     /// with ([`Self::array_passes`]).
     #[allow(clippy::type_complexity)]
     fn build_pass_pipelines(
-        (device, scene_format, cache): (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>),
+        (device, scene_format, cache, side_by_side): (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
         module: &wgpu::ShaderModule,
         globals_layout: &wgpu::BindGroupLayout,
         tex_layout: &wgpu::BindGroupLayout,
@@ -3019,7 +3019,7 @@ impl Raster {
             // driver compiling one at a time kept the window from opening for
             // as long as it took them all (most of a minute on a software
             // GPU, seconds on a laptop's own one without a pipeline cache).
-            crate::par::join5(pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
+            crate::par::join5(side_by_side, pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
     }
 
     /// How many texture slots a material shader can use on this device.
