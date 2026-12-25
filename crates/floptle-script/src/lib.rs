@@ -536,13 +536,19 @@ pub struct TouchPoint {
     pub ui: bool,
 }
 
-/// A script kind's compiled chunk (see `ScriptHost::chunks`): the bytecode of
-/// one generation of its source and the facts its instances' build reads off
-/// that source.
+/// A script kind's compiled chunk (see `ScriptHost::chunks`): one generation
+/// of its source, loaded, and the facts its instances' build reads off that
+/// source.
 #[derive(Clone)]
 pub(crate) struct CompiledChunk {
     pub(crate) generation: u64,
-    pub(crate) bytecode: std::rc::Rc<[u8]>,
+    /// The chunk loaded once, its functions' prototypes with it. Each
+    /// instance runs a copy of this closure in its own environment
+    /// ([`crate::env::build_env_compiled`]), so every instance of a kind
+    /// shares one set of prototypes. Loading the bytecode per instance made
+    /// a copy of them all each time: about twice the bytecode's size, 150 KB
+    /// for a large script, held once for every node that runs it.
+    pub(crate) main: mlua::Function,
     pub(crate) writes_params: bool,
     pub(crate) rebinds_globals: bool,
     pub(crate) fenv: bool,

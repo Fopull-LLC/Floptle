@@ -1714,7 +1714,18 @@ fn fog_froxel_read(pix: vec2<u32>, dist: f32) -> vec4<f32> {
     return acc;
 }
 
+// 0 in a pipeline built for a frame with no fog and no air over its
+// surfaces (`Raster::set_surface_fog`): `apply_fog` then hands the colour back
+// as it would at run time, and the compiler drops the fog march and the
+// atmosphere from the shader. A GPU budgets its registers for the whole
+// shader whatever a pixel runs, and those two made a flat sprite's shader
+// spill on an integrated GPU. Every other pipeline keeps the default.
+override surface_fog_on: f32 = 1.0;
+
 fn apply_fog(color: vec3<f32>, pos: vec3<f32>, pix: vec2<u32>) -> vec3<f32> {
+    if (surface_fog_on < 0.5) {
+        return color;
+    }
     // Aerial perspective first: atmosphere + clouds BETWEEN the camera and this
     // surface (haze over a planet seen from orbit, cloud decks over its disc).
     let color2 = atmo_composite(color, pos, length(pos), false);

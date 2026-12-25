@@ -9815,14 +9815,18 @@ impl ScriptHost {
                     };
                     // A source that does not compile keeps the old path, which
                     // raises the error in the words it always has.
-                    let chunk = mlua::Compiler::new().compile(preprocess(&src)).ok().map(|bc| CompiledChunk {
-                        generation,
-                        bytecode: bc.into(),
-                        writes_params: source_writes_params(&src),
-                        rebinds_globals: source_may_assign_global(&src, "node")
-                            || source_may_assign_global(&src, "params"),
-                        fenv: src.contains("getfenv") || src.contains("setfenv"),
-                    });
+                    let chunk = mlua::Compiler::new()
+                        .compile(preprocess(&src))
+                        .ok()
+                        .and_then(|bc| crate::env::load_compiled(&self.lua, &bc, name).ok())
+                        .map(|main| CompiledChunk {
+                            generation,
+                            main,
+                            writes_params: source_writes_params(&src),
+                            rebinds_globals: source_may_assign_global(&src, "node")
+                                || source_may_assign_global(&src, "params"),
+                            fenv: src.contains("getfenv") || src.contains("setfenv"),
+                        });
                     match &chunk {
                         Some(c) => {
                             self.chunks.insert(name.to_string(), c.clone());
@@ -9842,7 +9846,7 @@ impl ScriptHost {
             let registered_from = self.net.handlers.borrow().len();
             let scatter_upto = self.scatter_next_id.get();
             let built = match (&chunk, &src) {
-                (Some(c), _) => build_env_compiled(&self.lua, &c.bytecode, name),
+                (Some(c), _) => build_env_compiled(&self.lua, &c.main),
                 (None, Some(src)) => build_env(&self.lua, src, name),
                 (None, None) => unreachable!("a chunk not cached was read"),
             };

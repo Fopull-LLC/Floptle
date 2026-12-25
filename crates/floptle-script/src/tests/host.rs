@@ -2514,3 +2514,58 @@ fn a_planets_shelf_is_one_table_or_a_list() {
     assert_eq!(back.shelf.len(), 2);
     assert!(!ron::to_string(&fill("return {}").unwrap()).unwrap().contains("shelf"), "a world with no shelf names one in its genspec");
 }
+
+/// Every instance of a script kind runs the chunk in its own environment,
+/// and they share the chunk's function prototypes rather than holding a copy
+/// each: forty instances of a large script cost the heap about one copy of
+/// its code, not forty, and each still keeps its own file-scope state.
+#[test]
+fn instances_of_a_kind_share_its_code_and_keep_their_own_state() {
+    let dir = std::env::temp_dir().join("floptle_script_test_shared_protos");
+    let _ = std::fs::create_dir_all(&dir);
+    // A large chunk: two hundred functions, so a copy of its prototypes per
+    // instance would show far above an instance's own tables.
+    let mut body = String::from("local count = 0\nfunction update(node, dt)\n  count = count + 1\n  node.x = count\nend\n");
+    for i in 0..200 {
+        body.push_str(&format!(
+            "function helper{i}(a, b)\n  local t = {{ a, b, {i} }}\n  if a > b then return a * {i} + #t else return string.format('%d', b - {i}) end\nend\n"
+        ));
+    }
+    write_script(&dir, "big", &body);
+    let mut world = World::default();
+    let spawn = |world: &mut World| {
+        let e = world.spawn();
+        world.insert(e, Transform::IDENTITY);
+        world.insert(
+            e,
+            Scripts(vec![floptle_core::ScriptInst { kind: "big".into(), enabled: true, params: vec![], refs: Vec::new(), strs: Vec::new(), pinned_bools: None }]),
+        );
+        e
+    };
+    let first = spawn(&mut world);
+    let mut host = ScriptHost::new();
+    host.run(&mut world, &dir, 0.1, 0.1);
+    assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+    host.lua.gc_collect().unwrap();
+    let one = host.lua.used_memory();
+    let rest: Vec<_> = (0..40).map(|_| spawn(&mut world)).collect();
+    host.run(&mut world, &dir, 0.1, 0.1);
+    assert!(host.errors().is_empty(), "errors: {:?}", host.errors());
+    host.lua.gc_collect().unwrap();
+    let per_instance = (host.lua.used_memory().saturating_sub(one)) / rest.len();
+    // The chunk's own prototypes, loaded once, for scale.
+    let bc = mlua::Compiler::new().compile(crate::preprocess::preprocess(&body)).unwrap();
+    let before = host.lua.used_memory();
+    let copy = crate::env::load_compiled(&host.lua, &bc, "big").unwrap();
+    let code = host.lua.used_memory().saturating_sub(before);
+    drop(copy);
+    assert!(
+        per_instance * 4 < code,
+        "each instance added {per_instance} bytes to the heap: a copy of the script's code is {code}"
+    );
+    // Each kept its own `count`: the first ran twice, the rest once each.
+    assert_eq!(world.get::<Transform>(first).unwrap().translation.x, 2.0);
+    for e in rest {
+        assert_eq!(world.get::<Transform>(e).unwrap().translation.x, 1.0, "an instance saw another's state");
+    }
+}

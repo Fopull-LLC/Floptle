@@ -462,6 +462,9 @@ impl Editor {
             capture.then(|| ed.gpu.as_ref().and_then(|g| read_back_frame(g, &frame.surface.texture))).flatten()
         });
         self.timed_into(Bucket::Present, |_| frame.present());
+        // At most one frame on the GPU while the next is made, so what the
+        // player pressed is on screen a frame later and not three.
+        self.timed_into(Bucket::GpuWait, |ed| ed.hold_frames_in_flight());
 
         // Anything the game's scripts printed reaches stderr (the Console
         // mirrors there in player mode), so a shipped build can still be
@@ -1681,6 +1684,7 @@ impl Editor {
             };
             headless_mark!("opaque + lighting");
             raster.defer_scene_readers(glass);
+            raster.set_surface_fog(rm.surface_fog());
             // With clouds, the blended surfaces wait for them — see below.
             let clouded = cloud_frame.is_some() && self.clouds.is_some();
             raster.defer_blended(clouded);

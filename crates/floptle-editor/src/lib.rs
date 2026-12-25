@@ -4277,6 +4277,9 @@ struct Editor {
     /// Smoothed time blocked in `present`, the same way: where a driver
     /// waits for the GPU there instead (dynamic resolution's estimate).
     present_block_ms: f32,
+    /// The marker submitted at the end of the last frame a build presented
+    /// (`Editor::hold_frames_in_flight`): the next frame waits for it.
+    frame_fence: Option<wgpu::SubmissionIndex>,
     /// Is the ⏱ frame-cost panel open? Opening it starts collecting and closing
     /// it stops, so the profiler costs nothing when nobody is looking.
     show_perf_panel: bool,

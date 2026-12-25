@@ -902,6 +902,7 @@ impl Editor {
                 // The surfaces that show the scene behind them wait for the
                 // capture the glass takes below, when there is one to take.
                 raster.defer_scene_readers(glass && scene_history.is_some());
+                raster.set_surface_fog(rm.surface_fog());
                 // With clouds, the blended surfaces wait for them — see below.
                 let clouded = cloud_frame.is_some() && clouds.is_some();
                 raster.defer_blended(clouded);

@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc8 — "Open Studio"** (beta). A 2D game plays on an
+integrated laptop GPU. Sprites draw through a shader made for them, not the
+full surface shader, whose fog and lighting made an Intel HD 620 spend 88 ms
+a frame on 20 sprites. 2D lighting's Low quality no longer outlines sprites
+and room seams, a game no longer runs frames ahead of a slow GPU, and every
+instance of a script shares one copy of its code.
+
 **v0.122.0-rc7 — "Open Studio"** (beta). A big world costs only what is
 near the players. Mark rooms as stream regions and the engine switches off
 everything in the far ones: no drawing, colliders, bodies or scripts. Far

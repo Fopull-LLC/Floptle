@@ -268,6 +268,18 @@ So:
   half of the test (its own cost is not small), so this does not misfire on a
   heavy level that is simply presenting at a reduced rate.
 
+**One frame in flight, and no more (since 0.122.0-rc8).** A GPU slower than the
+game lets the CPU run ahead: the driver queues frames until `present` or
+`acquire` blocks, and under `Off` or `Adaptive` it may never block. Each queued
+frame is a frame between a key press and the picture that answers it, a
+third of a second at 10 fps. After presenting, a game in a window waits until
+the GPU has finished the frame *before* the one just presented
+(`Editor::hold_frames_in_flight`, an empty submission as a marker and a
+`device.poll` on it): the GPU draws one frame while the CPU makes the next,
+and the next frame's input is read after the wait. The wait is billed to
+`gpuWait`, so a frame held by the GPU says so instead of hiding the wait in
+`render` or `untimed`. A GPU that keeps up never waits here.
+
 `examples/present_probe.rs` is the tool that settled it and is kept for the next
 time: forty lines of winit and wgpu that clear a window and report the rate. If
 it reads 60 and the editor reads 20, the editor is doing something; if both read
@@ -323,6 +335,33 @@ The general lesson is the one the vsync investigation already taught in a
 different form: **an ablation is only as good as its resolution.** Toggling
 features under vsync gave six identical readings. The profiler gave the answer in
 one frame.
+
+### A flat sprite pays for the whole shader (0.122.0-rc8)
+
+A GPU sets aside registers for the whole of a shader, whatever branch a pixel
+takes. Before rc8 every 2D sprite drew through `fs`, the one surface shader,
+which returns early for an unlit surface but still carries the lit path, the
+fog march and the atmosphere. On an Intel HD 620 that ran every sprite pixel
+at the fog's register pressure, eight lanes at a time and spilling to memory:
+the sprite pass was 88 ms of a 99 ms frame for 25 draws covering about two
+screens. Compiled by Mesa's compiler for that GPU, `fs` was still allocating
+registers, and spilling, after 25 minutes.
+
+So, in a frame with no fog and no air over its surfaces
+(`RaymarchGlobals::surface_fog`, passed on with `Raster::set_surface_fog`):
+
+- a bucket whose instances are all unlit, none terrain and none tiled
+  triplanar or in hexagons, draws with `fs_unlit` (`Raster::unlit_pipeline`,
+  and `unlit_transparent_pipeline` for the blended pass), the same picture
+  and the same cuts as `fs`'s unlit return. On the same GPU it compiles to 310
+  instructions at SIMD8 and 327 at SIMD16, with no spills.
+- a material shader draws with a second build of itself where the override
+  constant `surface_fog_on` is 0, so `apply_fog` folds away. A full-screen
+  sky shader went from 8,199 instructions at SIMD8 only, 69 spills, to 1,931
+  at SIMD8 and SIMD16 with none.
+
+Change `fs`'s unlit return and `fs_unlit` together:
+`tests/unlit_draws_match_without_fog.rs` draws both and wants the same pixels.
 
 ## 7. Out of scope
 

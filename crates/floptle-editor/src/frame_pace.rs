@@ -45,6 +45,44 @@ impl crate::Editor {
         self.frame_next = Some(slot + period);
     }
 
+    /// Wait, after presenting a frame, until the GPU has finished the frame
+    /// before it, so one frame is drawing while the next is made and no more.
+    ///
+    /// **Input latency, on a GPU slower than the game.** Nothing else holds the
+    /// CPU back while the GPU falls behind: a driver queues several frames
+    /// before `present` or `acquire` blocks, and with vsync off (or a
+    /// mailbox) it may never block at all. Each queued frame is a frame
+    /// between a key press and the picture that shows it, and at 10 frames a
+    /// second three of them are a third of a second of a character that does
+    /// not answer. Waiting for the frame before the last, not the last, keeps
+    /// the GPU fed: it draws this frame while the CPU makes the next, and the
+    /// input the next one samples is read after the wait, as late as it can
+    /// be. A GPU that keeps up costs nothing here: its frame is long done.
+    ///
+    /// Only for a game in a window; a timeout keeps a lost device from
+    /// stopping the loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hold_frames_in_flight(&mut self) {
+        if !self.playing || self.window.is_none() {
+            self.frame_fence = None;
+            return;
+        }
+        let Some(gpu) = self.gpu.as_ref() else { return };
+        // An empty submission is a marker: it completes once everything this
+        // frame submitted before it has.
+        let mark = gpu.queue.submit(std::iter::empty::<wgpu::CommandBuffer>());
+        if let Some(prev) = self.frame_fence.replace(mark) {
+            let _ = gpu.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(prev),
+                timeout: Some(std::time::Duration::from_millis(500)),
+            });
+        }
+    }
+
+    /// A browser keeps its own frames in flight.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn hold_frames_in_flight(&mut self) {}
+
     /// A browser paces frames itself (`requestAnimationFrame`).
     #[cfg(target_arch = "wasm32")]
     pub(crate) fn pace_frame(&mut self) {}

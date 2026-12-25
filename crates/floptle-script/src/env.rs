@@ -40,14 +40,27 @@ pub(crate) fn build_env(lua: &Lua, src: &str, name: &str) -> mlua::Result<Table>
     Ok(env)
 }
 
-/// [`build_env`] from a chunk compiled already (`mlua::Compiler` on the
-/// preprocessed source): the same environment, without compiling again.
-pub(crate) fn build_env_compiled(lua: &Lua, bytecode: &[u8], name: &str) -> mlua::Result<Table> {
+/// Load a chunk compiled already (`mlua::Compiler` on the preprocessed
+/// source) once, for [`build_env_compiled`] to run per instance.
+pub(crate) fn load_compiled(lua: &Lua, bytecode: &[u8], name: &str) -> mlua::Result<mlua::Function> {
+    lua.load(bytecode).set_name(name).set_mode(mlua::ChunkMode::Binary).into_function()
+}
+
+/// [`build_env`] from a chunk loaded already ([`load_compiled`]): the same
+/// environment, without compiling or loading again. The instance runs its own
+/// copy of the chunk's closure, which shares the chunk's prototypes, with its
+/// environment set to the new table. A script's globals are not resolved at
+/// load time into what the instances share: Luau keeps an import it found at
+/// load only for a closure whose environment is marked safe, and a script's
+/// own environment never is, so each copy looks its globals up in its own.
+pub(crate) fn build_env_compiled(lua: &Lua, main: &mlua::Function) -> mlua::Result<Table> {
     let env = lua.create_table()?;
     let mt = lua.create_table()?;
     mt.set("__index", lua.globals())?;
     env.set_metatable(Some(mt));
-    lua.load(bytecode).set_name(name).set_mode(mlua::ChunkMode::Binary).set_environment(env.clone()).exec()?;
+    let run = main.deep_clone();
+    run.set_environment(env.clone())?;
+    run.call::<()>(())?;
     Ok(env)
 }
 

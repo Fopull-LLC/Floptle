@@ -306,6 +306,14 @@ pub struct RaymarchGlobals {
 }
 
 impl RaymarchGlobals {
+    /// Whether a surface drawn under these globals is fogged or seen through
+    /// air: the scene's fog on, or an atmosphere listed. Neither, and
+    /// `apply_fog` hands a surface's colour back untouched
+    /// ([`crate::Raster::set_surface_fog`]).
+    pub fn surface_fog(&self) -> bool {
+        self.fog_params[2] > 0.5 || self.atmo_meta[0] >= 1.0
+    }
+
     /// Whether these globals draw the volumetric fog (the fog on, in its
     /// volumetric mode): what [`Raymarch::march_fog`] is for.
     pub fn volumetric_fog(&self) -> bool {

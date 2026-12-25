@@ -490,6 +490,8 @@ struct CorePipelines {
     skin_prepass_pipeline: wgpu::RenderPipeline,
     primed_pipeline: wgpu::RenderPipeline,
     skin_primed_pipeline: wgpu::RenderPipeline,
+    unlit_pipeline: wgpu::RenderPipeline,
+    unlit_transparent_pipeline: wgpu::RenderPipeline,
 }
 
 fn new_fine_buffer(device: &wgpu::Device, words: usize) -> wgpu::Buffer {
@@ -1308,6 +1310,17 @@ pub struct Raster {
     /// so a fragment meets its own prepass depth exactly.
     primed_pipeline: wgpu::RenderPipeline,
     skin_primed_pipeline: wgpu::RenderPipeline,
+    /// `pipeline` and `transparent_pipeline` through `fs_unlit`: what a
+    /// bucket whose every instance is unlit, and none of them terrain, draws
+    /// with ([`unlit_bucket`]). The same picture as `fs`'s unlit return. What
+    /// it saves is the lit path's register budget, which a GPU sets for the
+    /// whole shader whatever branch a pixel takes: on an integrated GPU a
+    /// flat sprite drawn through `fs` ran a few lanes at a time.
+    unlit_pipeline: wgpu::RenderPipeline,
+    unlit_transparent_pipeline: wgpu::RenderPipeline,
+    /// Whether this frame has fog or air over its surfaces
+    /// ([`Self::set_surface_fog`]); the unlit pipelines draw only without.
+    surface_fog: bool,
     /// The prepass's own sampleable depth targets, one per target SIZE, and
     /// which of them the last prepass wrote.
     ///
@@ -1751,6 +1764,13 @@ pub enum FlslBlend {
 
 struct FlslShader {
     pipeline: wgpu::RenderPipeline,
+    /// `pipeline` without the scene's fog and air (`surface_fog_on` 0), for
+    /// a frame with neither ([`Raster::set_surface_fog`]): built the first
+    /// time such a frame draws the shader. Small beside `pipeline`, which
+    /// carries the fog march and the atmosphere whether a frame has them or
+    /// not: a full-screen sky shader drawn through that spilled on an
+    /// integrated GPU.
+    fogless_pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
     /// The same shader on GPU-skinned parts: `vs_skin` (or `vs_flsl_skin`)
     /// in front of the same fragment stage.
     skin_pipeline: std::sync::OnceLock<wgpu::RenderPipeline>,
@@ -1823,12 +1843,19 @@ struct FlslRecipe {
     scene_format: wgpu::TextureFormat,
     blend: FlslBlend,
     opaque: bool,
+    vs_plain: &'static str,
     vs_skinned: &'static str,
     built: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl FlslRecipe {
     fn color(&self, vs_entry: &str) -> wgpu::RenderPipeline {
+        self.color_fog(vs_entry, true)
+    }
+
+    /// [`Self::color`] with the scene's fog and air compiled in (`fog`), or
+    /// out, for a frame with neither (`surface_fog_on`).
+    fn color_fog(&self, vs_entry: &str, fog: bool) -> wgpu::RenderPipeline {
         self.built.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let opaque = self.opaque;
         self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1856,7 +1883,10 @@ impl FlslRecipe {
             fragment: Some(wgpu::FragmentState {
                 module: &self.module,
                 entry_point: Some("fs_flsl"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: if fog { &[] } else { &[("surface_fog_on", 0.0)] },
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: self.scene_format,
                     blend: match self.blend {
@@ -1925,6 +1955,12 @@ impl FlslRecipe {
 }
 
 impl FlslShader {
+    /// The shader in a frame with no fog and no air, built the first time
+    /// one draws it.
+    fn fogless_pipeline(&self) -> &wgpu::RenderPipeline {
+        self.fogless_pipeline.get_or_init(|| self.recipe.color_fog(self.recipe.vs_plain, false))
+    }
+
     /// The shader on GPU-skinned parts, built the first time one draws.
     fn skin_pipeline(&self) -> &wgpu::RenderPipeline {
         self.skin_pipeline.get_or_init(|| self.recipe.color(self.recipe.vs_skinned))
@@ -2046,6 +2082,7 @@ impl FlslBuilder {
             scene_format: self.scene_format,
             blend,
             opaque,
+            vs_plain,
             vs_skinned,
             built: self.built.clone(),
         };
@@ -2056,6 +2093,7 @@ impl FlslBuilder {
 
         let shader = FlslShader {
             pipeline,
+            fogless_pipeline: std::sync::OnceLock::new(),
             skin_pipeline: std::sync::OnceLock::new(),
             displaced_depth,
             displaced_surface: Default::default(),
@@ -2601,6 +2639,8 @@ impl Raster {
             skin_prepass_pipeline: core.skin_prepass_pipeline,
             primed_pipeline: core.primed_pipeline,
             skin_primed_pipeline: core.skin_primed_pipeline,
+            unlit_pipeline: core.unlit_pipeline,
+            unlit_transparent_pipeline: core.unlit_transparent_pipeline,
             prepass: Vec::new(),
             prepass_seq: 0,
             prepass_active: None,
@@ -2695,6 +2735,7 @@ impl Raster {
             mesh_textures: HashMap::new(),
             texture_drop: 0,
             light2d_quality: 0,
+            surface_fog: true,
             scene_readers_deferred: false,
             blended_deferred: false,
             shared_textures: HashMap::new(),
@@ -2733,6 +2774,14 @@ impl Raster {
         let build = |vs_entry: &'static str, tag: &str| {
             Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag)
         };
+        // The unlit pair first: small, and what a flat game draws with.
+        let (unlit_pipeline, unlit_transparent_pipeline) = Self::build_unlit_pipelines(
+            (&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()),
+            module,
+            globals_layout,
+            tex_layout,
+            field_layout,
+        );
         let (
             (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline),
             (skin_pipeline, skin_transparent_pipeline, skin_mask_pipeline, skin_prepass_pipeline, skin_primed_pipeline),
@@ -2748,7 +2797,60 @@ impl Raster {
             skin_prepass_pipeline,
             primed_pipeline,
             skin_primed_pipeline,
+            unlit_pipeline,
+            unlit_transparent_pipeline,
         }
+    }
+
+    /// The opaque and the blended colour pipelines through `fs_unlit`
+    /// (`Raster::unlit_pipeline`): the same states as `pipeline` and
+    /// `transparent_pipeline`, a different fragment entry.
+    fn build_unlit_pipelines(
+        (device, scene_format, cache, side_by_side): (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
+        module: &wgpu::ShaderModule,
+        globals_layout: &wgpu::BindGroupLayout,
+        tex_layout: &wgpu::BindGroupLayout,
+        field_layout: &wgpu::BindGroupLayout,
+    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("raster-unlit"),
+            bind_group_layouts: &[Some(globals_layout), Some(tex_layout), Some(field_layout)],
+            immediate_size: 0,
+        });
+        let make = |blended: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if blended { "raster-unlit-transparent" } else { "raster-unlit" }),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: Gpu::DEPTH_FORMAT,
+                    depth_write_enabled: Some(!blended),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some("fs_unlit"),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: &[("surface_fog_on", 0.0)], ..Default::default() },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: scene_format,
+                        blend: blended.then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache,
+            })
+        };
+        crate::par::join2(side_by_side, || make(false), || make(true))
     }
 
     /// The array build's pipelines ([`ArrayPasses`]): the worker's, waiting
@@ -3148,6 +3250,8 @@ impl Raster {
         self.skin_prepass_pipeline = core.skin_prepass_pipeline;
         self.primed_pipeline = core.primed_pipeline;
         self.skin_primed_pipeline = core.skin_primed_pipeline;
+        self.unlit_pipeline = core.unlit_pipeline;
+        self.unlit_transparent_pipeline = core.unlit_transparent_pipeline;
         self.core_module = module;
         self.surface_pipelines = Default::default();
         self.surface_array_pipeline = Default::default();
@@ -5440,14 +5544,28 @@ impl Raster {
     /// scene: 0 High (as authored), 1 Medium, 2 Low. The G-buffer the lights
     /// are added from is peeled in up to three layers so that what a soft edge
     /// or a see-through sprite lets through is lit too: High fills all three,
-    /// Medium two (the third only ever shows where two soft edges overlap) and
-    /// Low one, so each step down draws every flat surface once fewer a
-    /// frame. Low also spaces the shadow march's samples twice as far apart
-    /// as the Lighting node asks. A sprite's own colour and every light stay;
-    /// what Low gives up is a one-pixel rim of unlit background round a lit
-    /// sprite's anti-aliased edge, and some shadow-edge precision.
+    /// Medium and Low two (the third only ever shows where two soft edges
+    /// overlap). Low also spaces the shadow march's samples twice as far apart
+    /// as the Lighting node asks. A sprite's own colour and every light stay.
+    ///
+    /// **Low keeps the second layer.** With the front layer alone, the share
+    /// of a pixel a soft edge lets through stayed unlit: one pixel, at the
+    /// composite's resolution, round every lit sprite and along every seam
+    /// where two stitched pictures overlap. Under a dark sky or a bright lamp
+    /// it read as a line drawn round the art, and at a low render scale the
+    /// upscale made it several screen pixels wide. The second fill costs
+    /// little beside that: its shading runs only on those edge pixels.
     pub fn set_light2d_quality(&mut self, quality: u32) {
         self.light2d_quality = quality.min(2);
+    }
+
+    /// Whether the frame about to be drawn has fog or an atmosphere over its
+    /// surfaces ([`crate::RaymarchGlobals::surface_fog`]). Without either,
+    /// buckets whose instances are all unlit draw through the unlit pipelines
+    /// (`fs_unlit`), which leave both out; with either, or until a host says,
+    /// everything draws through `fs`.
+    pub fn set_surface_fog(&mut self, on: bool) {
+        self.surface_fog = on;
     }
 
     /// The 2D lighting quality [`Self::set_light2d_quality`] set.
@@ -5949,8 +6067,12 @@ impl Raster {
             } else {
                 (Vec::new(), opaque_buckets)
             };
-            b.pipeline(&mut rp, if equal { &self.primed_pipeline } else { &self.pipeline });
-            self.draw_buckets(&mut rp, &mut b, &settled);
+            if equal {
+                b.pipeline(&mut rp, &self.primed_pipeline);
+                self.draw_buckets(&mut rp, &mut b, &settled);
+            } else {
+                self.draw_buckets_split(&mut rp, &mut b, raws, &settled, &self.pipeline, &self.unlit_pipeline);
+            }
             if !fading.is_empty() {
                 b.pipeline(&mut rp, &self.pipeline);
                 self.draw_buckets(&mut rp, &mut b, &fading);
@@ -5977,7 +6099,7 @@ impl Raster {
             }
             self.draw_flsl_buckets(&mut rp, &mut b, &flsl_opaque);
             if blended_here {
-                self.draw_blended_buckets(&mut rp, &mut b, transparent_buckets, skin_blended, &flsl_blended, array_passes, &in_array);
+                self.draw_blended_buckets(&mut rp, &mut b, raws, transparent_buckets, skin_blended, &flsl_blended, array_passes, &in_array);
             }
             counts = b.n;
         }
@@ -5994,21 +6116,36 @@ impl Raster {
         &'a self,
         rp: &mut wgpu::RenderPass<'_>,
         b: &mut Bound<'a>,
+        raws: &[InstanceRaw],
         transparent: &[view_plan::Bucket],
         skin_blended: &[view_plan::Bucket],
         flsl_blended: &[FlslBucket],
         array_passes: Option<&'a ArrayPasses>,
         in_array: &dyn Fn(&view_plan::Bucket) -> bool,
     ) {
-        let mut bound: Option<bool> = None;
+        // Which pipeline is bound: the array build's, the full one, or the
+        // unlit one. Switched only where the kind changes, in the buckets'
+        // own back-to-front order.
+        #[derive(PartialEq)]
+        enum Kind {
+            Array,
+            Full,
+            Unlit,
+        }
+        let mut bound: Option<Kind> = None;
         for t in transparent {
-            let a = in_array(t);
-            if bound != Some(a) {
-                match (a, array_passes) {
-                    (true, Some(ap)) => b.pipeline(rp, &ap.transparent),
+            let kind = match (in_array(t), array_passes) {
+                (true, Some(_)) => Kind::Array,
+                _ if !self.surface_fog && unlit_bucket(raws, t) => Kind::Unlit,
+                _ => Kind::Full,
+            };
+            if bound.as_ref() != Some(&kind) {
+                match (&kind, array_passes) {
+                    (Kind::Array, Some(ap)) => b.pipeline(rp, &ap.transparent),
+                    (Kind::Unlit, _) => b.pipeline(rp, &self.unlit_transparent_pipeline),
                     _ => b.pipeline(rp, &self.transparent_pipeline),
                 }
-                bound = Some(a);
+                bound = Some(kind);
             }
             self.draw_buckets(rp, b, std::slice::from_ref(t));
         }
@@ -6073,7 +6210,7 @@ impl Raster {
             b.group(&mut rp, 2, field.unwrap_or(&self.empty_field_bind));
             b.vertex(&mut rp, 1, &self.instance_buf);
             let array_passes = want_arrays.then(|| self.array_passes(gpu));
-            self.draw_blended_buckets(&mut rp, &mut b, &plan.transparent, &plan.skin_blended, &flsl_blended, array_passes, &in_array);
+            self.draw_blended_buckets(&mut rp, &mut b, &plan.records, &plan.transparent, &plan.skin_blended, &flsl_blended, array_passes, &in_array);
             counts = b.n;
         }
         self.note_pass(counts, rec);
@@ -6411,9 +6548,9 @@ impl Raster {
         // z = how many of the peeled layers behind the front one are left
         // out (see `set_light2d_quality`): the shading then reads none of
         // them, and their fills below are not drawn.
-        let skipped = self.light2d_quality.min(2);
+        let skipped = self.light2d_quality.min(1);
         lights.casters = [casters as u32, (casters >> 32) as u32, skipped, 0];
-        if skipped >= 2 {
+        if self.light2d_quality >= 2 {
             lights.viewport[2] = (lights.viewport[2].max(1.0) * 2.0).min(8.0);
         }
         let marches = lights.count[2] > 0.0;
@@ -7429,13 +7566,44 @@ impl Raster {
         }
     }
 
+    /// [`Self::draw_buckets`] through `full`, except the runs of buckets
+    /// [`unlit_bucket`] passes, which draw through `unlit`. The buckets keep
+    /// their order: only the pipeline changes, where the kind does.
+    fn draw_buckets_split<'a>(
+        &'a self,
+        rp: &mut wgpu::RenderPass<'_>,
+        b: &mut Bound<'a>,
+        raws: &[InstanceRaw],
+        buckets: &[(usize, Option<u32>, u32, u32)],
+        full: &'a wgpu::RenderPipeline,
+        unlit: &'a wgpu::RenderPipeline,
+    ) {
+        let mut rest = buckets;
+        while let Some(first) = rest.first() {
+            let flat = !self.surface_fog && unlit_bucket(raws, first);
+            let run = rest.iter().take_while(|t| (!self.surface_fog && unlit_bucket(raws, t)) == flat).count();
+            b.pipeline(rp, if flat { unlit } else { full });
+            self.draw_buckets(rp, b, &rest[..run]);
+            rest = &rest[run..];
+        }
+    }
+
     /// Draw `.flsl` buckets through their own pipelines and group(3).
     fn draw_flsl_buckets<'a>(&'a self, rp: &mut wgpu::RenderPass<'_>, b: &mut Bound<'a>, buckets: &[FlslBucket]) {
         for &(mesh_idx, tex_key, bind_id, skinned, start, count) in buckets {
             let binding = &self.flsl_bindings[bind_id as usize];
             let shader = &self.flsl_shaders[binding.shader.0 as usize];
             let mesh = &self.meshes[mesh_idx];
-            b.pipeline(rp, if skinned { shader.skin_pipeline() } else { &shader.pipeline });
+            b.pipeline(
+                rp,
+                if skinned {
+                    shader.skin_pipeline()
+                } else if !self.surface_fog {
+                    shader.fogless_pipeline()
+                } else {
+                    &shader.pipeline
+                },
+            );
             b.group(rp, 3, &binding.bind);
             b.mesh(rp, &mesh.gpu_mesh, self.bucket_bind(mesh, tex_key), start, count);
         }
@@ -7856,6 +8024,22 @@ pub(crate) fn mip_levels(t: &TextureData, mip_count: u32, coverage: AlphaCoverag
 /// Pack a model matrix + a plain matte color into an `InstanceRaw`.
 pub fn instance_of(model: Mat4, color: [f32; 3]) -> InstanceRaw {
     instance_of_mat(model, &MaterialParams::flat(color))
+}
+
+/// Whether every instance of a bucket draws unlit, none is terrain and none
+/// is tiled triplanar or in hexagons: what `fs_unlit`
+/// (`Raster::unlit_pipeline`) draws exactly as `fs` would.
+fn unlit_bucket(raws: &[InstanceRaw], b: &(usize, Option<u32>, u32, u32)) -> bool {
+    raws.get(b.2 as usize..(b.2 + b.3) as usize).is_some_and(|r| !r.is_empty() && r.iter().all(plain_unlit))
+}
+
+/// One instance `fs_unlit` draws as `fs` would: unlit, not terrain, and its
+/// tiling (`tile_flags`) none or a UV window without hexagons.
+fn plain_unlit(r: &InstanceRaw) -> bool {
+    let flags = (r.rim[3] + 0.5) as u32;
+    let mode = flags & 3;
+    let antitile = (flags >> 14) & 63;
+    (r.params[2] as u32) & 1 == 1 && !is_terrain(r) && mode != 2 && antitile == 0
 }
 
 /// Pack a model matrix + a full [`MaterialParams`] into an `InstanceRaw`, computing

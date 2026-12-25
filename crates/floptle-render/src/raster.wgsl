@@ -454,6 +454,9 @@ fn ext_has(e: Ext, bit: u32) -> bool {
 // planet's atmosphere before the fog, and that is a separate effect with its
 // own controls on the CelestialBody. This exempts the SCENE'S FOG.
 fn surface_fog(e: Ext, color: vec3<f32>, pos: vec3<f32>, pix: vec2<u32>) -> vec3<f32> {
+    if (surface_fog_on < 0.5) {
+        return color;
+    }
     if (ext_has(e, EXT_NO_FOG)) {
         return atmo_composite(color, pos, length(pos), false);
     }
@@ -3157,6 +3160,62 @@ fn fs(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let shaded = lit * occ + emissive + glow;
     let shown = select(shaded, mix(shaded, albedo + emissive, clamp(t_emit.w, 0.0, 1.0)), terrain_surfaced);
     return vec4<f32>(surface_fog(ext, shown, in.view_pos, pix), out_a);
+}
+
+// `fs` for a draw whose instances are all unlit, none of them terrain and
+// none tiled triplanar or in hexagons (`Raster::unlit_pipeline`, built with
+// `surface_fog_on` 0 and drawn only in a frame with no fog and no air): the
+// same picture and the same cuts as `fs`'s unlit return, without the lit
+// path behind it. A GPU budgets its registers for the whole shader, whatever
+// branch a pixel takes: an integrated GPU ran every pixel of a flat sprite at
+// the lit path's and the fog march's register pressure, a few lanes at a time
+// and spilling. Change the two together.
+@fragment
+fn fs_unlit(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    if (g.debug.x > 0.5) {
+        return debug_view(g.debug.x, normalize(in.normal), front, in.view_pos);
+    }
+    g1_set_layers(in.imeta);
+    let ext = ext_at(imeta_ext(in));
+    // `base_texel_hex` for the two tilings `unlit_bucket` lets through: none,
+    // and a UV window (a sheet's cell, a tiled plane) without hexagons.
+    let uv0 = surface_uv(in);
+    let base_s = g1(0u, uv0);
+    let emit_s = g1(5u, map_uv(in)).rgb;
+    let duvdx = dpdx(uv0);
+    let duvdy = dpdy(uv0);
+    let flags = u32(in.rim.w + 0.5);
+    var texel = base_s;
+    if ((flags & 3u) == 1u) {
+        let m = tile_flags_rotation(flags);
+        let uv = m * ((uv0 - 0.5) * in.tile.xy) + 0.5 + in.tile.zw;
+        texel = g1_grad(0u, uv, m * (duvdx * in.tile.xy), m * (duvdy * in.tile.xy));
+    }
+    let albedo = texel.rgb * in.color.rgb * in.vcolor.rgb;
+    let emissive = in.emissive.rgb * in.emissive.a * emit_s;
+    let alpha = in.color.a * texel.a * in.vcolor.a;
+    let dissolving = ext_has(ext, EXT_DISSOLVE);
+    let cut_a = select(alpha, texel.a * in.vcolor.a, dissolving);
+    let cover = primed_depth < 0.5;
+    if (cover && !ext_has(ext, EXT_BLEND) && (in.color.a >= 0.999 || dissolving) && cut_a < ext_cutoff(ext)) {
+        discard;
+    }
+    if (cover && ext_has(ext, EXT_SINGLE_SIDED) && !front) {
+        discard;
+    }
+    let pix = vec2<u32>(u32(in.clip.x), u32(in.clip.y));
+    let door = select(bayer4(pix), 1.0 - bayer4(pix), ext_has(ext, EXT_DITHER_INVERT));
+    if (cover && ext_has(ext, EXT_DITHER_ALPHA) && alpha < 0.999 && door >= alpha) {
+        discard;
+    }
+    if (cover && dissolving && dissolve_cut(ext, pix, in.color.a)) {
+        discard;
+    }
+    if (cover && near_fade_cut(ext, in.view_pos, pix)) {
+        discard;
+    }
+    let out_a = select(alpha, 1.0, ext_has(ext, EXT_DITHER_ALPHA) || dissolving);
+    return vec4<f32>(surface_fog(ext, albedo + emissive, in.view_pos, pix), out_a);
 }
 
 // `fs`'s Physical shading over a custom shader's own albedo and normal — what
