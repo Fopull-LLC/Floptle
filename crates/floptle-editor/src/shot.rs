@@ -253,6 +253,24 @@ pub(crate) struct Args<'a> {
 }
 
 /// Run the verb. Returns the process exit code.
+/// The editor a shot plays and draws with: the game as a player runs it (no
+/// editor tools from packages, no gizmos), its console mirrored to stderr.
+pub(crate) fn shot_editor() -> crate::Editor {
+    crate::Editor {
+        // The game, as a player runs it: no editor tools from packages.
+        game_packages_only: true,
+        show_gizmos: false,
+        console: crate::console::ConsoleState { mirror_to_stderr: true, ..Default::default() },
+        // The picture is the game's whole screen, as the player's window is:
+        // the game owns the surface, so a simulated pointer or finger
+        // (`input.simulate{ mouse | touch }`) lands on its UI. Without it the
+        // game had no surface, the pointer was nowhere, and a played shot
+        // could lay a menu out at a phone's size but never press a button on it.
+        fullscreen_tab: Some(crate::dock::EditorTab::Game),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn run(args: Args) -> i32 {
     let Args { root, scene, camera, size, out, json, timing, after, seed, no_ui, frames, every, turn, pace } = args;
     if !root.join("project.ron").is_file() {
@@ -297,13 +315,7 @@ pub(crate) fn run(args: Args) -> i32 {
     // pieces a scene render binds — would be written into a buffer nobody ever
     // reads. That last one is the diagnostic added *because* this verb once
     // wrote a black PNG and exited 0. stderr, so `--json` still owns stdout.
-    let mut ed = crate::Editor {
-        // The game, as a player runs it: no editor tools from packages.
-        game_packages_only: true,
-        show_gizmos: false,
-        console: crate::console::ConsoleState { mirror_to_stderr: true, ..Default::default() },
-        ..Default::default()
-    };
+    let mut ed = shot_editor();
     ed.attach_gpu(gpu);
     // `--timing` on a device with no timestamp queries is a request that
     // cannot be met, and saying so beats a PNG with no numbers beside it.
@@ -1297,6 +1309,22 @@ mod tests {
             ed.toggle_play();
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// **A shot's game owns its picture, so a simulated pointer lands on its
+    /// UI.** The game had no surface in a shot, the pointer was nowhere, and a
+    /// played shot could lay a menu out at a phone's size but never press a
+    /// button on it.
+    #[test]
+    fn a_shots_game_owns_the_picture_so_the_pointer_reaches_its_ui() {
+        let ed = shot_editor();
+        assert!(ed.game_fullscreen(), "the shot's game is its whole picture");
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        assert!(ed.game_surface_px().is_none(), "an editor with no Game view has no surface");
+        ed.fullscreen_tab = shot_editor().fullscreen_tab;
+        let (origin, size) = ed.game_surface_px().expect("…and the shot's has one: the whole target");
+        assert_eq!(origin, [0.0, 0.0]);
+        assert_eq!(size, [64.0, 64.0]);
     }
 
     /// **One expensive frame does not move the report.** The first frame a
