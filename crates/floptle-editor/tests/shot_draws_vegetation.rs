@@ -48,7 +48,7 @@ fn blade_x(img: &image::RgbaImage, rows: std::ops::Range<u32>) -> Option<f32> {
             }
         }
     }
-    (n > 0.0).then(|| sum / n)
+    (n > 0.0).then_some(sum / n)
 }
 
 fn shoot(wind: Option<&str>, tag: &str) -> Option<image::RgbaImage> {

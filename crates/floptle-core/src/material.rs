@@ -895,6 +895,14 @@ impl Material {
     }
 }
 
+/// Per-sub-object material overrides on a Mesh node (a component): object name
+/// (or, for a flattened single-object model, material name) ⏵ the Material that
+/// part draws with — so one object inside a multi-part model can be re-skinned
+/// without touching its siblings. A node-level [`Material`] still overrides the
+/// whole model; entries here win for their object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectMaterials(pub std::collections::BTreeMap<String, Material>);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1082,11 +1090,3 @@ mod tests {
         assert_eq!(own.under(project).jitter, 40.0);
     }
 }
-
-/// Per-sub-object material overrides on a Mesh node (a component): object name
-/// (or, for a flattened single-object model, material name) ⏵ the Material that
-/// part draws with — so one object inside a multi-part model can be re-skinned
-/// without touching its siblings. A node-level [`Material`] still overrides the
-/// whole model; entries here win for their object.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ObjectMaterials(pub std::collections::BTreeMap<String, Material>);

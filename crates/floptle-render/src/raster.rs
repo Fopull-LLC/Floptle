@@ -6602,7 +6602,7 @@ impl Raster {
             }
         }
         // The fill on its own, so a profile's marks bracket it.
-        if let Some(m) = mark.as_deref_mut() {
+        if let Some(m) = mark {
             self.submit(gpu, encoder);
             encoder = gpu
                 .device

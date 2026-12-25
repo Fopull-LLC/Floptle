@@ -269,7 +269,7 @@ fn flat_contacts(a: &[[f32; 2]], b: &[[f32; 2]], z: f32) -> Vec<(Vec3, Vec3, f32
                 let (q, r) = (p[i], p[(i + 1) % p.len()]);
                 let (ex, ey) = (r[0] - q[0], r[1] - q[1]);
                 let len = ex.hypot(ey);
-                (len > 1e-9).then(|| [ey / len, -ex / len])
+                (len > 1e-9).then_some([ey / len, -ex / len])
             })
             .collect()
     };

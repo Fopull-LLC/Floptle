@@ -204,7 +204,7 @@ impl crate::Editor {
             svg_cache: self.svg_cache_info(),
             texture_stream: self.texture_stream_info(),
             frame_cap: self.frame_cap,
-            refresh_hz: (self.refresh_period > 0.0).then(|| 1.0 / self.refresh_period),
+            refresh_hz: (self.refresh_period > 0.0).then_some(1.0 / self.refresh_period),
             dynamic_resolution: self.dyn_res.is_some(),
             touch: self.touch_device,
             monitors: Rc::default(),

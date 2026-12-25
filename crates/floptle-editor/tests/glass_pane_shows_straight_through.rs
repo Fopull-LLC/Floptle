@@ -83,7 +83,7 @@ fn bar_x(img: &image::RgbaImage, rows: std::ops::Range<u32>) -> Option<f32> {
             }
         }
     }
-    (n > 0.0).then(|| sum / n)
+    (n > 0.0).then_some(sum / n)
 }
 
 fn shoot(glass: Glass, refraction: Option<&str>, old: bool, tag: &str) -> Option<image::RgbaImage> {
