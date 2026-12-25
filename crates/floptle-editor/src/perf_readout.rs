@@ -985,8 +985,15 @@ pub(crate) fn perf_readout(ui: &mut egui::Ui, s: &PerfSnapshot) {
     let c = &s.counts;
     ui.label(
         egui::RichText::new(format!(
-            "{} nodes ({} off screen)\n{} instances, {} draws\n{} terrain chunks\n{} scatter props\n{} particles",
-            c.nodes, c.culled, c.instances, c.draws, c.chunks, c.props, c.particles
+            "{} nodes ({} off screen)\n{} instances, {} draws\nshaders: {}\n{} terrain chunks\n{} scatter props\n{} particles",
+            c.nodes,
+            c.culled,
+            c.instances,
+            c.draws,
+            c.shader_paths.summary(),
+            c.chunks,
+            c.props,
+            c.particles
         ))
         .monospace(),
     );

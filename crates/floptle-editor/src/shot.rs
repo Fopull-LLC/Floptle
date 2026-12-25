@@ -616,6 +616,9 @@ pub(crate) fn run(args: Args) -> i32 {
                         "texture_bytes": c.texture_bytes,
                         "encode_passes": c.encode_passes,
                         "encode_draws": c.encode_draws,
+                        "lean_draws": c.shader_paths.lean_draws,
+                        "full_draws": c.shader_paths.full_draws,
+                        "shaders": c.shader_paths.summary(),
                         "svg": {
                             "pictures": svg.pictures,
                             "enlarged": svg.enlarged,
@@ -657,6 +660,7 @@ pub(crate) fn run(args: Args) -> i32 {
                 svg.enlarged,
                 svg.rerasters
             );
+            floptle_say::say!("shaders: {}", c.shader_paths.summary());
         }
         if let Some((total, parts)) = &cpu_timing {
             floptle_say::say!("cpu {total:.2} ms building and submitting the frame:");

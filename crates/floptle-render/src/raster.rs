@@ -1016,6 +1016,9 @@ pub struct EncodeStats {
     pub record_ms: f32,
     /// Milliseconds spent finishing encoders and submitting them.
     pub submit_ms: f32,
+    /// The colour pass's draws by the fragment shader they went through
+    /// (lean or full) and why each full one was not lean.
+    pub shader_paths: floptle_core::profile::ShaderPaths,
 }
 
 impl EncodeStats {
@@ -1033,6 +1036,44 @@ impl EncodeStats {
         self.bucket_ms += o.bucket_ms;
         self.record_ms += o.record_ms;
         self.submit_ms += o.submit_ms;
+        self.shader_paths.add(&o.shader_paths);
+    }
+}
+
+/// Why a bucket draws through the full shader ([`Raster::bucket_path`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullWhy {
+    Forced,
+    Fog,
+    Terrain,
+    Lit,
+    Skinned,
+    Prepass,
+    Array,
+}
+
+impl EncodeStats {
+    /// A draw of `instances` through the lean sprite shader.
+    fn lean(&mut self, instances: u32) {
+        self.shader_paths.lean_draws += 1;
+        self.shader_paths.lean_instances += instances;
+    }
+
+    /// A draw of `instances` through the full shader, for `why`.
+    fn full(&mut self, instances: u32, why: FullWhy) {
+        let p = &mut self.shader_paths;
+        p.full_draws += 1;
+        p.full_instances += instances;
+        let r = &mut p.full_because;
+        *match why {
+            FullWhy::Forced => &mut r.forced,
+            FullWhy::Fog => &mut r.fog,
+            FullWhy::Terrain => &mut r.terrain,
+            FullWhy::Lit => &mut r.lit,
+            FullWhy::Skinned => &mut r.skinned,
+            FullWhy::Prepass => &mut r.prepass,
+            FullWhy::Array => &mut r.array,
+        } += 1;
     }
 }
 
@@ -1312,7 +1353,7 @@ pub struct Raster {
     skin_primed_pipeline: wgpu::RenderPipeline,
     /// `pipeline` and `transparent_pipeline` through `fs_unlit`: what a
     /// bucket whose every instance is unlit, and none of them terrain, draws
-    /// with ([`unlit_bucket`]). The same picture as `fs`'s unlit return. What
+    /// with ([`lean_blocker`]). The same picture as `fs`'s unlit return. What
     /// it saves is the lit path's register budget, which a GPU sets for the
     /// whole shader whatever branch a pixel takes: on an integrated GPU a
     /// flat sprite drawn through `fs` ran a few lanes at a time.
@@ -1321,6 +1362,9 @@ pub struct Raster {
     /// Whether this frame has fog or air over its surfaces
     /// ([`Self::set_surface_fog`]); the unlit pipelines draw only without.
     surface_fog: bool,
+    /// Whether the lean builds may be used at all ([`Self::set_lean_shaders`]):
+    /// off, everything draws through the full shaders, for comparing the two.
+    lean_shaders: bool,
     /// The prepass's own sampleable depth targets, one per target SIZE, and
     /// which of them the last prepass wrote.
     ///
@@ -2736,6 +2780,7 @@ impl Raster {
             texture_drop: 0,
             light2d_quality: 0,
             surface_fog: true,
+            lean_shaders: true,
             scene_readers_deferred: false,
             blended_deferred: false,
             shared_textures: HashMap::new(),
@@ -5568,6 +5613,47 @@ impl Raster {
         self.surface_fog = on;
     }
 
+    /// Whether the lean builds may draw: the sprite shader (`fs_unlit`) for
+    /// buckets that qualify, and `.flsl` materials with the fog compiled out,
+    /// in frames without fog. On by default; off draws everything through the
+    /// full shaders, the way to compare the two or to rule the lean ones out
+    /// when something looks wrong. The colour pass's counts
+    /// ([`EncodeStats::shader_paths`]) give `forced` as the reason then.
+    pub fn set_lean_shaders(&mut self, on: bool) {
+        self.lean_shaders = on;
+    }
+
+    /// What [`Self::set_lean_shaders`] set.
+    pub fn lean_shaders(&self) -> bool {
+        self.lean_shaders
+    }
+
+    /// Which shader a colour-pass bucket draws through: `None` for the lean
+    /// one, else why the full one. Forced, then fog, then what the bucket
+    /// holds ([`lean_blocker`]).
+    fn bucket_path(&self, raws: &[InstanceRaw], b: &(usize, Option<u32>, u32, u32)) -> Option<FullWhy> {
+        if !self.lean_shaders {
+            Some(FullWhy::Forced)
+        } else if self.surface_fog {
+            Some(FullWhy::Fog)
+        } else {
+            lean_blocker(raws, b)
+        }
+    }
+
+    /// Why a bucket that cannot be lean whatever it holds (`fixed`: skinned,
+    /// primed, in an array) drew full: forced or fog when either applies,
+    /// else what the bucket holds would have kept it full anyway, else
+    /// `fixed`.
+    fn fixed_path(&self, raws: &[InstanceRaw], b: &(usize, Option<u32>, u32, u32), fixed: FullWhy) -> FullWhy {
+        self.bucket_path(raws, b).unwrap_or(fixed)
+    }
+
+    /// Whether a `.flsl` material draws its build with the fog compiled out.
+    fn flsl_fogless(&self) -> bool {
+        self.lean_shaders && !self.surface_fog
+    }
+
     /// The 2D lighting quality [`Self::set_light2d_quality`] set.
     pub fn light2d_quality(&self) -> u32 {
         self.light2d_quality
@@ -6068,24 +6154,29 @@ impl Raster {
                 (Vec::new(), opaque_buckets)
             };
             if equal {
+                self.count_fixed(&mut b.n, raws, &settled, FullWhy::Prepass);
                 b.pipeline(&mut rp, &self.primed_pipeline);
                 self.draw_buckets(&mut rp, &mut b, &settled);
             } else {
                 self.draw_buckets_split(&mut rp, &mut b, raws, &settled, &self.pipeline, &self.unlit_pipeline);
             }
             if !fading.is_empty() {
+                self.count_fixed(&mut b.n, raws, &fading, FullWhy::Terrain);
                 b.pipeline(&mut rp, &self.pipeline);
                 self.draw_buckets(&mut rp, &mut b, &fading);
             }
             equal_buckets = if equal { settled.len() } else { 0 };
             equal_terrain = if equal { settled.iter().filter(|b| terrain(b)).count() } else { 0 };
             if !skin_opaque.is_empty() {
+                self.count_fixed(&mut b.n, raws, skin_opaque, FullWhy::Skinned);
                 b.pipeline(&mut rp, if equal { &self.skin_primed_pipeline } else { &self.skin_pipeline });
                 self.draw_buckets(&mut rp, &mut b, skin_opaque);
             }
             if let Some(ap) = array_passes.filter(|_| !array_opaque.is_empty()) {
                 let (fading, settled): (Vec<_>, Vec<_>) =
                     if equal { array_opaque.iter().copied().partition(is_fading) } else { (Vec::new(), array_opaque) };
+                self.count_fixed(&mut b.n, raws, &settled, FullWhy::Array);
+                self.count_fixed(&mut b.n, raws, &fading, FullWhy::Array);
                 b.pipeline(&mut rp, if equal { &ap.primed } else { &ap.pipeline });
                 self.draw_buckets(&mut rp, &mut b, &settled);
                 if !fading.is_empty() {
@@ -6135,9 +6226,20 @@ impl Raster {
         let mut bound: Option<Kind> = None;
         for t in transparent {
             let kind = match (in_array(t), array_passes) {
-                (true, Some(_)) => Kind::Array,
-                _ if !self.surface_fog && unlit_bucket(raws, t) => Kind::Unlit,
-                _ => Kind::Full,
+                (true, Some(_)) => {
+                    b.n.full(t.3, self.fixed_path(raws, t, FullWhy::Array));
+                    Kind::Array
+                }
+                _ => match self.bucket_path(raws, t) {
+                    None => {
+                        b.n.lean(t.3);
+                        Kind::Unlit
+                    }
+                    Some(why) => {
+                        b.n.full(t.3, why);
+                        Kind::Full
+                    }
+                },
             };
             if bound.as_ref() != Some(&kind) {
                 match (&kind, array_passes) {
@@ -6150,6 +6252,7 @@ impl Raster {
             self.draw_buckets(rp, b, std::slice::from_ref(t));
         }
         if !skin_blended.is_empty() {
+            self.count_fixed(&mut b.n, raws, skin_blended, FullWhy::Skinned);
             b.pipeline(rp, &self.skin_transparent_pipeline);
             self.draw_buckets(rp, b, skin_blended);
         }
@@ -7567,7 +7670,7 @@ impl Raster {
     }
 
     /// [`Self::draw_buckets`] through `full`, except the runs of buckets
-    /// [`unlit_bucket`] passes, which draw through `unlit`. The buckets keep
+    /// [`Raster::bucket_path`] leaves lean, which draw through `unlit`. The buckets keep
     /// their order: only the pipeline changes, where the kind does.
     fn draw_buckets_split<'a>(
         &'a self,
@@ -7580,11 +7683,30 @@ impl Raster {
     ) {
         let mut rest = buckets;
         while let Some(first) = rest.first() {
-            let flat = !self.surface_fog && unlit_bucket(raws, first);
-            let run = rest.iter().take_while(|t| (!self.surface_fog && unlit_bucket(raws, t)) == flat).count();
+            let flat = self.bucket_path(raws, first).is_none();
+            let mut run = 0;
+            for t in rest {
+                let why = self.bucket_path(raws, t);
+                if why.is_none() != flat {
+                    break;
+                }
+                match why {
+                    None => b.n.lean(t.3),
+                    Some(w) => b.n.full(t.3, w),
+                }
+                run += 1;
+            }
             b.pipeline(rp, if flat { unlit } else { full });
             self.draw_buckets(rp, b, &rest[..run]);
             rest = &rest[run..];
+        }
+    }
+
+    /// Count `buckets` as full draws, each for [`Self::fixed_path`] with
+    /// `fixed`.
+    fn count_fixed(&self, n: &mut EncodeStats, raws: &[InstanceRaw], buckets: &[(usize, Option<u32>, u32, u32)], fixed: FullWhy) {
+        for t in buckets {
+            n.full(t.3, self.fixed_path(raws, t, fixed));
         }
     }
 
@@ -7594,11 +7716,20 @@ impl Raster {
             let binding = &self.flsl_bindings[bind_id as usize];
             let shader = &self.flsl_shaders[binding.shader.0 as usize];
             let mesh = &self.meshes[mesh_idx];
+            let fogless = !skinned && self.flsl_fogless();
+            let p = &mut b.n.shader_paths;
+            if fogless {
+                p.flsl_fogless_draws += 1;
+                p.flsl_fogless_instances += count;
+            } else {
+                p.flsl_full_draws += 1;
+                p.flsl_full_instances += count;
+            }
             b.pipeline(
                 rp,
                 if skinned {
                     shader.skin_pipeline()
-                } else if !self.surface_fog {
+                } else if fogless {
                     shader.fogless_pipeline()
                 } else {
                     &shader.pipeline
@@ -8026,20 +8157,32 @@ pub fn instance_of(model: Mat4, color: [f32; 3]) -> InstanceRaw {
     instance_of_mat(model, &MaterialParams::flat(color))
 }
 
-/// Whether every instance of a bucket draws unlit, none is terrain and none
-/// is tiled triplanar or in hexagons: what `fs_unlit`
+/// What keeps a bucket off `fs_unlit` whatever the frame: `None` when every
+/// instance is [`plain_unlit`], else the first one that is not, as terrain
+/// (a chunk, or a triplanar, hex or anti-tiled surface) or lit. Stops at
+/// that instance, so a lit bucket costs one look. `None` is what `fs_unlit`
 /// (`Raster::unlit_pipeline`) draws exactly as `fs` would.
-fn unlit_bucket(raws: &[InstanceRaw], b: &(usize, Option<u32>, u32, u32)) -> bool {
-    raws.get(b.2 as usize..(b.2 + b.3) as usize).is_some_and(|r| !r.is_empty() && r.iter().all(plain_unlit))
+fn lean_blocker(raws: &[InstanceRaw], b: &(usize, Option<u32>, u32, u32)) -> Option<FullWhy> {
+    let Some(r) = raws.get(b.2 as usize..(b.2 + b.3) as usize).filter(|r| !r.is_empty()) else {
+        return Some(FullWhy::Lit);
+    };
+    let odd = r.iter().find(|r| !plain_unlit(r))?;
+    Some(if is_terrain(odd) || !plain_surface(odd) { FullWhy::Terrain } else { FullWhy::Lit })
 }
 
 /// One instance `fs_unlit` draws as `fs` would: unlit, not terrain, and its
 /// tiling (`tile_flags`) none or a UV window without hexagons.
 fn plain_unlit(r: &InstanceRaw) -> bool {
+    (r.params[2] as u32) & 1 == 1 && !is_terrain(r) && plain_surface(r)
+}
+
+/// An instance's tiling (`tile_flags`) is none or a UV window without
+/// hexagons or anti-tiling: what `fs_unlit` can draw.
+fn plain_surface(r: &InstanceRaw) -> bool {
     let flags = (r.rim[3] + 0.5) as u32;
     let mode = flags & 3;
     let antitile = (flags >> 14) & 63;
-    (r.params[2] as u32) & 1 == 1 && !is_terrain(r) && mode != 2 && antitile == 0
+    mode != 2 && antitile == 0
 }
 
 /// Pack a model matrix + a full [`MaterialParams`] into an `InstanceRaw`, computing

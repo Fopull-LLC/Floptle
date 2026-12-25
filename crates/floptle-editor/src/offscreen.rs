@@ -1685,6 +1685,7 @@ impl Editor {
             headless_mark!("opaque + lighting");
             raster.defer_scene_readers(glass);
             raster.set_surface_fog(rm.surface_fog());
+            raster.set_lean_shaders(self.project.lean_shaders != Some(false));
             // With clouds, the blended surfaces wait for them — see below.
             let clouded = cloud_frame.is_some() && self.clouds.is_some();
             raster.defer_blended(clouded);

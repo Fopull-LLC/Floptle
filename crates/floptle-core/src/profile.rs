@@ -568,6 +568,119 @@ pub struct Counts {
     /// a draw with another. `draws` far above the number of distinct meshes
     /// is the symptom; this is the cause.
     pub unbatched: Unbatched,
+    /// Which fragment shader the colour pass drew each bucket through: the
+    /// lean sprite shader or the full one, and why each full draw was not
+    /// lean. Recorded with the encode counts, for the same view.
+    pub shader_paths: ShaderPaths,
+}
+
+/// The colour pass's draws by the shader they went through.
+///
+/// A bucket whose instances are all unlit, none of them terrain or a tiled
+/// triplanar or hex surface, draws through the lean sprite shader
+/// (`fs_unlit`) in a frame with no fog and no atmosphere; everything else
+/// draws through the full one (`fs`). A `.flsl` material draws through its
+/// build with the fog compiled out in such a frame, its full build otherwise.
+/// The choice is the renderer's own; these counts make it visible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShaderPaths {
+    /// Draws (and the instances they carried) through the lean sprite shader.
+    pub lean_draws: u32,
+    pub lean_instances: u32,
+    /// Draws (and instances) through the full shader, blended and skinned
+    /// ones included.
+    pub full_draws: u32,
+    pub full_instances: u32,
+    /// `.flsl` material draws (and instances) with the fog compiled out…
+    pub flsl_fogless_draws: u32,
+    pub flsl_fogless_instances: u32,
+    /// …and in their full build: a frame with fog or air, a skinned draw, or
+    /// lean shaders switched off.
+    pub flsl_full_draws: u32,
+    pub flsl_full_instances: u32,
+    /// Why each full draw was not lean, one reason a draw.
+    pub full_because: FullBecause,
+}
+
+/// Why a draw went through the full shader rather than the lean one. Each
+/// full draw counts under the first reason that applies, in this order:
+/// `forced`, `fog`, then what its bucket holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FullBecause {
+    /// Lean shaders are switched off (`lean_shaders` in project.ron, or
+    /// `app.setLeanShaders(false)`).
+    pub forced: u32,
+    /// The frame has fog or an atmosphere over its surfaces, which only the
+    /// full shader draws.
+    pub fog: u32,
+    /// The bucket holds a terrain chunk or a tiled surface (triplanar, hex or
+    /// anti-tiled).
+    pub terrain: u32,
+    /// The bucket holds a lit instance (3D lighting: not `unlit`).
+    pub lit: u32,
+    /// A skinned mesh: the skinned pipelines have no lean build.
+    pub skinned: u32,
+    /// Unlit, but drawn in a pass whose depth the prepass primed, which draws
+    /// every opaque bucket through the full shader's primed build.
+    pub prepass: u32,
+    /// Unlit, but bound to a texture array, which has no lean build.
+    pub array: u32,
+}
+
+impl FullBecause {
+    /// Every reason by the name `perf.counts().fullBecause` gives it.
+    pub fn reasons(&self) -> [(&'static str, u32); 7] {
+        [
+            ("forced", self.forced),
+            ("fog", self.fog),
+            ("terrain", self.terrain),
+            ("lit", self.lit),
+            ("skinned", self.skinned),
+            ("prepass", self.prepass),
+            ("array", self.array),
+        ]
+    }
+
+    /// Fold `o` in.
+    pub fn add(&mut self, o: &FullBecause) {
+        self.forced += o.forced;
+        self.fog += o.fog;
+        self.terrain += o.terrain;
+        self.lit += o.lit;
+        self.skinned += o.skinned;
+        self.prepass += o.prepass;
+        self.array += o.array;
+    }
+}
+
+impl ShaderPaths {
+    /// Fold `o` in.
+    pub fn add(&mut self, o: &ShaderPaths) {
+        self.lean_draws += o.lean_draws;
+        self.lean_instances += o.lean_instances;
+        self.full_draws += o.full_draws;
+        self.full_instances += o.full_instances;
+        self.flsl_fogless_draws += o.flsl_fogless_draws;
+        self.flsl_fogless_instances += o.flsl_fogless_instances;
+        self.flsl_full_draws += o.flsl_full_draws;
+        self.flsl_full_instances += o.flsl_full_instances;
+        self.full_because.add(&o.full_because);
+    }
+
+    /// One line for a readout: `lean 18 / full 3 (lit 2, fog 1)`, with the
+    /// material shaders after it when any drew.
+    pub fn summary(&self) -> String {
+        let mut s = format!("lean {} / full {}", self.lean_draws, self.full_draws);
+        let why: Vec<String> =
+            self.full_because.reasons().iter().filter(|(_, n)| *n > 0).map(|(k, n)| format!("{k} {n}")).collect();
+        if !why.is_empty() {
+            s.push_str(&format!(" ({})", why.join(", ")));
+        }
+        if self.flsl_fogless_draws + self.flsl_full_draws > 0 {
+            s.push_str(&format!("; shaders fogless {} / full {}", self.flsl_fogless_draws, self.flsl_full_draws));
+        }
+        s
+    }
 }
 
 /// Single-instance draws by the reason they did not join a batch.

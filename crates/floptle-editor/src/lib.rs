@@ -243,6 +243,8 @@ mod stacked_sprite_light_tests;
 #[cfg(all(test, feature = "editor-ui"))]
 mod batching_tests;
 #[cfg(all(test, feature = "editor-ui"))]
+mod lean_shader_tests;
+#[cfg(all(test, feature = "editor-ui"))]
 mod warm_tests;
 #[cfg(feature = "editor-ui")]
 mod lua_format;

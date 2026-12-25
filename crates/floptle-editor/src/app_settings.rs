@@ -201,6 +201,7 @@ impl crate::Editor {
             texture_quality: self.raster.as_ref().map_or(0, |r| r.texture_quality()),
             anisotropy: self.project.anisotropy_resolved(),
             light_2d_quality: u32::from(self.project.light_2d_quality.unwrap_or(0).min(2)),
+            lean_shaders_off: self.project.lean_shaders == Some(false),
             svg_cache: self.svg_cache_info(),
             texture_stream: self.texture_stream_info(),
             frame_cap: self.frame_cap,
@@ -303,6 +304,11 @@ impl crate::Editor {
         // the renderer before the 2D lighting pass.
         if let Some(q) = req.light_2d_quality {
             self.project.light_2d_quality = u8::try_from(q.min(2)).ok();
+        }
+        // The same for the lean shaders: each draw path hands the switch to
+        // the renderer with the fog.
+        if let Some(on) = req.lean_shaders {
+            self.project.lean_shaders = Some(on);
         }
         if let Some(n) = req.anisotropy {
             self.project.anisotropy = u8::try_from(n).ok();

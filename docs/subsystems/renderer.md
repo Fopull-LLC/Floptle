@@ -363,6 +363,33 @@ So, in a frame with no fog and no air over its surfaces
 Change `fs`'s unlit return and `fs_unlit` together:
 `tests/unlit_draws_match_without_fog.rs` draws both and wants the same pixels.
 
+**The choice is counted.** It is automatic, so the colour pass records which
+shader each draw went through (`EncodeStats::shader_paths`, a
+`floptle_core::profile::ShaderPaths`), and the editor publishes it with the
+other encode counts (`note_render_parts`) as `perf.counts()`:
+`leanDraws`/`leanInstances` through `fs_unlit`, `fullDraws`/`fullInstances`
+through `fs` (blended and skinned included), and `flslFoglessDraws`,
+`flslFullDraws` (and their `Instances`) for material shaders. `fullBecause`
+gives one reason a full draw, the first that applies: `forced`, `fog`, then
+what the bucket holds, `terrain` (a chunk, or triplanar, hex or anti-tiled
+tiling) or `lit`; and for buckets that have no lean build whatever they hold,
+`skinned`, `prepass` (opaque buckets after a depth prepass draw through the
+primed build of `fs`) and `array` (texture-array buckets). The reason is read
+per bucket, from its first instance that is not plain unlit, so a lit bucket
+costs one look, as the routing did before. The editor's Performance panel shows
+it as one line, `shaders: lean 18 / full 3 (lit 2, fog 1)`, and `floptle shot
+--timing` prints the same.
+
+**Switching it off.** `Raster::set_lean_shaders(false)` draws everything
+through the full builds, `fs` and every material shader with its fog compiled
+in, and counts each draw `forced`. The project's `lean_shaders: Some(false)`
+sets it (unset is on), and a script overrides it for the run with
+`app.setLeanShaders(bool)` / `app.leanShaders()`. It is an A/B switch for
+timing the two against each other and for ruling the lean builds out of a
+rendering bug: the picture is the same either way.
+`tests/shader_paths_are_counted.rs` holds the counts and the switch, and the
+editor's `lean_shader_tests` the project setting and the script.
+
 ## 7. Out of scope
 
 We are lightweight — **not Unreal, not photoreal**. Explicitly *not* doing:

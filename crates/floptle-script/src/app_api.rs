@@ -133,6 +133,10 @@ pub struct AppInfo {
     pub anisotropy: u32,
     /// 2D lighting quality: 0 High, 1 Medium, 2 Low (see [`LIGHT_2D_QUALITIES`]).
     pub light_2d_quality: u32,
+    /// Lean shaders switched off (`lean_shaders: Some(false)` in project.ron,
+    /// or `app.setLeanShaders(false)`): everything draws through the full
+    /// shaders. Stored this way round so the default is on.
+    pub lean_shaders_off: bool,
     /// The vector picture cache: its settings and what it holds.
     pub svg_cache: SvgCacheInfo,
     /// Texture streaming: its settings and what it holds.
@@ -252,6 +256,8 @@ pub struct AppRequests {
     pub anisotropy: Option<u32>,
     /// 2D lighting quality, from `app.setLight2dQuality` (0 High, 1 Medium, 2 Low).
     pub light_2d_quality: Option<u32>,
+    /// Lean shaders on or off, from `app.setLeanShaders`.
+    pub lean_shaders: Option<bool>,
     /// New vector picture cache settings, from `app.setSvgCache`.
     pub svg_cache: Option<SvgCacheRequest>,
     /// New texture streaming settings, from `app.setTextureStreaming`.
@@ -368,6 +374,7 @@ impl AppRequests {
             && self.texture_quality.is_none()
             && self.anisotropy.is_none()
             && self.light_2d_quality.is_none()
+            && self.lean_shaders.is_none()
             && self.svg_cache.is_none()
             && self.texture_stream.is_none()
     }
@@ -648,6 +655,31 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
                 };
                 r.borrow_mut().light_2d_quality = Some(n as u32);
                 i.borrow_mut().light_2d_quality = n as u32;
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        // app.leanShaders() / app.setLeanShaders(on): whether the renderer
+        // may draw through its lean builds (the sprite shader for unlit
+        // buckets, material shaders with the fog compiled out) in frames
+        // without fog. Off draws everything through the full shaders: an A/B
+        // switch for comparing the two, never needed for a correct picture.
+        // perf.counts().fullBecause.forced counts the draws it moved.
+        let i = info.clone();
+        t.set("leanShaders", lua.create_function(move |_, ()| Ok(!i.borrow().lean_shaders_off))?)?;
+        let (r, i) = (req.clone(), info.clone());
+        t.set(
+            "setLeanShaders",
+            lua.create_function(move |_, on: mlua::Value| {
+                let mlua::Value::Boolean(on) = on else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setLeanShaders({}) — takes true or false",
+                        on.type_name()
+                    )));
+                };
+                r.borrow_mut().lean_shaders = Some(on);
+                i.borrow_mut().lean_shaders_off = !on;
                 Ok(())
             })?,
         )?;
@@ -1286,6 +1318,24 @@ mod tests {
         let err = lua.load("app.setLight2dQuality(\"Ultra\")").exec().unwrap_err().to_string();
         assert!(err.contains("High") && err.contains("Low"), "{err}");
         assert_eq!(req.borrow().light_2d_quality, Some(0), "a refused name changed the request");
+    }
+
+    /// **`app.setLeanShaders` queues the switch and reads it back; lean is
+    /// the default.** Only a boolean is taken.
+    #[test]
+    fn set_lean_shaders_queues_and_reads_back() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::default();
+        let req: SharedAppRequests = Rc::default();
+        install(&lua, &info, &req).unwrap();
+        assert!(lua.load("return app.leanShaders()").eval::<bool>().unwrap(), "lean shaders should start on");
+        assert!(req.borrow().is_empty());
+        assert!(!lua.load("app.setLeanShaders(false) return app.leanShaders()").eval::<bool>().unwrap());
+        assert_eq!(req.borrow().lean_shaders, Some(false));
+        assert!(!req.borrow().is_empty(), "a lean-shader request read as an empty frame");
+        assert!(lua.load("app.setLeanShaders(true) return app.leanShaders()").eval::<bool>().unwrap());
+        assert_eq!(req.borrow().lean_shaders, Some(true));
+        assert!(lua.load("app.setLeanShaders(\"off\")").exec().is_err(), "a string was taken for a boolean");
     }
 
     /// **`app.setTextureStreaming{...}` queues what it was given, reads it

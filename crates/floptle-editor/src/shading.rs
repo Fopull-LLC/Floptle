@@ -1530,6 +1530,7 @@ pub(crate) fn note_render_parts(
     c.encode_index_sets = e.index_sets;
     c.encode_skipped = e.skipped;
     c.encode_submits = e.submits;
+    c.shader_paths = e.shader_paths;
     prof.set_counts(c);
 }
 

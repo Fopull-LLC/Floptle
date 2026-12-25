@@ -4105,6 +4105,15 @@ pub struct ProjectConfigDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light_2d_quality: Option<u8>,
 
+    /// Whether the renderer may draw through its lean shader builds: the
+    /// sprite shader for buckets of unlit sprites, and `.flsl` materials with
+    /// the fog compiled out, in frames without fog or air. `None` is on.
+    /// `Some(false)` draws everything through the full shaders, for comparing
+    /// the two or ruling the lean ones out while debugging; the picture is
+    /// the same either way. A script overrides it with `app.setLeanShaders`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lean_shaders: Option<bool>,
+
     /// How much detail a reflection probe's capture keeps.
     ///
     /// A probe's picture spans a full turn across its width, so its width is the
@@ -4361,6 +4370,7 @@ impl ProjectConfigDoc {
             stream_regions: None,
             texture_unload_seconds: None,
             light_2d_quality: None,
+            lean_shaders: None,
             probe_detail: ProbeDetailDoc::default(),
             matter: true,
             title: None,

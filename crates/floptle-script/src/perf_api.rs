@@ -704,6 +704,24 @@ fn counts_table(lua: &Lua, c: &Counts) -> mlua::Result<Table> {
     // draws mean every draw binds its own objects.
     out.set("encodePasses", c.encode_passes)?;
     out.set("encodeDraws", c.encode_draws)?;
+    // Which fragment shader the colour pass drew through: the lean sprite
+    // shader or the full one, and why each full draw was not lean; material
+    // shaders with the fog compiled out or in full. The renderer chooses on
+    // its own; these say what it chose.
+    let sp = &c.shader_paths;
+    out.set("leanDraws", sp.lean_draws)?;
+    out.set("fullDraws", sp.full_draws)?;
+    out.set("leanInstances", sp.lean_instances)?;
+    out.set("fullInstances", sp.full_instances)?;
+    let why = lua.create_table()?;
+    for (k, n) in sp.full_because.reasons() {
+        why.set(k, n)?;
+    }
+    out.set("fullBecause", why)?;
+    out.set("flslFoglessDraws", sp.flsl_fogless_draws)?;
+    out.set("flslFullDraws", sp.flsl_full_draws)?;
+    out.set("flslFoglessInstances", sp.flsl_fogless_instances)?;
+    out.set("flslFullInstances", sp.flsl_full_instances)?;
     out.set("encodePipelineSets", c.encode_pipeline_sets)?;
     out.set("encodeBindSets", c.encode_bind_sets)?;
     out.set("encodeVertexSets", c.encode_vertex_sets)?;
@@ -959,6 +977,37 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!((opaque, total, n, missing), (7.25, 9.0, 2, true));
+    }
+
+    /// **The lean/full shader split reaches a script**: draws and instances
+    /// each way, and why the full draws were not lean.
+    #[test]
+    fn shader_paths_read_back_in_the_counts() {
+        use floptle_core::profile::{FullBecause, ShaderPaths};
+        let (lua, p) = host();
+        p.borrow_mut().enable(true);
+        p.borrow_mut().set_counts(Counts {
+            shader_paths: ShaderPaths {
+                lean_draws: 22,
+                lean_instances: 140,
+                full_draws: 3,
+                full_instances: 5,
+                flsl_fogless_draws: 2,
+                flsl_full_draws: 1,
+                full_because: FullBecause { lit: 2, fog: 1, ..Default::default() },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let got: (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) = lua
+            .load(
+                "local c = perf.counts() local w = c.fullBecause \
+                 return c.leanDraws, c.fullDraws, c.leanInstances, c.fullInstances, w.lit, w.fog, w.terrain + w.forced, \
+                 c.flslFoglessDraws, c.flslFullDraws, c.flslFoglessInstances",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(got, (22, 3, 140, 5, 2, 1, 0, 2, 1, 0));
     }
 
     #[test]
