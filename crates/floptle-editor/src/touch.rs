@@ -196,6 +196,23 @@ impl crate::Editor {
         self.input_mouse_delta.1 += dy;
     }
 
+    /// A finger from the window itself (not one a script simulated).
+    ///
+    /// **A finger landing is a touch screen's click**, so it hands the pointer
+    /// back to the game the way a mouse press does in the player. A phone has
+    /// no mouse to press: the window losing focus (another app, the
+    /// notification shade, the page's own text field for the on-screen
+    /// keyboard) freed the pointer, and nothing on a touch screen could ever
+    /// take it back. Every action bound to a mouse button then read as up for
+    /// the rest of the session, a touch HUD's simulated presses of them
+    /// included, while the ones bound to keys carried on working.
+    pub(crate) fn note_window_touch(&mut self, id: u64, phase: Phase, x: f32, y: f32, pressure: Option<f32>) {
+        if phase == Phase::Began {
+            self.set_cursor_freed(false);
+        }
+        self.note_touch(id, phase, x, y, pressure);
+    }
+
     /// One touch event from the window, in the window's pixel space.
     ///
     /// A finger landing while no other finger works the UI moves the pointer
@@ -317,6 +334,46 @@ mod tests {
         assert_eq!(s.len(), 2, "two simulated fingers are two fingers");
         let s = step(&mut ed, Sim::Touch(2, Some((60.0, 12.0)), false));
         assert_eq!((s[0].phase, s[1].phase, s[1].x), ("held", "ended", 60.0));
+    }
+
+    /// **A touch HUD's attack button still attacks after the phone looked
+    /// away.** Its attack is an action bound to the left mouse button, pressed
+    /// with `input.simulate{ action = ... }`. The window losing focus frees
+    /// the pointer, which takes the mouse out of the action layer; on a phone
+    /// only a finger can hand it back, so a finger on the window must.
+    #[test]
+    fn a_finger_on_the_window_gives_back_the_mouse_a_lost_focus_took() {
+        use floptle_input::{Action, Binding, Domain, InputMap, MouseButton, Source};
+        use floptle_script::SimulatedInput as Sim;
+        let mut ed = crate::Editor { playing: true, ..Default::default() };
+        ed.script_host.set_input_map(InputMap {
+            actions: vec![Action { name: "Fire".into(), bindings: vec![Binding::new(Source::Mouse(MouseButton::Left))] }],
+            ..Default::default()
+        });
+        let press = |ed: &mut crate::Editor, down: bool| {
+            ed.script_host.simulate_input(Sim::Source(Source::Mouse(MouseButton::Left), down));
+            ed.apply_simulated_input();
+            ed.resolve_tick_actions(1.0 / 60.0, true);
+            ed.script_host.input_system().borrow().just_pressed(Domain::Tick, 0, "Fire")
+        };
+        assert!(press(&mut ed, true), "the attack button attacks");
+        press(&mut ed, false);
+
+        ed.set_cursor_freed(true); // Focused(false): the player switched apps and back
+        assert!(!press(&mut ed, true), "a freed pointer keeps the mouse from the game");
+        press(&mut ed, false);
+
+        // The attack button's own finger lands, through the window.
+        ed.note_window_touch(5, Phase::Began, 900.0, 400.0, None);
+        assert!(!ed.cursor_freed, "a finger is a touch screen's click: the pointer is the game's again");
+        assert!(press(&mut ed, true), "and the attack button attacks again");
+        press(&mut ed, false);
+
+        // A script's simulated finger is not the player's hand, and leaves an
+        // Escape alone.
+        ed.set_cursor_freed(true);
+        ed.note_touch(6, Phase::Began, 10.0, 10.0, None);
+        assert!(ed.cursor_freed, "a simulated finger does not hand the pointer over");
     }
 
     /// **A finger lands where it is on the picture, whatever the browser's

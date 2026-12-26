@@ -387,7 +387,7 @@ impl ApplicationHandler for Player {
                 };
                 let pressure = t.force.map(|f| f.normalized() as f32);
                 let (x, y) = self.surface_point(t.location.x, t.location.y);
-                self.ed.note_touch(t.id, phase, x as f32, y as f32, pressure);
+                self.ed.note_window_touch(t.id, phase, x as f32, y as f32, pressure);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
