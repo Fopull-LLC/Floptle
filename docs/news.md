@@ -1,5 +1,12 @@
 ## Just shipped
 
+**v0.122.0-rc9 — "Open Studio"** (beta). A game is quick to open and smooth
+to play. A desktop window opens and answers within seconds while the big
+shaders build behind it, and frames no longer stall twice a second. In a
+browser the GPU is no longer held at boot, touch lands where the finger is, a
+page can go full screen, a phone can type, and an on-screen button keeps
+working after the page loses focus.
+
 **v0.122.0-rc8 — "Open Studio"** (beta). A 2D game plays on an
 integrated laptop GPU. Sprites draw through a shader made for them, not the
 full surface shader, whose fog and lighting made an Intel HD 620 spend 88 ms
