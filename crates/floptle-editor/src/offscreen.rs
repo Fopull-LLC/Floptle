@@ -308,6 +308,7 @@ impl Editor {
         // Before the clock is read, so the frame's dt is the paced one.
         // The frame's own work starts here; the time before it, back to the
         // last frame's end, was the window system and the OS.
+        self.frame_log_begin();
         self.script_host.profile().borrow_mut().begin_frame();
         // The pacing, the clock, the UI styles, the draw's reset and the map
         // and tilemap syncs: named `frameSetup` inside `untimed` (a frame cap's
@@ -473,6 +474,7 @@ impl Editor {
         // The frame is over: fold every bucket into its history, once, exactly
         // as the editor frame does.
         self.end_profile_frame();
+        self.frame_log_end();
         shot.map(|px| (px, w, h))
     }
 

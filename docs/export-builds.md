@@ -435,6 +435,13 @@ of the frames that were actually on the screen, one of which has the flash in
 it. The dump costs a readback per frame and writes about two megabytes per
 frame, so it is for a minute of reproducing something, not for playing.
 
+`FLOPTLE_FRAME_LOG=<file>` is for a hitch that comes and goes. A build (the
+exported player, or `floptle-player <project>`) appends one tab-separated line
+per frame to `<file>`: its wall time, the main thread's CPU time, every perf
+bucket, the fixed ticks run, the render scale and the named parts over a
+millisecond. The profiler is held on while it writes. A minute of play is a few
+thousand lines that say which phase spikes, and how often.
+
 ## Multi-device LAN testing
 
 1. Export (or copy the repo and use `--play`).

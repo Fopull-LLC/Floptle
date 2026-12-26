@@ -59,6 +59,7 @@ mod anim;
 mod app_settings;
 mod touch;
 mod tick_blend;
+mod frame_log;
 mod frame_pace;
 mod model_textures;
 #[cfg(feature = "editor-ui")]
@@ -2690,6 +2691,8 @@ struct Editor {
     ui_style_files: Vec<(std::path::PathBuf, Option<SystemTime>)>,
     /// `elapsed` at the last style-file scan (rate-limits the directory walk).
     ui_style_poll: f32,
+    /// Walks the project for style files off the frame after the first scan.
+    ui_style_watch: Option<ui_game::StyleWatch>,
     /// The ◫ UI tab: what's on the canvas, how it's framed, and the guides.
     #[cfg(feature = "editor-ui")]
     ui_design: ui_design::UiDesignState,
@@ -4187,6 +4190,9 @@ struct Editor {
     /// Every output as of the last refresh read, so a frame held to another
     /// output's clock can be named.
     refresh_outputs: Vec<perf_readout::OutputInfo>,
+    /// Reads the outputs off the frame once the refresh is settled; see
+    /// [`perf_readout::RefreshWatch`]. Started with the first window.
+    refresh_watch: Option<perf_readout::RefreshWatch>,
     /// Banked (raw − snapped) dt, folded back ≤0.25 ms/frame — keeps long-term
     /// time wall-clock exact under dt snapping.
     dt_snap_error: f32,

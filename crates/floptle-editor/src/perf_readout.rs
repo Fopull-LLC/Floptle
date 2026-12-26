@@ -327,6 +327,87 @@ impl OutputInfo {
     }
 }
 
+/// One look at the outputs: where the window is, the output it is on, and
+/// every output.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OutputRead {
+    pub(crate) rect: Option<[i64; 4]>,
+    pub(crate) current: Option<OutputInfo>,
+    pub(crate) outputs: Vec<OutputInfo>,
+}
+
+impl OutputRead {
+    pub(crate) fn of(w: &winit::window::Window) -> Self {
+        Self {
+            outputs: w.available_monitors().map(|m| OutputInfo::of(&m)).collect(),
+            current: w.current_monitor().map(|m| OutputInfo::of(&m)),
+            rect: window_rect(w),
+        }
+    }
+}
+
+/// Reads the outputs on a thread of its own, every [`Self::EVERY`], so a
+/// display whose refresh changes under a window that never moved (a laptop
+/// unplugged, a rate changed in the system settings) is still seen, without
+/// the frame paying for the look.
+///
+/// **Why not on the frame.** A look at the outputs is the system's display
+/// configuration, not a value in memory. On Windows, winit asks
+/// `EnumDisplayMonitors`, then `GetMonitorInfoW` and
+/// `EnumDisplaySettingsExW` for each monitor, twice over (all of them, then
+/// the window's), and the display-settings call goes to the graphics driver:
+/// milliseconds on some machines, tens on others. Asked every 60th frame,
+/// that is a hitch about once a second for a whole session, the smooth
+/// second and the stutter that a player sees and no profile of the game's
+/// own work explains. The thread holds the window weakly, and stops when the
+/// window or the watch is gone.
+///
+/// Not on macOS, where winit answers these on the main thread only, nor in
+/// a browser, which has no threads. There the frame keeps its own poll.
+pub(crate) struct RefreshWatch {
+    latest: std::sync::Arc<std::sync::Mutex<Option<OutputRead>>>,
+    /// Dropping it stops the thread.
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+impl RefreshWatch {
+    /// How often the thread looks.
+    pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+    pub(crate) const SUPPORTED: bool = !cfg!(any(target_arch = "wasm32", target_os = "macos"));
+
+    pub(crate) fn start(window: &std::sync::Arc<winit::window::Window>) -> Self {
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        #[cfg(not(any(target_arch = "wasm32", target_os = "macos")))]
+        {
+            let weak = std::sync::Arc::downgrade(window);
+            let out = latest.clone();
+            let spawned = std::thread::Builder::new().name("floptle-outputs".into()).spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(Self::EVERY) {
+                    let Some(w) = weak.upgrade() else { return };
+                    let read = OutputRead::of(&w);
+                    drop(w);
+                    if let Ok(mut l) = out.lock() {
+                        *l = Some(read);
+                    }
+                }
+            });
+            if spawned.is_err() {
+                floptle_say::say_err!("could not start the display watcher; the refresh rate is read once");
+            }
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "macos"))]
+        let _ = (window, stopped);
+        Self { latest, _stop: stop }
+    }
+
+    /// The newest read since the last take, if there is one.
+    pub(crate) fn take(&self) -> Option<OutputRead> {
+        self.latest.lock().ok()?.take()
+    }
+}
+
 /// The window's outer rectangle, where the platform says where it is: X11,
 /// Windows and macOS do, Wayland never does.
 pub(crate) fn window_rect(w: &winit::window::Window) -> Option<[i64; 4]> {
@@ -1070,12 +1151,30 @@ impl Editor {
     /// Re-read the display's refresh period from the output the window is
     /// on, without throwing away a good one. See [`window_output`] for which
     /// output that is, and [`chosen_refresh`] for what a non-answer keeps.
+    ///
+    /// On the frame, so only where the answer is needed now: until the first
+    /// read is confirmed, and when the window has moved. The once-a-second
+    /// look for a display whose rate changed under a still window is
+    /// [`RefreshWatch`]'s, off the frame.
     pub(crate) fn reread_refresh_period(&mut self) {
         let Some(w) = self.window.as_ref() else { return };
-        let outputs: Vec<OutputInfo> = w.available_monitors().map(|m| OutputInfo::of(&m)).collect();
-        let current = w.current_monitor().map(|m| OutputInfo::of(&m));
-        let rect = window_rect(w);
-        self.apply_refresh_read(rect, current, outputs);
+        let read = OutputRead::of(w);
+        self.apply_refresh_read(read.rect, read.current, read.outputs);
+    }
+
+    /// Fold in what the watcher last read, if it read anything new, starting
+    /// it the first time there is a window to watch. `false` where outputs
+    /// cannot be read off the main thread, and the frame keeps polling.
+    pub(crate) fn take_watched_refresh(&mut self) -> bool {
+        if !RefreshWatch::SUPPORTED {
+            return false;
+        }
+        let Some(w) = self.window.as_ref() else { return false };
+        let watch = self.refresh_watch.get_or_insert_with(|| RefreshWatch::start(w));
+        if let Some(read) = watch.take() {
+            self.apply_refresh_read(read.rect, read.current, read.outputs);
+        }
+        true
     }
 
     /// What [`Self::reread_refresh_period`] does with the platform's answers,

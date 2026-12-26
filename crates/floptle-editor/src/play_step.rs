@@ -289,17 +289,28 @@ impl Editor {
     /// is banked and folded back a hair per frame, so long-term time stays
     /// wall-clock exact (a fast clip on the bank absorbs one-off stalls).
     pub(crate) fn smooth_dt(&mut self, raw: f32) -> f32 {
-        // (Re)read the monitor's refresh rate occasionally — cheap, and the
-        // window can move between monitors.
+        // (Re)read the monitor's refresh rate: the window can move between
+        // monitors, and a monitor can change its rate. Once settled, a display
+        // watcher keeps the read fresh off the frame where the platform has
+        // one, because a read is not cheap everywhere; see `RefreshWatch`.
+        let watched = self.take_watched_refresh();
         if self.refresh_poll == 0 {
+            let t0 = floptle_core::profile::Span::new();
             self.reread_refresh_period();
-            // 60 frames once the window's own output has answered, or where no
+            self.script_host.profile().borrow_mut().record_wait("refreshPoll", t0.ms());
+            // Settled once the window's own output has answered, or where no
             // output says its rate at all (a browser). Until then every frame:
             // a Wayland window has no output until it is first shown, and
             // every frame spent on the guess is a frame a game's
-            // `app.refreshRate()` reads it.
+            // `app.refreshRate()` reads it. Settled, the frame asks again only
+            // when the window moves (`note_window_moved`) where a watcher
+            // looks for it, and every 60 frames where none can.
             let settled = self.refresh.confirmed || self.refresh_outputs.iter().all(|o| o.mhz.is_none());
-            self.refresh_poll = if settled { 60 } else { 1 };
+            self.refresh_poll = match (settled, watched) {
+                (false, _) => 1,
+                (true, true) => u32::MAX,
+                (true, false) => 60,
+            };
         }
         self.refresh_poll -= 1;
         let period = self.refresh_period;

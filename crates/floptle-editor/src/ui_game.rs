@@ -506,11 +506,16 @@ impl Editor {
     /// A project with no style files gets empty ones and nothing changes. The
     /// engine ships neither.
     pub(crate) fn reload_ui_styles(&mut self) {
+        let files = Self::scan_ui_style_files(&self.project_root);
+        self.load_ui_styles(files);
+    }
+
+    /// [`Self::reload_ui_styles`] from a scan already made.
+    fn load_ui_styles(&mut self, files: Vec<(std::path::PathBuf, Option<floptle_core::time::SystemTime>)>) {
         let mut tokens = floptle_ui::Tokens::default();
         let mut sheet = floptle_ui::StyleSheet::default();
         let mut clashes = Vec::new();
         let (mut tokens_failed, mut styles_failed) = (false, false);
-        let files = Self::scan_ui_style_files(&self.project_root);
         for (path, _) in &files {
             let Ok(text) = floptle_vfs::read_to_string(path) else { continue };
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
@@ -588,7 +593,7 @@ impl Editor {
 
     /// Every `*.tokens.ron` / `*.uistyle.ron` under the project, sorted, with
     /// its mtime — the load list and the hot-reload signature.
-    fn scan_ui_style_files(
+    pub(crate) fn scan_ui_style_files(
         root: &std::path::Path,
     ) -> Vec<(std::path::PathBuf, Option<floptle_core::time::SystemTime>)> {
         fn walk(
@@ -629,6 +634,17 @@ impl Editor {
     /// because this walks directories rather than watching them — and the
     /// payoff is the loop the whole style system exists for: edit a token,
     /// watch every screen in the project repaint.
+    ///
+    /// **The walk is off the frame** once the first scan is done. It visits
+    /// every folder of the project, and a game's project is a thousand of
+    /// them: about 8 ms on Linux with the folders cached, several times that
+    /// on Windows, where a build ships the project folder as it is. On the
+    /// frame, every half second, that was a missed refresh twice a second for
+    /// the whole session (a build's "smooth, then a stutter, over and over").
+    /// The first scan stays on the frame, so the first frame is styled; after
+    /// it a [`StyleWatch`] walks on a thread of its own and the frame only
+    /// compares what it found. A browser walks its bundle, which is memory,
+    /// on the frame as before.
     pub(crate) fn poll_ui_styles(&mut self, now: f32) {
         // `Editor` derives Default, so both of these start at 0.0 — the first
         // frame must therefore be treated as "never scanned" rather than
@@ -638,9 +654,21 @@ impl Editor {
             return;
         }
         self.ui_style_poll = now.max(f32::EPSILON);
+        let watching = self.ui_style_watch.as_ref().is_some_and(|w| w.root == self.project_root);
+        let found = if watching {
+            match self.ui_style_watch.as_ref().and_then(StyleWatch::take) {
+                Some(found) => found,
+                None => return,
+            }
+        } else {
+            let found = Self::scan_ui_style_files(&self.project_root);
+            let every = if self.player_mode { StyleWatch::EVERY_IN_A_BUILD } else { StyleWatch::EVERY };
+            self.ui_style_watch = StyleWatch::start(&self.project_root, every);
+            found
+        };
         // Signature covers adds, deletes, renames and edits in one comparison.
-        if Self::scan_ui_style_files(&self.project_root) != self.ui_style_files {
-            self.reload_ui_styles();
+        if found != self.ui_style_files {
+            self.load_ui_styles(found);
         }
     }
 
@@ -4621,5 +4649,91 @@ mod script_draw_scale_tests {
         ed.project.screen_draw_order = None;
         let (_, green, blue) = shot(&mut ed);
         assert!(green > 100 && blue > 100, "an old project's text went under its rect: green {green} px, blue {blue} px");
+    }
+}
+
+/// One look at the project's style files: each path with its mtime.
+type StyleFiles = Vec<(std::path::PathBuf, Option<floptle_core::time::SystemTime>)>;
+
+/// Walks the project for style files on a thread of its own, every `every`,
+/// for [`Editor::poll_ui_styles`] to compare. Dropping it stops the thread.
+pub(crate) struct StyleWatch {
+    root: std::path::PathBuf,
+    latest: std::sync::Arc<std::sync::Mutex<Option<StyleFiles>>>,
+    _stop: std::sync::mpsc::Sender<()>,
+}
+
+impl StyleWatch {
+    /// How often the editor looks.
+    pub(crate) const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+    /// How often a build looks: still live for whoever edits a sheet while
+    /// the game runs, at the pace the other hot reloads keep in a build.
+    pub(crate) const EVERY_IN_A_BUILD: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// `None` where there are no threads (a browser), or none could be
+    /// started: the frame then walks the files itself.
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn start(_root: &std::path::Path, _every: std::time::Duration) -> Option<Self> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn start(root: &std::path::Path, every: std::time::Duration) -> Option<Self> {
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (dir, out) = (root.to_path_buf(), latest.clone());
+        std::thread::Builder::new()
+            .name("floptle-ui-styles".into())
+            .spawn(move || {
+                use std::sync::mpsc::RecvTimeoutError;
+                while let Err(RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+                    let found = Editor::scan_ui_style_files(&dir);
+                    if let Ok(mut l) = out.lock() {
+                        *l = Some(found);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self { root: root.to_path_buf(), latest, _stop: stop })
+    }
+
+    /// The newest walk since the last take, if there is one.
+    fn take(&self) -> Option<StyleFiles> {
+        self.latest.lock().ok()?.take()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod style_watch_tests {
+    use crate::Editor;
+
+    /// **The frame does not walk the project for style files, after the
+    /// first time.** The first poll scans on the frame, so the first frame is
+    /// styled, and starts the watcher; a sheet added afterwards is found by
+    /// the watcher's walk and loaded by a later poll, with the frame never
+    /// walking again.
+    #[test]
+    fn style_files_are_walked_off_the_frame_after_the_first_scan() {
+        let dir = std::env::temp_dir().join(format!("floptle-style-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ui")).unwrap();
+        std::fs::write(dir.join("ui/a.uistyle.ron"), "{}").unwrap();
+        let mut ed = Editor { project_root: dir.clone(), ..Default::default() };
+        ed.poll_ui_styles(0.0);
+        assert_eq!(ed.ui_style_files.len(), 1, "the first poll did not scan on the frame");
+        assert!(ed.ui_style_watch.is_some(), "no watcher started after the first scan");
+        std::fs::write(dir.join("ui/b.uistyle.ron"), "{}").unwrap();
+        // The watcher walks every half second (the editor's pace); the frame
+        // polls every half second of its own clock.
+        let mut t = 0.0;
+        let start = std::time::Instant::now();
+        while ed.ui_style_files.len() < 2 && start.elapsed() < std::time::Duration::from_secs(10) {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            t += 0.6;
+            ed.poll_ui_styles(t);
+        }
+        assert_eq!(ed.ui_style_files.len(), 2, "a sheet added during play was never loaded");
+        drop(ed);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

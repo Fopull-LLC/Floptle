@@ -431,20 +431,56 @@ pub const FRAME_CAP_MAX: f32 = 1000.0;
 /// frames well inside the budget, so it settles rather than hunting. After a
 /// change it waits a quarter second: GPU timings land a few frames late, and
 /// the frames already in flight were drawn at the old scale.
+///
+/// **A step up that overran is not tried again a second and a half later.**
+/// A GPU whose frames sit near the budget at one scale and over it one step
+/// up would otherwise hunt between the two for the whole session: up after
+/// the calm, an overrun (a missed refresh, so a visible hitch) and a step
+/// back down, again and again, every two seconds or so, each step also
+/// re-making the scene's render targets. So the calm a step up needs doubles
+/// each time a step up is followed by an overrun within
+/// [`Self::FAILED_UP_SECS`], to at most [`Self::MAX_CALM_SECS`], and comes
+/// back to a second and a half once a step up has held for
+/// [`Self::HELD_UP_SECS`].
 #[derive(Clone, Debug)]
 pub struct DynamicResolution {
     pub spec: DynResSpec,
     scale: f32,
     calm_for: f32,
     hold: f32,
+    /// The calm a step up waits for now, seconds.
+    calm_needed: f32,
+    /// Seconds since the last step up, while it has not overrun; `None`
+    /// before any, and after one overran.
+    since_up: Option<f32>,
 }
 
 impl DynamicResolution {
     /// One step, as a fraction of the window.
     pub const STEP: f32 = 0.05;
+    /// The calm a step up waits for, seconds, before any step up has failed.
+    pub const CALM_SECS: f32 = 1.5;
+    /// The longest a step up waits after failing again and again.
+    pub const MAX_CALM_SECS: f32 = 24.0;
+    /// An overrun this soon after a step up means the step up failed.
+    pub const FAILED_UP_SECS: f32 = 4.0;
+    /// A step up that ran this long without an overrun held.
+    pub const HELD_UP_SECS: f32 = 10.0;
 
     pub fn new(spec: DynResSpec, scale: f32) -> Self {
-        Self { spec, scale: scale.clamp(spec.min, spec.max), calm_for: 0.0, hold: 0.0 }
+        Self {
+            spec,
+            scale: scale.clamp(spec.min, spec.max),
+            calm_for: 0.0,
+            hold: 0.0,
+            calm_needed: Self::CALM_SECS,
+            since_up: None,
+        }
+    }
+
+    /// The calm the next step up waits for, seconds.
+    pub fn calm_needed(&self) -> f32 {
+        self.calm_needed
     }
 
     pub fn scale(&self) -> f32 {
@@ -462,9 +498,17 @@ impl DynamicResolution {
             return None;
         }
         self.hold = (self.hold - dt).max(0.0);
+        if let Some(t) = self.since_up.as_mut() {
+            *t += dt;
+            if *t >= Self::HELD_UP_SECS {
+                self.since_up = None;
+                self.calm_needed = Self::CALM_SECS;
+            }
+        }
         let budget = self.budget_ms(period_ms);
         let quantize = |s: f32| (s / Self::STEP).round() * Self::STEP;
         let before = self.scale;
+        let mut up = false;
         if gpu_ms > budget {
             self.calm_for = 0.0;
             if self.hold > 0.0 {
@@ -472,18 +516,26 @@ impl DynamicResolution {
             }
             let want = quantize(self.scale * (budget / gpu_ms).sqrt()).min(self.scale - Self::STEP);
             self.scale = want.max(self.spec.min);
+            // The scale stepped up to overran: wait longer before trying it again.
+            if self.since_up.take().is_some_and(|t| t < Self::FAILED_UP_SECS) {
+                self.calm_needed = (self.calm_needed * 2.0).min(Self::MAX_CALM_SECS);
+            }
         } else if gpu_ms < budget * 0.7 {
             self.calm_for += dt;
-            if self.calm_for < 1.5 || self.hold > 0.0 {
+            if self.calm_for < self.calm_needed || self.hold > 0.0 {
                 return None;
             }
             self.calm_for = 0.0;
             self.scale = (quantize(self.scale) + Self::STEP).min(self.spec.max);
+            up = true;
         } else {
             self.calm_for = 0.0;
         }
         if (self.scale - before).abs() > 1e-4 {
             self.hold = 0.25;
+            if up {
+                self.since_up = Some(0.0);
+            }
             Some(self.scale)
         } else {
             self.scale = before;
@@ -1644,6 +1696,38 @@ mod tests {
         for _ in 0..144 * 5 {
             assert_eq!(e.update(budget * 0.85, period, dt), None, "moved while just inside the budget");
         }
+    }
+
+    /// **A GPU at the edge of a step does not hunt across it.** Frames with
+    /// headroom at 0.6 and over the budget at 0.65: the first step up comes
+    /// after the usual calm and overruns; each failed try doubles the calm the
+    /// next one waits for, so over a minute the scale changes a handful of
+    /// times rather than every two seconds. A step up that holds brings the
+    /// usual calm back.
+    #[test]
+    fn a_step_up_that_overruns_waits_longer_each_time() {
+        let period = 1000.0 / 60.0;
+        let dt = 1.0 / 60.0;
+        let mut d = DynamicResolution::new(spec(), 0.6);
+        let budget = d.budget_ms(period);
+        let gpu = |s: f32| if s > 0.62 { budget * 1.1 } else { budget * 0.6 };
+        let mut changes = 0;
+        for _ in 0..60 * 60 {
+            if d.update(gpu(d.scale()), period, dt).is_some() {
+                changes += 1;
+            }
+        }
+        // Calm 1.5, 3, 6, 12, 24, 24 s: five tries (ten changes) in a minute,
+        // where it used to be about thirty.
+        assert!(changes <= 10, "hunted: {changes} scale changes in a minute");
+        assert!(changes >= 4, "stopped trying to climb at all: {changes}");
+        assert!(d.calm_needed() > 10.0, "{}", d.calm_needed());
+        // The scene gets cheaper: a step up holds, and the next waits the usual calm.
+        for _ in 0..60 * 60 {
+            d.update(budget * 0.3, period, dt);
+        }
+        assert!((d.calm_needed() - DynamicResolution::CALM_SECS).abs() < 1e-5, "{}", d.calm_needed());
+        assert!((d.scale() - 1.0).abs() < 1e-4, "{}", d.scale());
     }
 
     /// The app calls: a cap reads back and refuses nonsense; dynamic
