@@ -457,6 +457,7 @@ struct InputCells {
     input_sys: crate::input_api::SharedInput,
     input_domain: crate::input_api::SharedDomain,
     mouse_lock: Rc<RefCell<Option<bool>>>,
+    text_input: Rc<std::cell::Cell<bool>>,
     reserved_keys: crate::ReservedKeys,
     input_sim: Rc<RefCell<Vec<crate::SimulatedInput>>>,
 }
@@ -474,6 +475,9 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
         Rc::new(std::cell::Cell::new(floptle_input::Domain::Frame));
     // Mouse-lock request channel (drained by the editor each frame). See the field docs.
     let mouse_lock: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
+    // Whether the game is taking text without a focused field (see
+    // `input.startTextInput`): read by the driver each frame.
+    let text_input: Rc<std::cell::Cell<bool>> = Rc::new(std::cell::Cell::new(false));
     // Keys the host keeps for itself, and which of them a script has already
     // been told about. The driver fills the list — the editor
     // reserves Play/Pause/Step; a headless test reserves nothing — and the
@@ -720,6 +724,31 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
             })
             .ok(),
         );
+        // Text entry without a field: a game that reads `input.typed()` itself
+        // (a console, a chat line, a search box it draws) says when it is
+        // listening, so a device with no keyboard of its own (a phone in a
+        // browser) can bring its on-screen one up. A focused UI field asks
+        // for it by itself; this is for everything else.
+        let ti = text_input.clone();
+        let _ = t.set(
+            "startTextInput",
+            lua.create_function(move |_, ()| {
+                ti.set(true);
+                Ok(())
+            })
+            .ok(),
+        );
+        let ti = text_input.clone();
+        let _ = t.set(
+            "stopTextInput",
+            lua.create_function(move |_, ()| {
+                ti.set(false);
+                Ok(())
+            })
+            .ok(),
+        );
+        let ti = text_input.clone();
+        let _ = t.set("isTextInput", lua.create_function(move |_, ()| Ok(ti.get())).ok());
         // The action layer sits on the same table, so a project can migrate
         // one call at a time: `input.key("w")` and `input.action("Jump")`
         // coexist for as long as a game wants them to.
@@ -862,6 +891,7 @@ fn install_input(lua: &Lua, logs: &Rc<RefCell<Vec<ScriptLog>>>) -> InputCells {
         input_sys,
         input_domain,
         mouse_lock,
+        text_input,
         reserved_keys,
         input_sim,
     }
@@ -3324,6 +3354,7 @@ impl ScriptHost {
             input_sys,
             input_domain,
             mouse_lock,
+            text_input,
             reserved_keys,
             input_sim,
         } = install_input(&lua, &logs);
@@ -4056,6 +4087,7 @@ impl ScriptHost {
             frame_step_request,
             physics_paused,
             mouse_lock,
+            text_input,
             reserved_keys,
             input_sim,
             profile,
@@ -6787,6 +6819,12 @@ impl ScriptHost {
     /// `Some(true)` = lock (grab + hide cursor), `Some(false)` = unlock, `None` = unchanged.
     pub fn take_mouse_lock(&self) -> Option<bool> {
         self.mouse_lock.borrow_mut().take()
+    }
+
+    /// Whether a script is taking text without a focused field
+    /// (`input.startTextInput()` until `input.stopTextInput()`).
+    pub fn text_input_wanted(&self) -> bool {
+        self.text_input.get()
     }
 
     /// Lend the sim's colliders to the script host for one frame so `raycast(...)` can see
@@ -11526,6 +11564,24 @@ mod host_tests {
             assert!(e.contains(says), "{bad}: {e}");
         }
         assert!(host.take_simulated_input().is_empty(), "a refused call queues nothing");
+    }
+
+    /// `input.startTextInput()` holds until `input.stopTextInput()`: the
+    /// driver reads it every frame (`text_input_wanted`) to bring an
+    /// on-screen keyboard up, and a script can ask where it stands.
+    #[test]
+    fn text_input_is_wanted_from_start_to_stop() {
+        let host = ScriptHost::new();
+        assert!(!host.text_input_wanted(), "nothing wanted before a script asks");
+        host.lua.load("input.startTextInput()").exec().unwrap();
+        assert!(host.text_input_wanted());
+        assert!(host.text_input_wanted(), "a state, not a one-frame request");
+        let on: bool = host.lua.load("return input.isTextInput()").eval().unwrap();
+        assert!(on);
+        host.lua.load("input.stopTextInput()").exec().unwrap();
+        assert!(!host.text_input_wanted());
+        let on: bool = host.lua.load("return input.isTextInput()").eval().unwrap();
+        assert!(!on);
     }
 
     /// The SDF field's slots read as one table each: what holds a slot, the

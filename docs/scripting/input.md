@@ -20,6 +20,7 @@ Available while playing.
 | `input.pressed("space")` | `true` only on the frame it goes **down** (an edge) |
 | `input.released("space")` | `true` only on the frame it goes **up** (an edge) |
 | `input.typed()` | the **characters** entered this frame, as a string (see below) |
+| `input.startTextInput()` / `input.stopTextInput()` | you are reading `input.typed()` with no UI field focused (a console, a chat line): a phone or tablet in a browser shows its on-screen keyboard until you stop. A focused UI field does this by itself |
 | `input.axis("a", "d")` | `-1` / `0` / `1` from a negative/positive key pair |
 | `input.button(1)` | mouse button held (`0` left, `1` right, `2` middle) |
 | `input.clicked(1)` | mouse button pressed this frame (an edge) |

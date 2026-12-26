@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
 <title>{{TITLE}}</title>
 <style>
   /* The page is the game's. Nothing here is the engine's look: a black ground,
@@ -35,10 +35,15 @@
   #crash textarea { display: none; width: 100%; height: 30vh; margin-top: 8px; background: #101016; color: #d8d8e0; border: 1px solid #2a2a34; font: 12px/1.4 ui-monospace, monospace; -webkit-user-select: text; user-select: text; }
   #crash.open textarea { display: block; }
   a { color: #d8d8e0; }
+  /* The box a phone's keyboard types into (see floptleTextInput): on the
+     page, so it can have the focus, and nowhere anyone sees it. 16px, or an
+     iPhone zooms the page in when it takes the focus. */
+  #keys { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; margin: 0; opacity: 0; font-size: 16px; color: transparent; background: transparent; caret-color: transparent; -webkit-user-select: text; user-select: text; pointer-events: none; }
 </style>
 </head>
 <body>
 <canvas id="game" tabindex="0"></canvas>
+<input id="keys" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-hidden="true" tabindex="-1">
 <div id="panel">
   <div id="title">{{TITLE}}</div>
   <div id="bar"><div id="fill"></div></div>
@@ -201,6 +206,78 @@
       }, { once: true, capture: true });
     });
   };
+  // **Typing on a phone.** A phone shows its keyboard only for a text box
+  // with the focus, and the game is a canvas. So while the game wants text (a
+  // UI field is focused, or it called input.startTextInput) the engine calls
+  // this, and the hidden #keys box takes the focus: the keyboard comes up,
+  // and what it does to the box's value goes to the engine as typed text and
+  // Backspaces (floptleTextChanged, which works out which from the value
+  // before and after, so a keyboard that composes or corrects a word as it
+  // goes is followed too). The box is put back to the engine's sentinel once
+  // a change is taken, never mid-composition. Keys that change no value
+  // (Enter, the arrows, Escape) go as keys.
+  //
+  // Only after a finger: with a mouse there is a real keyboard, and it
+  // already types into the canvas; taking the focus from it would only stop
+  // the game's own keys reaching it. A browser shows the keyboard for a
+  // focus asked for soon after a tap; one that wants it inside the tap
+  // itself (an iPhone) gets it on the next tap on the field, below.
+  let engine = null;
+  let lastPointer = '';
+  let textWanted = false;
+  let composing = false;
+  let keysBefore = '';
+  const keys = $('keys');
+  const sentinel = () => (engine && engine.floptleTextSentinel ? engine.floptleTextSentinel() : '');
+  const resetKeys = () => {
+    keysBefore = keys.value = sentinel();
+    try { keys.setSelectionRange(keys.value.length, keys.value.length); } catch (e) { /* not focused */ }
+  };
+  const takeKeys = () => {
+    if (!engine || !engine.floptleTextChanged) return;
+    if (keys.value !== keysBefore) engine.floptleTextChanged(keysBefore, keys.value);
+    if (composing) keysBefore = keys.value; else resetKeys();
+  };
+  const showKeys = () => {
+    if (!textWanted || lastPointer !== 'touch' && lastPointer !== 'pen') return;
+    if (document.activeElement !== keys) { resetKeys(); keys.focus({ preventScroll: true }); }
+  };
+  window.floptleTextInput = on => {
+    textWanted = !!on;
+    if (textWanted) showKeys();
+    else if (document.activeElement === keys) { keys.blur(); $('game').focus({ preventScroll: true }); }
+  };
+  addEventListener('pointerdown', e => { lastPointer = e.pointerType; }, { capture: true });
+  // Inside the tap: the focus an iPhone insists on (nothing, if the box has it).
+  addEventListener('touchend', showKeys, { capture: true });
+  // A tap on the game while typing would take the focus to the canvas and
+  // the keyboard down with it; the game decides that instead (a tap off its
+  // field ends the typing, and floptleTextInput(false) arrives). The finger
+  // still reaches the game: its pointer events come before this.
+  $('game').addEventListener('touchstart', e => { if (document.activeElement === keys) e.preventDefault(); }, { passive: false });
+  keys.addEventListener('compositionstart', () => { composing = true; });
+  keys.addEventListener('compositionend', () => { composing = false; takeKeys(); });
+  keys.addEventListener('input', takeKeys);
+  const keyDown = new Set();
+  keys.addEventListener('keydown', e => {
+    // Backspace changes the value, and arrives through it: as a key too it
+    // would delete twice. 229 is a keyboard still composing.
+    if (e.key === 'Backspace' || e.keyCode === 229 || !engine || !engine.floptleTextKey) return;
+    const name = e.code || e.key;
+    if (engine.floptleTextKey(name, true)) { keyDown.add(name); e.preventDefault(); }
+  });
+  keys.addEventListener('keyup', e => {
+    const name = e.code || e.key;
+    if (keyDown.delete(name) && engine && engine.floptleTextKey) { engine.floptleTextKey(name, false); e.preventDefault(); }
+  });
+  // A keyboard that hides itself (its own Done or back button) blurs the box
+  // with the game still waiting on text: the next tap on the field brings it
+  // back (touchend above).
+  keys.addEventListener('blur', () => {
+    for (const name of keyDown) if (engine && engine.floptleTextKey) engine.floptleTextKey(name, false);
+    keyDown.clear();
+    composing = false;
+  });
   // A trap inside the engine that is not a Rust panic (the scripting VM's C++
   // aborting, say, or an allocation the engine's memory could not grow for)
   // never reaches `floptleFatal`. Only the engine's own errors: a page's
@@ -340,7 +417,9 @@
     // reported as itself.
     busy(true);
     status('loading…');
-    const { default: init, play } = await import(here('pkg/floptle_web.js'));
+    const glue = await import(here('pkg/floptle_web.js'));
+    const { default: init, play } = glue;
+    engine = glue;
     // Then the engine and the game together, on one bar. Both are large —
     // the engine's module is tens of megabytes — and the engine's used to
     // download under a bare "loading…" with the bar standing still.

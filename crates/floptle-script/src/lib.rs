@@ -1163,6 +1163,10 @@ pub struct ScriptHost {
     /// `Some(true)` = lock (grab + hide the cursor), `Some(false)` = unlock, `None` = no
     /// change this frame. The editor drains it after `run` and applies it to the window.
     mouse_lock: Rc<RefCell<Option<bool>>>,
+    /// `input.startTextInput()` / `input.stopTextInput()`: the game is taking
+    /// typed text without a focused UI field, so a device whose keyboard is on
+    /// screen shows it.
+    text_input: Rc<std::cell::Cell<bool>>,
     /// Keys the host answers itself, so a script polling one is never going to
     /// see it — `(script name, why)`, filled by the driver
     /// ([`ScriptHost::set_reserved_keys`]). The editor reserves Play/Pause/Step;

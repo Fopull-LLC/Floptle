@@ -144,6 +144,15 @@ impl Editor {
         self.ui_text_ops.push(op);
     }
 
+    /// Whether the game is taking typed text right now: a UI field has the
+    /// focus, or a script said so (`input.startTextInput()`). A device whose
+    /// keyboard is on screen shows it while this holds (the browser player's
+    /// hidden input, `player::web`).
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn wants_text_input(&self) -> bool {
+        self.playing && (self.ui_edit.is_some() || self.script_host.text_input_wanted())
+    }
+
     /// True while a text field owns the keyboard — the navigation pass asks so
     /// it can leave the horizontal directions alone.
     pub(crate) fn ui_field_focused(&self) -> bool {

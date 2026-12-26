@@ -20,7 +20,7 @@ each group, and meant to be searched.
 - [vectors, directions & easing](#vectors-directions--easing) — 51
 - [scene lookups & raycast](#scene-lookups--raycast) — 23
 - [references — wire nodes in the Inspector](#references--wire-nodes-in-the-inspector) — 3
-- [input — keyboard & mouse](#input--keyboard--mouse) — 50
+- [input — keyboard & mouse](#input--keyboard--mouse) — 53
 - [drawing — draw.*](#drawing--draw) — 19
 - [compute — gpu.* & compute.run](#compute--gpu--computerun) — 13
 - [the web — http.*, json.*](#the-web--http-json) — 15
@@ -2126,6 +2126,10 @@ input.facing() — which way this player's character is facing, as -1 or 1. The 
 
 input.heldSecs("Charge") — seconds the action has been continuously held (0 when up). Hold-to-charge without your own timer.
 
+### `input.isTextInput`
+
+input.isTextInput() → true between input.startTextInput() and input.stopTextInput().
+
 ### `input.justPressed`
 
 input.justPressed("Punch") — true only on the frame (or tick, inside fixedUpdate) the action goes down.
@@ -2225,6 +2229,14 @@ input.simulate{ key = "w", down = true }, { button = 0, down = true } (0 left, 1
 ### `input.startRebind`
 
 input.startRebind("Jump", "pad") — arm press-to-bind from a settings menu. Poll input.pendingRebind() for the captured chip, then input.commitRebind(). Filters: "keyboard", "pad", "axis", or nil for any button. Escape always cancels.
+
+### `input.startTextInput`
+
+input.startTextInput() — the game is taking typed text (input.typed()) without a focused UI field: a console, a chat line, a search box it draws itself. On a device whose keyboard is on screen (a phone or tablet in a browser) the keyboard comes up, and what is typed on it arrives as input.typed() and as the Backspace and Enter keys; elsewhere it changes nothing. Holds until input.stopTextInput(). A focused UI field (a field element) brings the keyboard up by itself and needs neither call.
+
+### `input.stopTextInput`
+
+input.stopTextInput() — the game has stopped taking typed text (see input.startTextInput); an on-screen keyboard it brought up goes away, unless a UI field has the focus.
 
 ### `input.touchBegan`
 

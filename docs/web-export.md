@@ -127,6 +127,23 @@ leaves them signed in for the next try.
 
 ---
 
+## Typing on a phone
+
+A phone shows its keyboard only for a text box with the focus, and a game is
+a canvas. The player page keeps a hidden `<input>` for it: while the game
+wants text (a UI `field` has the focus, or a script called
+`input.startTextInput()`) and the player's last touch was a finger, the page
+focuses that input, the keyboard comes up, and what it types arrives as the
+game's own typing (`input.typed()`, the focused field, Backspace and Enter).
+A keyboard that composes or corrects a word as it goes is followed. A tap off
+the field ends the typing and the keyboard goes away. With a mouse nothing
+changes: the real keyboard types into the canvas as always.
+
+A browser that only shows the keyboard for a focus asked for inside the tap
+itself (an iPhone) shows it on the second tap on the field.
+
+---
+
 ## Memory in a page
 
 A phone closes a tab that holds too much, with no warning and no message, and

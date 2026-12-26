@@ -1684,7 +1684,13 @@ impl Editor {
         // otherwise — see `touch`.
         // A finger on anything inside a scroll view is the UI's too, interactive
         // or not: it may be the start of a pan, and a phone has no wheel.
-        if let Some(id) = self.touches.pending.take()
+        let landed = self.touches.pending.take();
+        if landed.is_some() && hover.is_none() && scroll_hits.is_empty() && self.ui_edit.is_some() {
+            // A finger on the game, not the UI, ends typing in a field as a
+            // press on nothing does (below): a phone's keyboard goes away.
+            self.ui_focus_set(None);
+        }
+        if let Some(id) = landed
             && (hover.is_some() || !scroll_hits.is_empty())
         {
             self.touches.set_ui(id);
@@ -1705,6 +1711,10 @@ impl Editor {
                 Some((h, self.world.get::<ElementSpec>(e)?.slider.as_ref()?.value))
             });
         }
+        if pressed_edge && hover.is_none() && self.ui_edit.is_some() {
+            // …and so does a press on nothing of the UI's (the game itself).
+            self.ui_focus_set(None);
+        }
         if pressed_edge && let Some(h) = hover {
             self.ui_active = Some(h);
             // Clicking a focusable element focuses it, so a player who reaches
@@ -1721,6 +1731,12 @@ impl Editor {
             });
             if focusable {
                 self.ui_focus_set(Some(h));
+            } else if self.ui_edit.is_some_and(|e| e.id != h) {
+                // A press on something else takes the focus off a text field,
+                // as it does on any page: the typing stops, and a phone's
+                // on-screen keyboard goes away instead of covering what was
+                // tapped.
+                self.ui_focus_set(None);
             }
             self.ui_events.push((h, "pressed"));
             // Clicking inside a field puts the caret where you clicked, not at
@@ -3889,6 +3905,72 @@ mod tests {
         let ev = frame(&mut ed, Sim::Touch(2, Some((w * 0.75, h * 0.5)), true));
         assert!(!ev.iter().any(|(_, e)| *e == "pressed"), "a simulated finger off the UI pressed something: {ev:?}");
         assert_eq!(ed.touches.ui_finger, None, "a finger off the UI is the game's");
+    }
+
+    /// **A tapped text field wants the keyboard; a tap off it lets it go.**
+    /// What a phone in a browser shows its on-screen keyboard for
+    /// (`Editor::wants_text_input`, read by the browser player each frame).
+    #[test]
+    fn a_tapped_field_wants_text_and_a_tap_off_it_does_not() {
+        use floptle_script::SimulatedInput as Sim;
+        let Some(mut ed) = crate::offscreen::test_editor_with_gpu() else { return };
+        ed.player_mode = true;
+        ed.playing = true;
+        let layer = ed.world.spawn();
+        ed.world.insert(layer, Transform::IDENTITY);
+        ed.world.insert(layer, UiLayer::default());
+        let f = ed.world.spawn();
+        ed.world.insert(f, Transform::IDENTITY);
+        ed.world.insert(f, Parent(layer));
+        ed.world.insert(
+            f,
+            ElementSpec {
+                field: Some(floptle_ui::FieldSpec::default()),
+                text: Some(TextSpec::default()),
+                size: [Size::Pct(0.5), Size::Pct(1.0)],
+                ..Default::default()
+            },
+        );
+        // A button beside it, to tap off the field onto.
+        let b = ed.world.spawn();
+        ed.world.insert(b, Transform::IDENTITY);
+        ed.world.insert(b, Parent(layer));
+        ed.world.insert(
+            b,
+            ElementSpec {
+                button: true,
+                place: floptle_ui::Place::Stretch { min: [0.5, 0.0], max: [1.0, 1.0], margin: [0.0; 4] },
+                ..Default::default()
+            },
+        );
+        let (w, h) = ed.game_surface_px().expect("a player has a surface").1.into();
+        let frame = |ed: &mut crate::Editor, ev: Sim| {
+            ed.script_host.simulate_input(ev);
+            ed.apply_simulated_input();
+            ed.ui_interact();
+            ed.ui_edit_text(1.0 / 60.0);
+            ed.ui_events.clear();
+            ed.touches.end_frame();
+        };
+        assert!(!ed.wants_text_input(), "nothing focused: no keyboard");
+        frame(&mut ed, Sim::Touch(1, Some((w * 0.25, h * 0.5)), true));
+        frame(&mut ed, Sim::Touch(1, None, false));
+        assert!(ed.wants_text_input(), "a tapped field must bring the keyboard up");
+        frame(&mut ed, Sim::Text("Ty".into()));
+        let typed = ed.world.get::<ElementSpec>(f).and_then(|s| s.text.as_ref()).map(|t| t.text.clone());
+        assert_eq!(typed.as_deref(), Some("Ty"), "text from the keyboard reaches the field");
+        frame(&mut ed, Sim::Touch(2, Some((w * 0.75, h * 0.5)), true));
+        frame(&mut ed, Sim::Touch(2, None, false));
+        assert!(!ed.wants_text_input(), "a tap off the field must let the keyboard go");
+        // Back into the field, then a finger on the game itself (no element
+        // there once the button is gone): that ends the typing too.
+        frame(&mut ed, Sim::Touch(3, Some((w * 0.25, h * 0.5)), true));
+        frame(&mut ed, Sim::Touch(3, None, false));
+        assert!(ed.wants_text_input());
+        ed.world.despawn(b);
+        frame(&mut ed, Sim::Touch(4, Some((w * 0.75, h * 0.5)), true));
+        frame(&mut ed, Sim::Touch(4, None, false));
+        assert!(!ed.wants_text_input(), "a finger on the game must let the keyboard go");
     }
 
     /// **A finger scrolls a list full of buttons.** Put a finger on a row's

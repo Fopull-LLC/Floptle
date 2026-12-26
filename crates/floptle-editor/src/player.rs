@@ -205,6 +205,10 @@ struct Player {
     /// the game is on screen — see [`web::Boot`].
     #[cfg(target_arch = "wasm32")]
     web_boot: web::Boot,
+    /// Web only: whether the page has been asked to show its on-screen
+    /// keyboard — see [`page_text::Keyboard`].
+    #[cfg(target_arch = "wasm32")]
+    web_keyboard: page_text::Keyboard,
 }
 
 impl Player {
@@ -242,6 +246,8 @@ impl Player {
             pending_shot: None,
             #[cfg(target_arch = "wasm32")]
             web_boot: web::Boot::default(),
+            #[cfg(target_arch = "wasm32")]
+            web_keyboard: page_text::Keyboard::default(),
         }
     }
 
@@ -414,6 +420,18 @@ impl Player {
             return;
         }
         self.frames += 1;
+        // What the page's on-screen keyboard typed since the last frame, fed
+        // as the window's own keys and text are.
+        #[cfg(target_arch = "wasm32")]
+        for ev in web::take_page_text() {
+            match ev {
+                page_text::PageText::Typed(text) => {
+                    self.ed.input_typed.push_str(&text);
+                    self.ed.tick_typed.push_str(&text);
+                }
+                page_text::PageText::Key(code, pressed) => self.feed_key(code, pressed, None),
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         if self.frames.is_multiple_of(30) {
             web::log(&format!("frame {} · {:.1} ms", self.frames, self.ed.frame_ms));
@@ -448,6 +466,11 @@ impl Player {
         }
         #[cfg(target_arch = "wasm32")]
         {
+            // The page's keyboard follows the game's wish for text: a field
+            // focused this frame, or `input.startTextInput()`.
+            if let Some(on) = self.web_keyboard.observe(self.ed.wants_text_input()) {
+                web::text_input(on);
+            }
             self.web_reveal();
             if self.shot.is_some() && self.frames == self.shot_at && !web::capture_canvas() {
                 self.capture_web();
@@ -663,6 +686,162 @@ mod web_lock {
     }
 }
 
+/// Text from a page's on-screen keyboard.
+///
+/// A phone in a browser has no keyboard until a text box has the focus, and
+/// the game's canvas is not one. So the page keeps a hidden `<input>`: while
+/// the game wants text ([`Editor::wants_text_input`]: a UI field is focused,
+/// or a script called `input.startTextInput()`) the page focuses it, which
+/// brings the keyboard up, and what the keyboard does to its value comes back
+/// here as typed text and Backspaces. The decisions are here, apart from the
+/// page, so they have ordinary tests.
+#[cfg(any(target_arch = "wasm32", test))]
+mod page_text {
+    use winit::keyboard::KeyCode;
+
+    /// What the page's input holds while nothing is pending. Never empty, so
+    /// a Backspace always has something to delete and the page sees it: a
+    /// phone keyboard's Backspace in an empty box changes nothing, and most
+    /// send no key the page could read instead. Zero-width spaces, so no
+    /// keyboard reads them as a word to correct or a sentence to end.
+    pub(crate) const SENTINEL: &str = "\u{200b}\u{200b}";
+
+    /// One thing the page's keyboard did.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum PageText {
+        /// Characters entered.
+        Typed(String),
+        /// A key pressed (`true`) or let go: Backspace, Enter and the like.
+        Key(KeyCode, bool),
+    }
+
+    /// What turned the input's value from `before` into `after`: the
+    /// Backspaces that undo the end of `before` back to where the two part,
+    /// then the characters `after` has from there. A keyboard that corrects
+    /// a word as it composes it ("helo" to "hello") is a Backspace and "lo";
+    /// one character typed is that character; a Backspace into the sentinel
+    /// is a Backspace.
+    pub(crate) fn diff(before: &str, after: &str) -> Vec<PageText> {
+        let common = before.chars().zip(after.chars()).take_while(|(a, b)| a == b).count();
+        let erase = before.chars().count() - common;
+        let mut out = Vec::new();
+        for _ in 0..erase {
+            out.push(PageText::Key(KeyCode::Backspace, true));
+            out.push(PageText::Key(KeyCode::Backspace, false));
+        }
+        let typed: String = after.chars().skip(common).filter(|c| !c.is_control() && *c != '\u{200b}').collect();
+        if !typed.is_empty() {
+            out.push(PageText::Typed(typed));
+        }
+        out
+    }
+
+    /// The keys the page forwards from its input by their DOM `code` (or
+    /// `key`, for a keyboard that sends no code): the ones that do not change
+    /// the input's value, so [`diff`] never sees them.
+    pub(crate) fn key_code(name: &str) -> Option<KeyCode> {
+        Some(match name {
+            "Enter" | "NumpadEnter" => KeyCode::Enter,
+            "Escape" => KeyCode::Escape,
+            "Tab" => KeyCode::Tab,
+            "Delete" => KeyCode::Delete,
+            "ArrowLeft" => KeyCode::ArrowLeft,
+            "ArrowRight" => KeyCode::ArrowRight,
+            "ArrowUp" => KeyCode::ArrowUp,
+            "ArrowDown" => KeyCode::ArrowDown,
+            "Home" => KeyCode::Home,
+            "End" => KeyCode::End,
+            "Backspace" => KeyCode::Backspace,
+            _ => return None,
+        })
+    }
+
+    /// Whether the page has been asked to show its keyboard. The page is
+    /// asked only when the answer changes: focusing an input every frame
+    /// would scroll the page and fight the player's own taps.
+    #[derive(Default)]
+    pub(crate) struct Keyboard {
+        shown: bool,
+    }
+
+    impl Keyboard {
+        /// The game's wish this frame; `Some(on)` when the page must be told.
+        pub(crate) fn observe(&mut self, want: bool) -> Option<bool> {
+            (want != self.shown).then(|| {
+                self.shown = want;
+                want
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn typed(s: &str) -> PageText {
+            PageText::Typed(s.into())
+        }
+        const BS: [PageText; 2] = [PageText::Key(KeyCode::Backspace, true), PageText::Key(KeyCode::Backspace, false)];
+
+        #[test]
+        fn a_character_typed_after_the_sentinel_is_that_character() {
+            let after = format!("{SENTINEL}a");
+            assert_eq!(diff(SENTINEL, &after), vec![typed("a")]);
+            let after = format!("{SENTINEL}Ty é");
+            assert_eq!(diff(SENTINEL, &after), vec![typed("Ty é")]);
+        }
+
+        #[test]
+        fn a_backspace_into_the_sentinel_is_a_backspace() {
+            assert_eq!(diff(SENTINEL, "\u{200b}"), BS.to_vec());
+            let mut two = BS.to_vec();
+            two.extend(BS);
+            assert_eq!(diff(SENTINEL, ""), two, "a keyboard that cleared the box: two");
+        }
+
+        #[test]
+        fn a_word_corrected_while_composing_is_backspaces_and_the_rest() {
+            let before = format!("{SENTINEL}helo");
+            let after = format!("{SENTINEL}hello");
+            let mut want = BS.to_vec();
+            want.push(typed("lo"));
+            assert_eq!(diff(&before, &after), want);
+        }
+
+        #[test]
+        fn nothing_changed_is_nothing() {
+            assert!(diff(SENTINEL, SENTINEL).is_empty());
+            let v = format!("{SENTINEL}ab");
+            assert!(diff(&v, &v).is_empty());
+        }
+
+        #[test]
+        fn control_characters_and_the_sentinel_never_reach_typing() {
+            let after = format!("{SENTINEL}a\nb\u{200b}");
+            assert_eq!(diff(SENTINEL, &after), vec![typed("ab")]);
+        }
+
+        #[test]
+        fn the_keys_the_page_forwards() {
+            assert_eq!(key_code("Enter"), Some(KeyCode::Enter));
+            assert_eq!(key_code("NumpadEnter"), Some(KeyCode::Enter));
+            assert_eq!(key_code("ArrowLeft"), Some(KeyCode::ArrowLeft));
+            assert_eq!(key_code("KeyA"), None, "letters arrive as text, never as keys");
+            assert_eq!(key_code("Unidentified"), None);
+        }
+
+        #[test]
+        fn the_page_is_told_only_when_the_wish_changes() {
+            let mut k = Keyboard::default();
+            assert_eq!(k.observe(false), None, "nothing wanted at the start: nothing said");
+            assert_eq!(k.observe(true), Some(true));
+            assert_eq!(k.observe(true), None, "said once, not every frame");
+            assert_eq!(k.observe(false), Some(false));
+            assert_eq!(k.observe(false), None);
+        }
+    }
+}
+
 /// When a browser build's loading screen comes down: the decision, apart
 /// from the clock and the page, so it can be tested off the web.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -833,6 +1012,53 @@ pub mod web {
         /// For a page that has no `floptleDeviceLost`.
         #[wasm_bindgen(js_namespace = window, js_name = floptleFatal, catch)]
         fn page_fatal(text: &str) -> Result<(), JsValue>;
+        /// `window.floptleTextInput(on)`: the game wants text (or no longer
+        /// does); the page shows its on-screen keyboard (or hides it).
+        #[wasm_bindgen(js_namespace = window, js_name = floptleTextInput, catch)]
+        fn page_text_input(on: bool) -> Result<(), JsValue>;
+    }
+
+    thread_local! {
+        /// What the page's keyboard did since the last frame, in order.
+        static PAGE_TEXT: std::cell::RefCell<Vec<super::page_text::PageText>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Tell the page whether the game wants text. Silent where the page has
+    /// no such hook (a host page of someone's own).
+    pub(super) fn text_input(on: bool) {
+        let _ = page_text_input(on);
+    }
+
+    /// What the page's keyboard did since the last call.
+    pub(super) fn take_page_text() -> Vec<super::page_text::PageText> {
+        PAGE_TEXT.with(|q| std::mem::take(&mut *q.borrow_mut()))
+    }
+
+    /// The value the page's hidden input is reset to once what was typed in
+    /// it has been taken (see `page_text::SENTINEL`).
+    #[wasm_bindgen(js_name = floptleTextSentinel)]
+    pub fn text_sentinel() -> String {
+        super::page_text::SENTINEL.to_string()
+    }
+
+    /// The page's hidden input changed from `before` to `after` (typing,
+    /// a Backspace, a keyboard composing or correcting a word): queued for
+    /// the next frame as typed text and Backspaces.
+    #[wasm_bindgen(js_name = floptleTextChanged)]
+    pub fn text_changed(before: &str, after: &str) {
+        let evs = super::page_text::diff(before, after);
+        PAGE_TEXT.with(|q| q.borrow_mut().extend(evs));
+    }
+
+    /// A key the page's input does not turn into text (Enter, Escape, the
+    /// arrows), by its DOM `code` or `key`. `false` for a key the game is
+    /// not given this way, so the page leaves it to the browser.
+    #[wasm_bindgen(js_name = floptleTextKey)]
+    pub fn text_key(name: &str, pressed: bool) -> bool {
+        let Some(code) = super::page_text::key_code(name) else { return false };
+        PAGE_TEXT.with(|q| q.borrow_mut().push(super::page_text::PageText::Key(code, pressed)));
+        true
     }
 
     /// The harness's picture, taken from the canvas inside the frame that
