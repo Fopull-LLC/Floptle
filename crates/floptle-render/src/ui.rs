@@ -376,6 +376,13 @@ const NOTDEF_PX: u32 = 16;
 /// about ten seconds, so changing resolution twice does not leave three
 /// complete alphabets resident forever.
 const STALE_FRAMES: u64 = 600;
+/// When the atlas is as big as it gets and still overflows, glyphs drawn in
+/// this many of the latest frames are all that is kept. Waiting for
+/// [`STALE_FRAMES`] there drew every new glyph as ▯ for up to ten seconds: a
+/// phone's browser resizes the canvas many times as its address bar or
+/// keyboard slides, each size a whole new alphabet at its own pixel size, and
+/// none of the old ones were old enough to drop.
+const RECENT_FRAMES: u64 = 2;
 
 /// Mirrors `ui.wgsl`'s Globals.
 #[repr(C)]
@@ -1651,11 +1658,16 @@ impl Ui {
             let size = (self.atlas_size * 2).min(self.atlas_max);
             log::info!("ui glyph atlas grew to {size}×{size}");
             self.atlas_size = size;
-            self.repack(gpu, false);
+            self.repack(gpu, None);
+        } else if self.overflowed {
+            // As big as it gets and still full: keep only what the latest
+            // frames drew, so the text on screen now gets its room this frame
+            // rather than once the rest has gone unused for ten seconds.
+            self.repack(gpu, Some(RECENT_FRAMES));
+            self.last_sweep = self.frame;
         } else {
-            // Already as big as it gets (or just a periodic sweep): drop what
-            // nothing has drawn lately and repack the rest.
-            self.repack(gpu, true);
+            // The periodic sweep: drop what nothing has drawn lately.
+            self.repack(gpu, Some(STALE_FRAMES));
             self.last_sweep = self.frame;
         }
         self.overflowed = false;
@@ -1664,12 +1676,13 @@ impl Ui {
     /// Rebuild the atlas at `self.atlas_size`, re-rasterizing the glyphs worth
     /// keeping. Tallest first, so the shelves come out packed rather than
     /// striped with the leftovers of whatever order they were first drawn in.
-    fn repack(&mut self, gpu: &Gpu, drop_stale: bool) {
+    /// `older_than`: drop the glyphs no frame drew in that many frames.
+    fn repack(&mut self, gpu: &Gpu, older_than: Option<u64>) {
         let frame = self.frame;
         let mut keep: Vec<(usize, char, u32)> = self
             .glyphs
             .iter()
-            .filter(|(_, e)| !drop_stale || frame - e.last_used < STALE_FRAMES)
+            .filter(|(_, e)| older_than.is_none_or(|n| frame - e.last_used < n))
             .map(|(k, _)| *k)
             .collect();
         // Height is monotonic in pixel size for a given font, and sorting by the
@@ -2784,6 +2797,60 @@ mod tests {
             boxes.push((x, y, w, h));
         }
         assert!(boxes.len() > 20, "packed a useful number before filling up");
+    }
+
+    /// **A full atlas at its largest makes room for the text on screen now.**
+    /// A phone's browser resizes the canvas step by step as its address bar or
+    /// keyboard slides, and each step draws every label at a new pixel size.
+    /// Once the atlas could grow no more, only glyphs unused for ten seconds
+    /// were dropped, so the newest sizes drew as ▯ boxes until then. Now one
+    /// frame of boxes at most: the next frame keeps only what was just drawn.
+    #[test]
+    fn a_full_atlas_at_its_largest_makes_room_for_the_text_on_screen_now() {
+        let gpu = Gpu::headless_hdr(64, 64);
+        let failed = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let sink = failed.clone();
+        gpu.device.on_uncaptured_error(std::sync::Arc::new(move |_| {
+            if let Ok(mut f) = sink.lock() {
+                *f = true;
+            }
+        }));
+        let mut r = Ui::new(&gpu);
+        // A small ceiling, so a few sizes fill it (as a phone's many fill 4096).
+        r.atlas_max = ATLAS_START;
+        let text: String = ('!'..='~').collect();
+        let boxes = |r: &mut Ui, px: f32| -> (usize, usize) {
+            let run = floptle_ui::TextRun {
+                rect: [0.0, 0.0, 4000.0, 400.0],
+                text: text.clone(),
+                size: px,
+                color: [1.0; 4],
+                ..Default::default()
+            };
+            let list = floptle_ui::DrawList { texts: vec![run], ..Default::default() };
+            let (mut inst, mut batches) = (Vec::new(), Vec::new());
+            r.pack(&gpu, &list, [0.0, 0.0], 1.0, &mut |_| None, &|_| None, &mut |_, _| None, &mut inst, &mut batches);
+            let glyphs: Vec<_> = inst.iter().filter(|i| i.params[1] == 1.0).collect();
+            let notdef = glyphs.iter().filter(|i| i.uv[0] == 0.0 && i.uv[1] == 0.0).count();
+            (notdef, glyphs.len())
+        };
+        // A canvas resized every frame: each frame the whole line at a new size.
+        let mut filled = false;
+        for (f, px) in (40..120).step_by(3).enumerate() {
+            r.set_time(f as f32);
+            let (notdef, glyphs) = boxes(&mut r, px as f32);
+            if *failed.lock().unwrap() || glyphs == 0 {
+                return; // no usable device
+            }
+            if notdef > 0 {
+                filled = true;
+                // The same text the next frame: it fits now.
+                r.set_time(f as f32 + 0.5);
+                let (again, _) = boxes(&mut r, px as f32);
+                assert_eq!(again, 0, "{px} px text still drew {again} boxes a frame after the atlas filled");
+            }
+        }
+        assert!(filled, "the sizes never filled a {ATLAS_START}² atlas: the test proves nothing");
     }
 
     /// Failing shut is now a bounded, reported event rather than a silent one:
