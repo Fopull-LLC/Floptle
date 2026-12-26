@@ -1288,13 +1288,13 @@ pub mod web {
                     // A browser takes the device back when the GPU process
                     // restarts or runs short of memory, and every frame after
                     // that draws nothing: a black page that says nothing. It
-                    // says so instead.
+                    // says so instead — and what it most often means: the
+                    // browser's GPU process stopped, which no reload of the
+                    // game's files causes and a reload often gets past (the
+                    // browser keeps the shaders it finished compiling).
                     gpu.device.set_device_lost_callback(|reason, message| {
                         if reason != wgpu::DeviceLostReason::Destroyed {
-                            let text = format!(
-                                "The graphics device was lost ({}). Reload the page to play again.",
-                                if message.is_empty() { "no reason given" } else { message.as_str() }
-                            );
+                            let text = super::device_lost_text(if message.is_empty() { "no reason given" } else { message.as_str() });
                             if page_device_lost(&text).is_err() {
                                 let _ = page_fatal(&text);
                             }
@@ -1411,6 +1411,32 @@ pub mod web {
             let bgra = format.remove_srgb_suffix() == wgpu::TextureFormat::Bgra8Unorm;
             self.pending_shot = Some(PendingShot { buf, w, h, padded, bgra, due: self.frames + 3 });
         }
+    }
+}
+
+/// What the page says when the browser takes the graphics device back:
+/// `why` is the browser's own reason. Almost always the browser's GPU
+/// process stopped — ended by its watchdog when one job held it too long,
+/// out of memory, or the graphics driver restarting — rather than anything
+/// in the game's files, so it says that, and that a reload can get past it.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn device_lost_text(why: &str) -> String {
+    format!(
+        "The browser's graphics process stopped, and took the game's graphics device with it ({why}). \
+         This is the browser or its graphics driver giving up on a job, most often on a slower or \
+         integrated GPU, not a fault in the game's files. Reload to try again: the browser keeps the \
+         shaders it finished preparing, so a second try often gets further."
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod device_lost_tests {
+    #[test]
+    fn the_device_lost_text_keeps_the_browsers_reason_and_offers_a_reload() {
+        let t = super::device_lost_text("A valid external Instance reference no longer exists.");
+        assert!(t.contains("(A valid external Instance reference no longer exists.)"), "{t}");
+        assert!(t.contains("Reload"), "{t}");
+        assert!(!t.contains("  "), "a line break left a double space: {t}");
     }
 }
 

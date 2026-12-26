@@ -226,6 +226,9 @@ pub struct Gpu {
     /// pipeline cache, so never makes its device again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     reports_errors: bool,
+    /// Whether the big pipelines wait for their first draw
+    /// ([`Gpu::defers_pipelines`]).
+    defer_pipelines: bool,
 }
 
 /// How finished frames are handed to the display.
@@ -762,6 +765,7 @@ impl Gpu {
             frame_format,
             pipeline_cache: None,
             reports_errors: true,
+            defer_pipelines: cfg!(target_arch = "wasm32"),
             pipeline_cache_file: None,
             present_modes,
             vsync,
@@ -917,6 +921,7 @@ impl Gpu {
             frame_format: config.format,
             pipeline_cache: None,
             reports_errors: false,
+            defer_pipelines: cfg!(target_arch = "wasm32"),
             pipeline_cache_file: None,
             config,
             // Headless has no surface, so no presentation to configure.
@@ -924,6 +929,26 @@ impl Gpu {
             adapter_list: Vec::new(),
             vsync: Vsync::On,
         }
+    }
+
+    /// Whether the passes made on this device build their big pipelines (the
+    /// raster's lit surface shader, the raymarch's march and fog) the first
+    /// time something draws with them rather than when the pass is made. Yes
+    /// in a browser, where the GPU process builds every pipeline on one
+    /// thread and the browser ends a GPU process that thread holds too long:
+    /// a game's boot asked it for all of them at once, a minute and a half of
+    /// a software GPU's time, for a title screen that draws with none. No on
+    /// a desktop, which builds them side by side up front and would rather not
+    /// stop mid-play for one. (The why, with numbers: `lazy_pipeline.rs`.)
+    pub fn defers_pipelines(&self) -> bool {
+        self.defer_pipelines
+    }
+
+    /// Have the passes made from now on defer their big pipelines, or build
+    /// them up front ([`Gpu::defers_pipelines`]): how a test on a desktop
+    /// stands where a browser does.
+    pub fn set_defers_pipelines(&mut self, on: bool) {
+        self.defer_pipelines = on;
     }
 
     /// The depth format the renderer uses everywhere (always available as a depth

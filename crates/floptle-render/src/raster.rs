@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use glam::Mat4;
 
 use crate::device::Gpu;
+use crate::lazy_pipeline::LazyPipeline;
 use crate::mesh::{GpuMesh, MeshData, MeshId, TextureData, Vertex};
 
 mod texture_pool;
@@ -480,16 +481,16 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 13] = [
 /// The eight core pipelines: the four passes (opaque / transparent / silhouette
 /// mask / depth prepass) in an unskinned and a GPU-skinned variant.
 struct CorePipelines {
-    pipeline: wgpu::RenderPipeline,
-    transparent_pipeline: wgpu::RenderPipeline,
+    pipeline: LazyPipeline,
+    transparent_pipeline: LazyPipeline,
     mask_pipeline: wgpu::RenderPipeline,
     prepass_pipeline: wgpu::RenderPipeline,
-    skin_pipeline: wgpu::RenderPipeline,
-    skin_transparent_pipeline: wgpu::RenderPipeline,
+    skin_pipeline: LazyPipeline,
+    skin_transparent_pipeline: LazyPipeline,
     skin_mask_pipeline: wgpu::RenderPipeline,
     skin_prepass_pipeline: wgpu::RenderPipeline,
-    primed_pipeline: wgpu::RenderPipeline,
-    skin_primed_pipeline: wgpu::RenderPipeline,
+    primed_pipeline: LazyPipeline,
+    skin_primed_pipeline: LazyPipeline,
     unlit_pipeline: wgpu::RenderPipeline,
     unlit_transparent_pipeline: wgpu::RenderPipeline,
 }
@@ -1323,11 +1324,11 @@ fn slot_cap(n: u32) -> u32 {
 }
 
 pub struct Raster {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: LazyPipeline,
     /// Same as `pipeline` but alpha-blended with depth-write off, for instances whose
     /// material opacity is < 1. Drawn after the opaque pass so they composite over the
     /// solid scene.
-    transparent_pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: LazyPipeline,
     /// Silhouette-mask pipeline (solid 1.0, no depth/cull) for selection outlines.
     mask_pipeline: wgpu::RenderPipeline,
     /// Depth-only prepass pipeline (see [`depth_prepass`](Self::depth_prepass)).
@@ -1338,8 +1339,8 @@ pub struct Raster {
     /// the color pass about where a skinned vertex ended up, or the character
     /// depth-fails against its own prepass — and the outline must hug the POSE,
     /// which was the whole reason the CPU path needed per-entity vertex buffers.
-    skin_pipeline: wgpu::RenderPipeline,
-    skin_transparent_pipeline: wgpu::RenderPipeline,
+    skin_pipeline: LazyPipeline,
+    skin_transparent_pipeline: LazyPipeline,
     skin_mask_pipeline: wgpu::RenderPipeline,
     skin_prepass_pipeline: wgpu::RenderPipeline,
     /// The colour pass for opaque buckets the depth prepass drew, when it
@@ -1349,8 +1350,8 @@ pub struct Raster {
     /// shading, so each visible pixel of a stack of cut-out cards is shaded
     /// once, however many cards lie behind it. Positions are `@invariant`,
     /// so a fragment meets its own prepass depth exactly.
-    primed_pipeline: wgpu::RenderPipeline,
-    skin_primed_pipeline: wgpu::RenderPipeline,
+    primed_pipeline: LazyPipeline,
+    skin_primed_pipeline: LazyPipeline,
     /// `pipeline` and `transparent_pipeline` through `fs_unlit`: what a
     /// bucket whose every instance is unlit, and none of them terrain, draws
     /// with ([`lean_blocker`]). The same picture as `fs`'s unlit return. What
@@ -1710,22 +1711,25 @@ fn build_array_passes(
     target: (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
     source: &str,
     (globals, arrays, field): (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
+    defer: bool,
 ) -> ArrayPasses {
     let module = target.0.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("raster-arrays"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let (pipeline, transparent, _mask, prepass, primed) =
-        Raster::build_pass_pipelines(target, &module, globals, arrays, field, "vs", "-array");
+        Raster::build_pass_pipelines(target, &module, globals, arrays, field, "vs", "-array", defer);
     ArrayPasses { pipeline, primed, transparent, prepass }
 }
 
 /// The four pipelines of the array build: opaque, primed opaque, blended and
 /// depth (prepass and sun map). No skinned ones: a rigged model never merges.
+/// The three that carry the lit surface shader are built on first draw where
+/// the device defers pipelines ([`Gpu::defers_pipelines`]).
 struct ArrayPasses {
-    pipeline: wgpu::RenderPipeline,
-    primed: wgpu::RenderPipeline,
-    transparent: wgpu::RenderPipeline,
+    pipeline: LazyPipeline,
+    primed: LazyPipeline,
+    transparent: LazyPipeline,
     prepass: wgpu::RenderPipeline,
 }
 
@@ -2817,7 +2821,7 @@ impl Raster {
         // shade, blend and silhouette from the same posed vertices — a prepass
         // that used the bind pose would depth-reject the pose that shades.
         let build = |vs_entry: &'static str, tag: &str| {
-            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag)
+            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag, gpu.defers_pipelines())
         };
         // The unlit pair first: small, and what a flat game draws with.
         let (unlit_pipeline, unlit_transparent_pipeline) = Self::build_unlit_pipelines(
@@ -2914,6 +2918,7 @@ impl Raster {
                 (&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()),
                 &array_source(code),
                 (&self.globals_layout, &self.pools.layout, &self.field_layout),
+                gpu.defers_pipelines(),
             );
             self.array_passes.get_or_init(|| made)
         };
@@ -2943,12 +2948,31 @@ impl Raster {
         let layouts = (self.globals_layout.clone(), self.pools.layout.clone(), self.field_layout.clone());
         let slot = self.array_passes.clone();
         let spawned = std::thread::Builder::new().name("raster-array-pipelines".into()).spawn(move || {
-            let made = build_array_passes((&device, format, cache.as_ref(), side), &source, (&layouts.0, &layouts.1, &layouts.2));
+            let made = build_array_passes((&device, format, cache.as_ref(), side), &source, (&layouts.0, &layouts.1, &layouts.2), false);
             let _ = slot.set(made);
         });
         if spawned.is_err() {
             self.array_building.store(false, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// How many of the six core pipelines that carry the lit surface shader
+    /// (opaque, blended and primed, plain and skinned) are built. All six as
+    /// soon as the pass is made on a desktop; on a device that defers
+    /// pipelines ([`Gpu::defers_pipelines`]) only those something has drawn
+    /// with — none for a scene that is all unlit.
+    pub fn lit_pipelines_built(&self) -> usize {
+        [
+            &self.pipeline,
+            &self.transparent_pipeline,
+            &self.primed_pipeline,
+            &self.skin_pipeline,
+            &self.skin_transparent_pipeline,
+            &self.skin_primed_pipeline,
+        ]
+        .iter()
+        .filter(|p| p.is_built())
+        .count()
     }
 
     /// Whether the array pipelines are built ([`Self::prewarm_arrays`]).
@@ -2968,7 +2992,7 @@ impl Raster {
     /// group(1) `tex_layout`. The 2D maps' layout builds the core set; the
     /// array layout builds the set a merged model with pooled pictures draws
     /// with ([`Self::array_passes`]).
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn build_pass_pipelines(
         (device, scene_format, cache, side_by_side): (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
         module: &wgpu::ShaderModule,
@@ -2977,79 +3001,92 @@ impl Raster {
         field_layout: &wgpu::BindGroupLayout,
         vs_entry: &'static str,
         tag: &str,
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline) {
+        defer: bool,
+    ) -> (LazyPipeline, LazyPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, LazyPipeline) {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raster"),
             bind_group_layouts: &[Some(globals_layout), Some(tex_layout), Some(field_layout)],
             immediate_size: 0,
         });
 
-        let pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&format!("raster{tag}")),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some(vs_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: Gpu::DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                // LessEqual (not Less): when the depth prepass primed the buffer,
-                // the color pass's fragments arrive at depths EQUAL to their own
-                // prepass writes and must still shade.
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache,
-        });
+        let pipeline = {
+            let (device, module, layout, cache, tag) = (device.clone(), module.clone(), layout.clone(), cache.cloned(), tag.to_string());
+            LazyPipeline::new(move || {
+                let (module, cache) = (&module, cache.as_ref());
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&format!("raster{tag}")),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: Gpu::DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        // LessEqual (not Less): when the depth prepass primed the buffer,
+                        // the color pass's fragments arrive at depths EQUAL to their own
+                        // prepass writes and must still shade.
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: scene_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache,
+                })
+            })
+        };
 
-        let primed_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&format!("raster-primed{tag}")),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some(vs_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: Gpu::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Equal),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions { constants: &[("primed_depth", 1.0)], ..Default::default() },
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache,
-        });
+        let primed_pipeline = {
+            let (device, module, layout, cache, tag) = (device.clone(), module.clone(), layout.clone(), cache.cloned(), tag.to_string());
+            LazyPipeline::new(move || {
+                let (module, cache) = (&module, cache.as_ref());
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&format!("raster-primed{tag}")),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: Gpu::DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(wgpu::CompareFunction::Equal),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions { constants: &[("primed_depth", 1.0)], ..Default::default() },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: scene_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache,
+                })
+            })
+        };
 
         // Depth-only prepass (opaque instances, conservative alpha discard): primes
         // the frame's depth buffer so the color pass early-z-kills hidden fragments
@@ -3092,42 +3129,48 @@ impl Raster {
         // write depth, so an object behind it still shows through and later opaque draws
         // aren't occluded by it. (No back-to-front sort yet, so overlapping transparent
         // surfaces are approximate — enough for the basic transparency this exposes.)
-        let transparent_pipeline = || device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(&format!("raster-transparent{tag}")),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some(vs_entry),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: Gpu::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                // less-equal, not Less: texture-paint overlays are COPLANAR with the mesh
-                // they decorate (identical positions through the same vertex shader, so
-                // byte-identical depth) — under Less the opaque base's prepass depth would
-                // reject every overlay fragment. Equal-depth translucents draw over the
-                // surface they sit on, which is exactly what an overlay wants.
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: scene_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache,
-        });
+        let transparent_pipeline = {
+            let (device, module, layout, cache, tag) = (device.clone(), module.clone(), layout.clone(), cache.cloned(), tag.to_string());
+            LazyPipeline::new(move || {
+                let (module, cache) = (&module, cache.as_ref());
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(&format!("raster-transparent{tag}")),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some(vs_entry),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[Vertex::LAYOUT, INSTANCE_LAYOUT],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: Gpu::DEPTH_FORMAT,
+                        depth_write_enabled: Some(false),
+                        // less-equal, not Less: texture-paint overlays are COPLANAR with the mesh
+                        // they decorate (identical positions through the same vertex shader, so
+                        // byte-identical depth) — under Less the opaque base's prepass depth would
+                        // reject every overlay fragment. Equal-depth translucents draw over the
+                        // surface they sit on, which is exactly what an overlay wants.
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: scene_format,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache,
+                })
+            })
+        };
 
         // Silhouette-mask pipeline: rasterizes a selected mesh as solid 1.0 into a
         // single-channel mask (no depth, no cull → the full screen silhouette), which
@@ -3166,7 +3209,17 @@ impl Raster {
             // driver compiling one at a time kept the window from opening for
             // as long as it took them all (most of a minute on a software
             // GPU, seconds on a laptop's own one without a pipeline cache).
-            crate::par::join5(side_by_side, pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
+            //
+            // The three that carry the lit surface shader (`fs`) wait for
+            // their first draw where the device defers pipelines — a
+            // browser, whose GPU process builds them in turn on the thread its
+            // watchdog guards ([`Gpu::defers_pipelines`]).
+            let ((), (), mask_pipeline, prepass_pipeline, ()) = if defer {
+                ((), (), mask_pipeline(), prepass_pipeline(), ())
+            } else {
+                crate::par::join5(side_by_side, || pipeline.build(), || transparent_pipeline.build(), mask_pipeline, prepass_pipeline, || primed_pipeline.build())
+            };
+            (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
     }
 
     /// How many texture slots a material shader can use on this device.
@@ -6155,21 +6208,21 @@ impl Raster {
             };
             if equal {
                 self.count_fixed(&mut b.n, raws, &settled, FullWhy::Prepass);
-                b.pipeline(&mut rp, &self.primed_pipeline);
+                b.pipeline(&mut rp, self.primed_pipeline.get());
                 self.draw_buckets(&mut rp, &mut b, &settled);
             } else {
                 self.draw_buckets_split(&mut rp, &mut b, raws, &settled, &self.pipeline, &self.unlit_pipeline);
             }
             if !fading.is_empty() {
                 self.count_fixed(&mut b.n, raws, &fading, FullWhy::Terrain);
-                b.pipeline(&mut rp, &self.pipeline);
+                b.pipeline(&mut rp, self.pipeline.get());
                 self.draw_buckets(&mut rp, &mut b, &fading);
             }
             equal_buckets = if equal { settled.len() } else { 0 };
             equal_terrain = if equal { settled.iter().filter(|b| terrain(b)).count() } else { 0 };
             if !skin_opaque.is_empty() {
                 self.count_fixed(&mut b.n, raws, skin_opaque, FullWhy::Skinned);
-                b.pipeline(&mut rp, if equal { &self.skin_primed_pipeline } else { &self.skin_pipeline });
+                b.pipeline(&mut rp, if equal { self.skin_primed_pipeline.get() } else { self.skin_pipeline.get() });
                 self.draw_buckets(&mut rp, &mut b, skin_opaque);
             }
             if let Some(ap) = array_passes.filter(|_| !array_opaque.is_empty()) {
@@ -6177,10 +6230,10 @@ impl Raster {
                     if equal { array_opaque.iter().copied().partition(is_fading) } else { (Vec::new(), array_opaque) };
                 self.count_fixed(&mut b.n, raws, &settled, FullWhy::Array);
                 self.count_fixed(&mut b.n, raws, &fading, FullWhy::Array);
-                b.pipeline(&mut rp, if equal { &ap.primed } else { &ap.pipeline });
+                b.pipeline(&mut rp, if equal { ap.primed.get() } else { ap.pipeline.get() });
                 self.draw_buckets(&mut rp, &mut b, &settled);
                 if !fading.is_empty() {
-                    b.pipeline(&mut rp, &ap.pipeline);
+                    b.pipeline(&mut rp, ap.pipeline.get());
                     self.draw_buckets(&mut rp, &mut b, &fading);
                 }
                 if equal {
@@ -6243,9 +6296,9 @@ impl Raster {
             };
             if bound.as_ref() != Some(&kind) {
                 match (&kind, array_passes) {
-                    (Kind::Array, Some(ap)) => b.pipeline(rp, &ap.transparent),
+                    (Kind::Array, Some(ap)) => b.pipeline(rp, ap.transparent.get()),
                     (Kind::Unlit, _) => b.pipeline(rp, &self.unlit_transparent_pipeline),
-                    _ => b.pipeline(rp, &self.transparent_pipeline),
+                    _ => b.pipeline(rp, self.transparent_pipeline.get()),
                 }
                 bound = Some(kind);
             }
@@ -6253,7 +6306,7 @@ impl Raster {
         }
         if !skin_blended.is_empty() {
             self.count_fixed(&mut b.n, raws, skin_blended, FullWhy::Skinned);
-            b.pipeline(rp, &self.skin_transparent_pipeline);
+            b.pipeline(rp, self.skin_transparent_pipeline.get());
             self.draw_buckets(rp, b, skin_blended);
         }
         self.draw_flsl_buckets(rp, b, flsl_blended);
@@ -6479,19 +6532,19 @@ impl Raster {
             // would mix the same background in twice and make every pane read as
             // washed out — and would drop the depth write that lets one piece of
             // glass sit in front of another.
-            b.pipeline(&mut rp, &self.pipeline);
+            b.pipeline(&mut rp, self.pipeline.get());
             let mut arrayed = false;
             for bucket in &buckets {
                 // A texture-array set binds only the array build's pipeline.
                 let a = bucket.1.is_some_and(|t| self.pools.array_ids.contains(&t));
                 if a != arrayed {
-                    b.pipeline(&mut rp, if a { &self.array_passes(gpu).pipeline } else { &self.pipeline });
+                    b.pipeline(&mut rp, if a { self.array_passes(gpu).pipeline.get() } else { self.pipeline.get() });
                     arrayed = a;
                 }
                 self.draw_buckets(&mut rp, &mut b, std::slice::from_ref(bucket));
             }
             if !skin_buckets.is_empty() {
-                b.pipeline(&mut rp, &self.skin_pipeline);
+                b.pipeline(&mut rp, self.skin_pipeline.get());
                 self.draw_buckets(&mut rp, &mut b, &skin_buckets);
             }
             counts = b.n;
@@ -7678,7 +7731,7 @@ impl Raster {
         b: &mut Bound<'a>,
         raws: &[InstanceRaw],
         buckets: &[(usize, Option<u32>, u32, u32)],
-        full: &'a wgpu::RenderPipeline,
+        full: &'a LazyPipeline,
         unlit: &'a wgpu::RenderPipeline,
     ) {
         let mut rest = buckets;
@@ -7696,7 +7749,8 @@ impl Raster {
                 }
                 run += 1;
             }
-            b.pipeline(rp, if flat { unlit } else { full });
+            // `full` is built only for a run that needs it.
+            b.pipeline(rp, if flat { unlit } else { full.get() });
             self.draw_buckets(rp, b, &rest[..run]);
             rest = &rest[run..];
         }

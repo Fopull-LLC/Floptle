@@ -10,6 +10,7 @@
 use floptle_field::BakedSdf;
 
 use crate::device::Gpu;
+use crate::lazy_pipeline::LazyPipeline;
 use crate::mesh::TextureData;
 
 /// Uniform driving the raymarch — matches `struct Globals` in `raymarch.wgsl`.
@@ -651,12 +652,12 @@ fn full_content_bounds(baked: &BakedSdf) -> ([f32; 3], [f32; 3]) {
 }
 
 pub struct Raymarch {
-    pipeline: wgpu::RenderPipeline,
+    pipeline: LazyPipeline,
     /// Silhouette-mask pipeline (writes 1.0 where the blob is hit, no depth).
     mask_pipeline: wgpu::RenderPipeline,
     /// The fog pass ([`march_fog`](Self::march_fog)): `fs_fog` into the
     /// half-resolution fog and distance targets.
-    fog_pipeline: wgpu::RenderPipeline,
+    fog_pipeline: LazyPipeline,
     /// The froxel fog's two passes: one lights every cell of the grid, one
     /// sums the cells front to back (`froxel_scan.wgsl`), `log2(slices)`
     /// times. See [`Self::set_fog_froxels`].
@@ -1232,44 +1233,51 @@ impl Raymarch {
         gpu: &Gpu,
         layout: &wgpu::PipelineLayout,
         module: &wgpu::ShaderModule,
-    ) -> (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline) {
+    ) -> (LazyPipeline, wgpu::RenderPipeline, LazyPipeline, wgpu::RenderPipeline) {
         let device = &gpu.device;
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raymarch"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: Gpu::DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                // LessEqual (not Always): when the depth prepass primed the buffer,
-                // field hits behind a mesh (and the sky at depth 1.0 under mesh
-                // pixels) must lose to the mesh depth. Unprimed frames clear the
-                // depth to 1.0 first, where LessEqual accepts everything - the
-                // original behavior.
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: gpu.scene_format(),
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: gpu.pipeline_cache.as_ref(),
-        });
+        let pipeline = {
+            let (device, module, layout, cache) = (device.clone(), module.clone(), layout.clone(), gpu.pipeline_cache.clone());
+            let scene_format = gpu.scene_format();
+            LazyPipeline::new(move || {
+                let (module, layout) = (&module, &layout);
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raymarch"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: Gpu::DEPTH_FORMAT,
+                        depth_write_enabled: Some(true),
+                        // LessEqual (not Always): when the depth prepass primed the buffer,
+                        // field hits behind a mesh (and the sky at depth 1.0 under mesh
+                        // pixels) must lose to the mesh depth. Unprimed frames clear the
+                        // depth to 1.0 first, where LessEqual accepts everything - the
+                        // original behavior.
+                        depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                        stencil: wgpu::StencilState::default(),
+                        bias: wgpu::DepthBiasState::default(),
+                    }),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: scene_format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: cache.as_ref(),
+                })
+            })
+        };
 
         // Silhouette-mask pipeline: same march, but writes 1.0 (no depth) into a
         // single-channel mask for the selection-outline post-pass.
@@ -1299,30 +1307,36 @@ impl Raymarch {
             cache: gpu.pipeline_cache.as_ref(),
         });
         // The fog pass: no depth, two targets (the fog, the distance marched).
-        let fog_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("raymarch-fog"),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_fog"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[
-                    Some(wgpu::ColorTargetState { format: FOG_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                    Some(wgpu::ColorTargetState { format: FOG_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
-                ],
-            }),
-            multiview_mask: None,
-            cache: gpu.pipeline_cache.as_ref(),
-        });
+        let fog_pipeline = {
+            let (device, module, layout, cache) = (device.clone(), module.clone(), layout.clone(), gpu.pipeline_cache.clone());
+            LazyPipeline::new(move || {
+                let (module, layout) = (&module, &layout);
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("raymarch-fog"),
+                    layout: Some(layout),
+                    vertex: wgpu::VertexState {
+                        module,
+                        entry_point: Some("vs"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module,
+                        entry_point: Some("fs_fog"),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &[
+                            Some(wgpu::ColorTargetState { format: FOG_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                            Some(wgpu::ColorTargetState { format: FOG_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                        ],
+                    }),
+                    multiview_mask: None,
+                    cache: cache.as_ref(),
+                })
+            })
+        };
         // The froxel fog's lighting pass: one target, one texel a cell.
         let froxel_inject_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("raymarch-froxel-inject"),
@@ -1345,7 +1359,21 @@ impl Raymarch {
             multiview_mask: None,
             cache: gpu.pipeline_cache.as_ref(),
         });
+        // The march and the fog are the big two (5 s and 3 s of a software
+        // GPU's time): built on first draw where the device defers pipelines
+        // ([`Gpu::defers_pipelines`]), as the raster's lit surfaces are.
+        if !gpu.defers_pipelines() {
+            pipeline.build();
+            fog_pipeline.build();
+        }
         (pipeline, mask_pipeline, fog_pipeline, froxel_inject_pipeline)
+    }
+
+    /// How many of the march's two big pipelines (the march, the fog) are
+    /// built: both as soon as the pass is made on a desktop, only those drawn
+    /// with on a device that defers pipelines ([`Gpu::defers_pipelines`]).
+    pub fn march_pipelines_built(&self) -> usize {
+        [&self.pipeline, &self.fog_pipeline].iter().filter(|p| p.is_built()).count()
     }
 
     /// Splice (or clear, with `None`) the scene's Field Shape code into this
@@ -2425,7 +2453,7 @@ impl Raymarch {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            rp.set_pipeline(&self.pipeline);
+            rp.set_pipeline(self.pipeline.get());
             rp.set_bind_group(
                 0,
                 if primed { self.bind_primed.as_ref().unwrap_or(&self.bind) } else { &self.bind },
@@ -2565,7 +2593,7 @@ impl Raymarch {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            rp.set_pipeline(&self.fog_pipeline);
+            rp.set_pipeline(self.fog_pipeline.get());
             // The buffer this pass's copy fills is bound here too; the march
             // does not read it.
             rp.set_bind_group(0, bind, &[]);

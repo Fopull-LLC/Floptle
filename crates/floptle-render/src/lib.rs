@@ -18,6 +18,7 @@
 // Phase 1–2 modules. `material`, `raymarch`, `post`, `light` arrive in Phases 2/4.
 // `mesh` is the CPU/GPU geometry seam (Phase 2); `raster` is the forward pass.
 mod par;
+mod lazy_pipeline;
 pub mod bitmap_font;
 pub mod camera;
 pub mod camera_stack;
