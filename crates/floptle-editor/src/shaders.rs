@@ -129,6 +129,9 @@ pub(crate) struct FlslGate {
     /// `false` before the first write, which keeps the passes' own).
     pub(crate) pipelines_unsaved: bool,
     pipelines_saved_once: bool,
+    /// How many pipelines had been built behind the window
+    /// ([`floptle_render::pipelines_behind`]) when the cache was last written.
+    behind_saved: u64,
 }
 
 /// A plan for one live `.flsl` material binding — shared by whole-node
@@ -289,6 +292,13 @@ impl Editor {
         }
         // Pipelines built last frame go to the cache on disk now, once the
         // frame that needed them has been drawn.
+        // …and the big ones built behind the window, once the last of them is
+        // done: the next start then finds them in the cache.
+        let (behind_pending, behind_built) = floptle_render::pipelines_behind();
+        if behind_pending == 0 && behind_built != self.flsl_gate.behind_saved {
+            self.flsl_gate.behind_saved = behind_built;
+            self.flsl_gate.pipelines_unsaved = true;
+        }
         if self.flsl_gate.pipelines_unsaved || !self.flsl_gate.pipelines_saved_once {
             if let Some(gpu) = self.gpu.as_ref() {
                 gpu.save_pipeline_cache();

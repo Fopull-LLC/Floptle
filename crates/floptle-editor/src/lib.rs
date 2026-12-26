@@ -4732,11 +4732,26 @@ impl Editor {
     /// because it has an egui pass to interleave; both go through
     /// [`init_gpu_side`](Self::init_gpu_side) for the part that would be a bug
     /// to copy.
-    pub(crate) fn attach_gpu(&mut self, mut gpu: Gpu) {
+    pub(crate) fn attach_gpu(&mut self, gpu: Gpu) {
+        self.attach_gpu_raster(gpu);
+        self.attach_gpu_rest();
+    }
+
+    /// [`attach_gpu`](Self::attach_gpu)'s first half: the device, its
+    /// pipeline cache and the raster pass. A desktop player's window takes
+    /// the halves a frame apart, so it answers between them.
+    pub(crate) fn attach_gpu_raster(&mut self, mut gpu: Gpu) {
         if let Some(dir) = prefs::pipeline_cache_dir() {
             gpu.use_pipeline_cache(&dir);
         }
-        let mut raster = Raster::new(&gpu);
+        let raster = Raster::new(&gpu);
+        self.gpu = Some(gpu);
+        self.raster = Some(raster);
+    }
+
+    /// [`attach_gpu`](Self::attach_gpu)'s second half: every other pass.
+    pub(crate) fn attach_gpu_rest(&mut self) {
+        let (Some(gpu), Some(mut raster)) = (self.gpu.take(), self.raster.take()) else { return };
         self.init_gpu_side(&gpu, &mut raster);
         self.gpu = Some(gpu);
         self.raster = Some(raster);

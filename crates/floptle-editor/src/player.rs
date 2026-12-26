@@ -205,6 +205,9 @@ struct Player {
     /// the game is on screen — see [`web::Boot`].
     #[cfg(target_arch = "wasm32")]
     web_boot: web::Boot,
+    /// How far a desktop window's boot has got — see [`native_boot`].
+    #[cfg(not(target_arch = "wasm32"))]
+    native_boot: native_boot::Boot,
     /// Web only: whether the page has been asked to show its on-screen
     /// keyboard — see [`page_text::Keyboard`].
     #[cfg(target_arch = "wasm32")]
@@ -246,6 +249,8 @@ impl Player {
             pending_shot: None,
             #[cfg(target_arch = "wasm32")]
             web_boot: web::Boot::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            native_boot: native_boot::Boot::default(),
             #[cfg(target_arch = "wasm32")]
             web_keyboard: page_text::Keyboard::default(),
         }
@@ -257,13 +262,60 @@ impl Player {
     /// device. The same order `floptle shot` uses, and the reason it is the
     /// tested one.
     ///
-    /// A browser runs the same three steps one frame apart (see
-    /// [`Player::web_boot`]), so its page can say which one it is on.
+    /// A desktop window takes them a step per frame ([`native_boot`]), and a
+    /// browser one frame apart (see [`Player::web_boot`]), so neither window
+    /// stops answering while they run.
+    ///
+    /// Returns whether the game is running: the frame goes on to draw it only
+    /// then.
     #[cfg(not(target_arch = "wasm32"))]
-    fn boot(&mut self, gpu: Gpu) {
-        self.ed.attach_gpu(gpu);
-        self.ed.open_project(self.project.clone());
-        self.start_game();
+    fn native_boot(&mut self) -> bool {
+        use native_boot::Step;
+        match self.native_boot.step {
+            Step::Running => return true,
+            Step::Device => {
+                let Some(gpu) = self.native_boot.gpu.take() else { return false };
+                self.ed.attach_gpu_raster(gpu);
+            }
+            Step::Passes => {
+                self.ed.attach_gpu_rest();
+                self.ed.begin_open_project(self.project.clone());
+            }
+            Step::Project => {
+                // As many of the open's steps as fit in a slice, then a frame:
+                // the window answers between them.
+                let slice = Instant::now();
+                while self.ed.step_opening() && slice.elapsed() < native_boot::SLICE {}
+            }
+            Step::Start => {
+                self.ed.complete_opening();
+                self.start_game();
+                if let Some(at) = self.native_boot.since {
+                    floptle_say::say_err!("  started in {:.1} s", at.elapsed().as_secs_f32());
+                }
+            }
+        }
+        let done = self.ed.opening_is_done();
+        self.native_boot.step = self.native_boot.step.next(done);
+        if self.native_boot.step != Step::Running {
+            self.loading_frame();
+        }
+        false
+    }
+
+    /// A frame of the loading screen: the window cleared to the ground the
+    /// game's own frames start from, so a window still booting is neither the
+    /// blank white a new window starts as nor the last thing behind it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn loading_frame(&mut self) {
+        let Some(gpu) = self.ed.gpu.as_mut().or(self.native_boot.gpu.as_mut()) else { return };
+        if let Some(frame) = gpu.acquire() {
+            gpu.clear(&frame, native_boot::GROUND);
+            if let Some(w) = self.ed.window.as_ref() {
+                w.pre_present_notify();
+            }
+            frame.present();
+        }
     }
 
     /// The last of the three: the clock starts and so does the game. There is
@@ -304,8 +356,12 @@ impl ApplicationHandler for Player {
         self.ed.window = Some(window.clone());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // **The GPU before the project** — see `boot`.
-            self.boot(Gpu::new(window.clone()));
+            // **The GPU before the project** — see `native_boot`. The device
+            // only: the passes and the project come a step a frame, and the
+            // window is cleared now so it is never the blank white it opens as.
+            self.native_boot.since = Some(Instant::now());
+            self.native_boot.gpu = Some(Gpu::new(window.clone()));
+            self.loading_frame();
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -334,6 +390,11 @@ impl ApplicationHandler for Player {
             WindowEvent::DroppedFile(path) => self.ed.dropped_for_game.push(path),
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.ed.gpu.as_mut() {
+                    gpu.resize(size.width, size.height);
+                }
+                // A device still waiting for the boot's next frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(gpu) = self.native_boot.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
                 }
             }
@@ -419,6 +480,10 @@ impl Player {
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_arch = "wasm32")]
         if !self.web_boot() {
+            return;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.native_boot() {
             return;
         }
         self.frames += 1;
@@ -861,6 +926,107 @@ mod page_text {
             assert_eq!(k.observe(true), None, "said once, not every frame");
             assert_eq!(k.observe(false), Some(false));
             assert_eq!(k.observe(false), None);
+        }
+    }
+}
+
+/// A desktop window's boot, a step a frame.
+///
+/// The boot used to be one call inside the window's `resumed`: the device,
+/// every pass the renderer has (with every pipeline in it), the project and
+/// the game's start, before the window's message loop ran again. A window
+/// that answers no messages for five seconds is "Not responding" to Windows,
+/// and it sat white, then black, for as long as the boot took — minutes on a
+/// two-core laptop compiling the engine's big shaders. Now the device comes
+/// first and the window is cleared, the passes come the next frame (their big
+/// pipelines building behind it: `floptle_render::PipelineBuilds`), then the
+/// project's open a slice at a time, then the game.
+#[cfg(not(target_arch = "wasm32"))]
+mod native_boot {
+    use floptle_core::time::Instant;
+    use floptle_render::Gpu;
+
+    /// How long a frame of the boot may run the project's open before the
+    /// window answers again: the editor's progress window's slice.
+    pub(super) const SLICE: std::time::Duration = std::time::Duration::from_millis(60);
+
+    /// What the window is cleared to while it boots: black, the colour a game's
+    /// frame starts from before it draws anything.
+    pub(super) const GROUND: [f64; 4] = [0.0, 0.0, 0.0, 1.0];
+
+    #[derive(Default)]
+    pub(super) struct Boot {
+        pub(super) step: Step,
+        /// The device, made with the window and waiting for its first frame.
+        pub(super) gpu: Option<Gpu>,
+        /// When the window opened.
+        pub(super) since: Option<Instant>,
+    }
+
+    #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+    pub(super) enum Step {
+        /// The device is made; the raster pass is made next.
+        #[default]
+        Device,
+        /// The raster pass is made; the other passes are made and the open
+        /// begun next.
+        Passes,
+        /// The project is opening, a slice a frame.
+        Project,
+        /// The project is open; the game starts next.
+        Start,
+        /// The game is running.
+        Running,
+    }
+
+    impl Step {
+        /// The step after this one has run, given whether the project's open
+        /// has finished.
+        pub(super) fn next(self, opened: bool) -> Step {
+            match self {
+                Step::Device => Step::Passes,
+                Step::Passes => Step::Project,
+                Step::Project if opened => Step::Start,
+                Step::Project => Step::Project,
+                Step::Start | Step::Running => Step::Running,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Step;
+
+        #[test]
+        fn the_boot_waits_on_the_open_and_then_starts_the_game() {
+            let mut step = Step::Device;
+            let mut seen = vec![step];
+            // The open takes three slices.
+            for opened in [false, false, false, false, true, true, true] {
+                step = step.next(opened);
+                seen.push(step);
+            }
+            assert_eq!(
+                seen,
+                [
+                    Step::Device,
+                    Step::Passes,
+                    Step::Project,
+                    Step::Project,
+                    Step::Project,
+                    Step::Start,
+                    Step::Running,
+                    Step::Running
+                ]
+            );
+        }
+
+        #[test]
+        fn an_open_finished_in_one_slice_starts_the_game_the_frame_after() {
+            assert_eq!(Step::Device.next(true), Step::Passes);
+            assert_eq!(Step::Passes.next(true), Step::Project, "the passes' frame is never also the open's");
+            assert_eq!(Step::Project.next(true), Step::Start);
+            assert_eq!(Step::Start.next(false), Step::Running);
         }
     }
 }

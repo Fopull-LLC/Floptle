@@ -226,9 +226,8 @@ pub struct Gpu {
     /// pipeline cache, so never makes its device again.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     reports_errors: bool,
-    /// Whether the big pipelines wait for their first draw
-    /// ([`Gpu::defers_pipelines`]).
-    defer_pipelines: bool,
+    /// When the big pipelines are built ([`Gpu::pipeline_builds`]).
+    pipeline_builds: crate::PipelineBuilds,
 }
 
 /// How finished frames are handed to the display.
@@ -765,7 +764,13 @@ impl Gpu {
             frame_format,
             pipeline_cache: None,
             reports_errors: true,
-            defer_pipelines: cfg!(target_arch = "wasm32"),
+            // A window: behind it on a desktop, so it opens and draws while
+            // they build. See `pipeline_builds`.
+            pipeline_builds: if cfg!(target_arch = "wasm32") {
+                crate::PipelineBuilds::OnFirstDraw
+            } else {
+                crate::PipelineBuilds::Behind
+            },
             pipeline_cache_file: None,
             present_modes,
             vsync,
@@ -921,7 +926,13 @@ impl Gpu {
             frame_format: config.format,
             pipeline_cache: None,
             reports_errors: false,
-            defer_pipelines: cfg!(target_arch = "wasm32"),
+            // Headless: a probe, a test or a one-shot render, which has no
+            // window to keep drawing and wants its passes whole when made.
+            pipeline_builds: if cfg!(target_arch = "wasm32") {
+                crate::PipelineBuilds::OnFirstDraw
+            } else {
+                crate::PipelineBuilds::UpFront
+            },
             pipeline_cache_file: None,
             config,
             // Headless has no surface, so no presentation to configure.
@@ -931,24 +942,46 @@ impl Gpu {
         }
     }
 
-    /// Whether the passes made on this device build their big pipelines (the
-    /// raster's lit surface shader, the raymarch's march and fog) the first
-    /// time something draws with them rather than when the pass is made. Yes
-    /// in a browser, where the GPU process builds every pipeline on one
-    /// thread and the browser ends a GPU process that thread holds too long:
-    /// a game's boot asked it for all of them at once, a minute and a half of
-    /// a software GPU's time, for a title screen that draws with none. No on
-    /// a desktop, which builds them side by side up front and would rather not
-    /// stop mid-play for one. (The why, with numbers: `lazy_pipeline.rs`.)
-    pub fn defers_pipelines(&self) -> bool {
-        self.defer_pipelines
+    /// When the passes made on this device build their big pipelines (the
+    /// raster's lit surface shader, the raymarch's march and fog).
+    ///
+    /// - **On first draw** in a browser, where the GPU process builds every
+    ///   pipeline on one thread and the browser ends a GPU process that thread
+    ///   holds too long: a game's boot asked it for all of them at once, a
+    ///   minute and a half of a software GPU's time, for a title screen that
+    ///   draws with none.
+    /// - **Behind** a desktop window: on worker threads, started when the pass
+    ///   is made, while the window opens and draws. Built in the pass's
+    ///   constructor, they held the window shut and unanswering for their whole
+    ///   build — 90 of a game's 109 s to its title screen on a software Vulkan,
+    ///   and on a two-core laptop long enough for Windows to call the window
+    ///   "Not responding" — for a title screen that draws with none of them. A
+    ///   draw that needs one before it is done waits for that build.
+    /// - **Up front** for a headless device (a probe, a test, `floptle shot`),
+    ///   which has no window to keep drawing.
+    ///
+    /// (The why, with numbers: `lazy_pipeline.rs`.)
+    pub fn pipeline_builds(&self) -> crate::PipelineBuilds {
+        self.pipeline_builds
     }
 
-    /// Have the passes made from now on defer their big pipelines, or build
-    /// them up front ([`Gpu::defers_pipelines`]): how a test on a desktop
-    /// stands where a browser does.
+    /// Have the passes made from now on build their big pipelines `how`
+    /// ([`Gpu::pipeline_builds`]).
+    pub fn set_pipeline_builds(&mut self, how: crate::PipelineBuilds) {
+        self.pipeline_builds = how;
+    }
+
+    /// Whether the big pipelines wait for their first draw
+    /// ([`crate::PipelineBuilds::OnFirstDraw`]): the browser's way.
+    pub fn defers_pipelines(&self) -> bool {
+        self.pipeline_builds == crate::PipelineBuilds::OnFirstDraw
+    }
+
+    /// Have the passes made from now on defer their big pipelines to their
+    /// first draw, or build them up front: how a test on a desktop stands
+    /// where a browser does.
     pub fn set_defers_pipelines(&mut self, on: bool) {
-        self.defer_pipelines = on;
+        self.pipeline_builds = if on { crate::PipelineBuilds::OnFirstDraw } else { crate::PipelineBuilds::UpFront };
     }
 
     /// The depth format the renderer uses everywhere (always available as a depth

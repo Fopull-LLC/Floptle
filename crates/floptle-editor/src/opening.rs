@@ -142,6 +142,12 @@ impl Editor {
         true
     }
 
+    /// Whether no open is under way, or the one under way has run every step.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn opening_is_done(&self) -> bool {
+        self.opening.as_ref().is_none_or(|o| o.is_done())
+    }
+
     /// Run whatever is left of an open, now, and finish it.
     pub(crate) fn finish_opening(&mut self) {
         while self.step_opening() {}

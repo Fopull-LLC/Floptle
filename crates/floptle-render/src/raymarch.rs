@@ -1362,9 +1362,14 @@ impl Raymarch {
         // The march and the fog are the big two (5 s and 3 s of a software
         // GPU's time): built on first draw where the device defers pipelines
         // ([`Gpu::defers_pipelines`]), as the raster's lit surfaces are.
-        if !gpu.defers_pipelines() {
-            pipeline.build();
-            fog_pipeline.build();
+        // Behind a desktop window, on worker threads while it draws.
+        match gpu.pipeline_builds() {
+            crate::PipelineBuilds::UpFront => {
+                pipeline.build();
+                fog_pipeline.build();
+            }
+            crate::PipelineBuilds::Behind => crate::lazy_pipeline::build_behind(vec![pipeline.clone(), fog_pipeline.clone()]),
+            crate::PipelineBuilds::OnFirstDraw => {}
         }
         (pipeline, mask_pipeline, fog_pipeline, froxel_inject_pipeline)
     }

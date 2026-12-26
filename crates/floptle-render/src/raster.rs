@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use glam::Mat4;
 
 use crate::device::Gpu;
-use crate::lazy_pipeline::LazyPipeline;
+use crate::lazy_pipeline::{LazyPipeline, PipelineBuilds};
 use crate::mesh::{GpuMesh, MeshData, MeshId, TextureData, Vertex};
 
 mod texture_pool;
@@ -1711,14 +1711,14 @@ fn build_array_passes(
     target: (&wgpu::Device, wgpu::TextureFormat, Option<&wgpu::PipelineCache>, bool),
     source: &str,
     (globals, arrays, field): (&wgpu::BindGroupLayout, &wgpu::BindGroupLayout, &wgpu::BindGroupLayout),
-    defer: bool,
+    builds: PipelineBuilds,
 ) -> ArrayPasses {
     let module = target.0.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("raster-arrays"),
         source: wgpu::ShaderSource::Wgsl(source.into()),
     });
     let (pipeline, transparent, _mask, prepass, primed) =
-        Raster::build_pass_pipelines(target, &module, globals, arrays, field, "vs", "-array", defer);
+        Raster::build_pass_pipelines(target, &module, globals, arrays, field, "vs", "-array", builds);
     ArrayPasses { pipeline, primed, transparent, prepass }
 }
 
@@ -2821,7 +2821,7 @@ impl Raster {
         // shade, blend and silhouette from the same posed vertices — a prepass
         // that used the bind pose would depth-reject the pose that shades.
         let build = |vs_entry: &'static str, tag: &str| {
-            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag, gpu.defers_pipelines())
+            Self::build_pass_pipelines((&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()), module, globals_layout, tex_layout, field_layout, vs_entry, tag, gpu.pipeline_builds())
         };
         // The unlit pair first: small, and what a flat game draws with.
         let (unlit_pipeline, unlit_transparent_pipeline) = Self::build_unlit_pipelines(
@@ -2918,7 +2918,8 @@ impl Raster {
                 (&gpu.device, gpu.scene_format(), gpu.pipeline_cache.as_ref(), gpu.compiles_side_by_side()),
                 &array_source(code),
                 (&self.globals_layout, &self.pools.layout, &self.field_layout),
-                gpu.defers_pipelines(),
+                // A draw is waiting for these: now, unless a browser's.
+                if gpu.defers_pipelines() { PipelineBuilds::OnFirstDraw } else { PipelineBuilds::UpFront },
             );
             self.array_passes.get_or_init(|| made)
         };
@@ -2948,7 +2949,7 @@ impl Raster {
         let layouts = (self.globals_layout.clone(), self.pools.layout.clone(), self.field_layout.clone());
         let slot = self.array_passes.clone();
         let spawned = std::thread::Builder::new().name("raster-array-pipelines".into()).spawn(move || {
-            let made = build_array_passes((&device, format, cache.as_ref(), side), &source, (&layouts.0, &layouts.1, &layouts.2), false);
+            let made = build_array_passes((&device, format, cache.as_ref(), side), &source, (&layouts.0, &layouts.1, &layouts.2), PipelineBuilds::UpFront);
             let _ = slot.set(made);
         });
         if spawned.is_err() {
@@ -3001,7 +3002,7 @@ impl Raster {
         field_layout: &wgpu::BindGroupLayout,
         vs_entry: &'static str,
         tag: &str,
-        defer: bool,
+        builds: PipelineBuilds,
     ) -> (LazyPipeline, LazyPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline, LazyPipeline) {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("raster"),
@@ -3214,10 +3215,17 @@ impl Raster {
             // their first draw where the device defers pipelines — a
             // browser, whose GPU process builds them in turn on the thread its
             // watchdog guards ([`Gpu::defers_pipelines`]).
-            let ((), (), mask_pipeline, prepass_pipeline, ()) = if defer {
-                ((), (), mask_pipeline(), prepass_pipeline(), ())
-            } else {
-                crate::par::join5(side_by_side, || pipeline.build(), || transparent_pipeline.build(), mask_pipeline, prepass_pipeline, || primed_pipeline.build())
+            //
+            // Behind a desktop window they go to worker threads instead, and
+            // the window opens while they build ([`Gpu::pipeline_builds`]).
+            let ((), (), mask_pipeline, prepass_pipeline, ()) = match builds {
+                PipelineBuilds::OnFirstDraw => ((), (), mask_pipeline(), prepass_pipeline(), ()),
+                PipelineBuilds::Behind => {
+                    crate::lazy_pipeline::build_behind(vec![pipeline.clone(), transparent_pipeline.clone(), primed_pipeline.clone()]);
+                    let (mask, prepass) = crate::par::join2(side_by_side, mask_pipeline, prepass_pipeline);
+                    ((), (), mask, prepass, ())
+                }
+                PipelineBuilds::UpFront => crate::par::join5(side_by_side, || pipeline.build(), || transparent_pipeline.build(), mask_pipeline, prepass_pipeline, || primed_pipeline.build()),
             };
             (pipeline, transparent_pipeline, mask_pipeline, prepass_pipeline, primed_pipeline)
     }

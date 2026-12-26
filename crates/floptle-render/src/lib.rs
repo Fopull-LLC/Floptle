@@ -19,6 +19,7 @@
 // `mesh` is the CPU/GPU geometry seam (Phase 2); `raster` is the forward pass.
 mod par;
 mod lazy_pipeline;
+pub use lazy_pipeline::{PipelineBuilds, pipelines_behind};
 pub mod bitmap_font;
 pub mod camera;
 pub mod camera_stack;
