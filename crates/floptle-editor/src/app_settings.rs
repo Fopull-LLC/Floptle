@@ -197,7 +197,8 @@ impl crate::Editor {
                 floptle_scene::AntialiasDoc::Off => floptle_script::app_api::Antialias::Off,
                 floptle_scene::AntialiasDoc::Fxaa => floptle_script::app_api::Antialias::Fxaa,
             },
-            fullscreen: self.window.as_ref().is_some_and(|w| w.fullscreen().is_some()),
+            fullscreen: self.window.as_ref().is_some_and(|w| crate::window_is_fullscreen(w)),
+            fullscreen_available: self.window.as_ref().is_some_and(|w| crate::fullscreen_available(w)),
             texture_quality: self.raster.as_ref().map_or(0, |r| r.texture_quality()),
             anisotropy: self.project.anisotropy_resolved(),
             light_2d_quality: u32::from(self.project.light_2d_quality.unwrap_or(0).min(2)),
@@ -263,6 +264,21 @@ impl crate::Editor {
         }
         if let Some(on) = req.fullscreen {
             self.app_set_fullscreen(on);
+        }
+        if let Some(o) = req.orientation {
+            // Only a browser can turn a phone's screen, and only while the
+            // page covers it: the page keeps the wish and applies it each time.
+            #[cfg(target_arch = "wasm32")]
+            crate::player::web::page_orientation(o);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = o;
+        }
+        if let Some(at) = req.fullscreen_button {
+            // A page's button: a build's own window has F11 instead.
+            #[cfg(target_arch = "wasm32")]
+            crate::player::web::page_fullscreen_button(at);
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = at;
         }
         if let Some(d) = req.display_mode {
             self.app_set_display_mode(d);

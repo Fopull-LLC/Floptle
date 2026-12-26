@@ -2171,6 +2171,45 @@ pub(crate) fn set_fullscreen(window: &Window, on: bool) {
     window.set_fullscreen(on.then_some(winit::window::Fullscreen::Borderless(None)));
 }
 
+/// Whether the game covers the screen now. In a browser that is the page's
+/// own full screen, whichever element it covers with: the page's button and
+/// `app.setFullscreen` cover the whole page (so its keyboard box and panels
+/// stay on screen), which the window, asked, would not count as its own.
+pub(crate) fn window_is_fullscreen(window: &Window) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = window;
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return false };
+        ["fullscreenElement", "webkitFullscreenElement"].iter().any(|name| {
+            web_sys::js_sys::Reflect::get(&document, &(*name).into()).is_ok_and(|v| !v.is_null() && !v.is_undefined())
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        window.fullscreen().is_some()
+    }
+}
+
+/// Whether the game can cover the screen at all. A window of its own always
+/// can. A page can where the browser has full screen for it and the page is
+/// allowed to use it: an iPhone's Safari has none, and a frame the host page
+/// did not allow full screen in says so in `fullscreenEnabled`.
+pub(crate) fn fullscreen_available(window: &Window) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(document) = web_sys::window().and_then(|w| w.document()) else { return false };
+        let enabled = ["fullscreenEnabled", "webkitFullscreenEnabled"]
+            .iter()
+            .any(|name| web_sys::js_sys::Reflect::get(&document, &(*name).into()).is_ok_and(|v| v.is_truthy()));
+        enabled && web_fullscreen_supported(window)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = window;
+        true
+    }
+}
+
 /// Whether winit's fullscreen will find what it calls: the standard pair, or
 /// failing that both of the prefixed ones it falls back to.
 #[cfg(target_arch = "wasm32")]
@@ -5552,7 +5591,7 @@ impl Editor {
             // anything. A build answers both itself, so a game
             // has it even when its menu forgot.
             KeyCode::F11 if self.player_mode => {
-                let on = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+                let on = self.window.as_ref().is_some_and(|w| window_is_fullscreen(w));
                 self.app_set_fullscreen(!on);
             }
             // In the editor, F11 is the playtest switch: the Game tab over the
@@ -5562,7 +5601,7 @@ impl Editor {
             #[cfg(feature = "editor-ui")]
             KeyCode::F11 => self.toggle_game_fullscreen(),
             KeyCode::Enter if self.player_mode && self.alt => {
-                let on = self.window.as_ref().is_some_and(|w| w.fullscreen().is_some());
+                let on = self.window.as_ref().is_some_and(|w| window_is_fullscreen(w));
                 self.app_set_fullscreen(!on);
             }
             KeyCode::F1 => self.toggle_play(),

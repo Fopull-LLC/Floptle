@@ -338,7 +338,8 @@ impl ApplicationHandler for Player {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.ed.cursor = Some(Vec2::new(position.x as f32, position.y as f32));
+                let (x, y) = self.surface_point(position.x, position.y);
+                self.ed.cursor = Some(Vec2::new(x as f32, y as f32));
             }
             // Alt-tabbing away is the other way people ask for the cursor
             // back, and the one they find on their own: the compositor drops
@@ -385,7 +386,8 @@ impl ApplicationHandler for Player {
                     TouchPhase::Cancelled => crate::touch::Phase::Cancelled,
                 };
                 let pressure = t.force.map(|f| f.normalized() as f32);
-                self.ed.note_touch(t.id, phase, t.location.x as f32, t.location.y as f32, pressure);
+                let (x, y) = self.surface_point(t.location.x, t.location.y);
+                self.ed.note_touch(t.id, phase, x as f32, y as f32, pressure);
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let PhysicalKey::Code(code) = event.physical_key else { return };
@@ -614,6 +616,27 @@ impl Player {
                 self.exit_code = 1;
             }
         }
+    }
+
+    /// A pointer's position from winit, in the surface's pixels — the space
+    /// the picture, `camera.screenSize()` and the UI are in. Natively that is
+    /// what winit gives. In a browser it is measured against the canvas's
+    /// real size (see [`crate::touch::to_surface`]).
+    fn surface_point(&self, x: f64, y: f64) -> (f64, f64) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(w) = self.ed.window.as_ref() {
+            use winit::platform::web::WindowExtWebSys;
+            if let (Some(canvas), Some(page)) = (w.canvas(), web_sys::window()) {
+                let size = w.inner_size();
+                return crate::touch::to_surface(
+                    (x, y),
+                    (canvas.client_width() as f64, canvas.client_height() as f64),
+                    page.device_pixel_ratio(),
+                    (size.width, size.height),
+                );
+            }
+        }
+        (x, y)
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -1000,6 +1023,14 @@ pub mod web {
         /// can wait for the player's next tap when a browser wants a gesture.
         #[wasm_bindgen(js_namespace = window, js_name = floptleFullscreen, catch)]
         fn page_fullscreen_hook(on: bool) -> Result<(), JsValue>;
+        /// `window.floptleOrientation(which)`: the way up the game wants a
+        /// phone held while the page covers the screen.
+        #[wasm_bindgen(js_namespace = window, js_name = floptleOrientation, catch)]
+        fn page_orientation_hook(which: &str) -> Result<(), JsValue>;
+        /// `window.floptleFullscreenButton(at)`: where the page's full-screen
+        /// button goes, or "hidden".
+        #[wasm_bindgen(js_namespace = window, js_name = floptleFullscreenButton, catch)]
+        fn page_fullscreen_button_hook(at: &str) -> Result<(), JsValue>;
         /// `window.floptleCaptureCanvas()`: photograph the canvas now, in the
         /// task that drew it. `false` when the page cannot.
         #[wasm_bindgen(js_namespace = window, js_name = floptleCaptureCanvas, catch)]
@@ -1074,6 +1105,17 @@ pub mod web {
     /// page of someone's own), and the window's own request is the fallback.
     pub(crate) fn page_fullscreen(on: bool) -> bool {
         page_fullscreen_hook(on).is_ok()
+    }
+
+    /// Tell the page the way up the game wants (`app.setOrientation`). A
+    /// host page of someone's own without the hook simply does not turn.
+    pub(crate) fn page_orientation(which: &str) {
+        let _ = page_orientation_hook(which);
+    }
+
+    /// Place (or hide) the page's full-screen button (`app.setFullscreenButton`).
+    pub(crate) fn page_fullscreen_button(at: &str) {
+        let _ = page_fullscreen_button_hook(at);
     }
 
     /// Where the browser's boot has got. The desktop runs the three steps

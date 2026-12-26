@@ -158,6 +158,31 @@ impl Touches {
     }
 }
 
+/// A pointer's place in the browser's terms, put into the surface's pixels.
+///
+/// winit hands a browser's pointer over as its CSS position times
+/// `devicePixelRatio`, and sizes the window from the canvas's device-pixel box
+/// — two figures that agree only when that box is exactly the CSS size times
+/// the ratio. Where they part, every touch and click landed somewhere else
+/// than the finger: a browser that reports the box in CSS pixels (Chromium
+/// emulating a phone, among others) put a finger at a third of the screen at
+/// the whole of it, past the bottom right and off every button. So the point
+/// is measured against what the surface really is: `x / (css_w * dpr)` of the
+/// way across `surface_w`. Anything not yet known (a canvas not laid out, a
+/// surface still 0 wide) leaves the point as it was.
+// Used by the browser build alone; the native one hands over surface pixels already.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub(crate) fn to_surface(p: (f64, f64), css: (f64, f64), dpr: f64, surface: (u32, u32)) -> (f64, f64) {
+    let axis = |v: f64, css: f64, surface: u32| {
+        if css > 0.0 && dpr > 0.0 && surface > 0 && v.is_finite() {
+            v * surface as f64 / (css * dpr)
+        } else {
+            v
+        }
+    };
+    (axis(p.0, css.0, surface.0), axis(p.1, css.1, surface.1))
+}
+
 impl crate::Editor {
     /// Raw mouse motion from the device, for the game's mouse delta. Dropped
     /// while a finger is on the screen: a browser sends a finger's movement as
@@ -292,6 +317,57 @@ mod tests {
         assert_eq!(s.len(), 2, "two simulated fingers are two fingers");
         let s = step(&mut ed, Sim::Touch(2, Some((60.0, 12.0)), false));
         assert_eq!((s[0].phase, s[1].phase, s[1].x), ("held", "ended", 60.0));
+    }
+
+    /// **A finger lands where it is on the picture, whatever the browser's
+    /// pixel ratio.** At a ratio of 3 with the surface 3x the CSS size (a
+    /// phone that reports its device pixels) a point stays put; with the
+    /// surface at the CSS size (a browser that reports the box in CSS pixels)
+    /// winit's 3x position is brought back onto the surface, so a tap on a
+    /// button at the bottom right is still on it and not off the screen; and
+    /// a fractional ratio with a rounded surface lands within a pixel.
+    #[test]
+    fn a_pointer_is_measured_against_the_surface_not_the_ratio() {
+        // 915x412 CSS px at 3x, surface 2745x1236: as winit says.
+        assert_eq!(to_surface((2490.0, 1110.0), (915.0, 412.0), 3.0, (2745, 1236)), (2490.0, 1110.0));
+        // The same tap with the surface left at the CSS size.
+        let (x, y) = to_surface((2490.0, 1110.0), (915.0, 412.0), 3.0, (915, 412));
+        assert!((x - 830.0).abs() < 1e-9 && (y - 370.0).abs() < 1e-9, "{x},{y}");
+        // 2.625x with the surface rounded to whole pixels.
+        let (x, y) = to_surface((851.0 * 2.625, 393.0 * 2.625), (851.0, 393.0), 2.625, (2234, 1032));
+        assert!((x - 2234.0).abs() < 1.0 && (y - 1032.0).abs() < 1.0, "{x},{y}");
+        // Nothing known yet: the point as it came.
+        assert_eq!(to_surface((10.0, 20.0), (0.0, 0.0), 3.0, (0, 0)), (10.0, 20.0));
+    }
+
+    /// **Two thumbs at once: a stick held on the left while the other thumb
+    /// presses and holds a button on the right.** Both are listed every frame,
+    /// each under its own id and at its own point, and the second landing
+    /// neither moves nor lifts the first; the first lifting leaves the second
+    /// held.
+    #[test]
+    fn two_thumbs_hold_at_once_each_under_its_own_id() {
+        let mut ed = crate::Editor::default();
+        ed.note_touch(11, Phase::Began, 300.0, 700.0, None);
+        ed.touches.end_frame();
+        ed.note_touch(11, Phase::Moved, 380.0, 700.0, None);
+        ed.note_touch(12, Phase::Began, 2200.0, 930.0, None);
+        let s = ed.touches.snapshot();
+        assert_eq!(s.len(), 2);
+        assert_eq!((s[0].id, s[0].phase, s[0].x), (11, "moved", 380.0));
+        assert_eq!((s[1].id, s[1].phase, s[1].began, s[1].x, s[1].y), (12, "began", true, 2200.0, 930.0));
+        assert!(!s[0].ui && !s[1].ui, "neither is the UI's: nothing interactive was under them");
+        ed.touches.end_frame();
+        for _ in 0..3 {
+            ed.note_touch(11, Phase::Moved, 390.0, 690.0, None);
+            let s = ed.touches.snapshot();
+            assert_eq!((s.len(), s[1].phase), (2, "held"), "the button thumb stays held while the stick moves");
+            ed.touches.end_frame();
+        }
+        ed.note_touch(11, Phase::Ended, 390.0, 690.0, None);
+        ed.touches.end_frame();
+        let s = ed.touches.snapshot();
+        assert_eq!((s.len(), s[0].id, s[0].phase), (1, 12, "held"), "the stick lifting leaves the button held");
     }
 
     #[test]

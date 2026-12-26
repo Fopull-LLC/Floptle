@@ -322,6 +322,10 @@ this page; `app.*` is the rest.
 | `app.renderSharpness()` / `app.setRenderSharpness(s)` | how hard the upscale from a render scale below 1 sharpens, 0–1 (default 0.4; 0 is a plain stretch) |
 | `app.retroIntegerScale()` / `app.setRetroIntegerScale(on)` | upscale by a whole number and letterbox, instead of stretching |
 | `app.fullscreen()` / `app.setFullscreen(on)` | cover the screen (borderless, no mode switch), or go back to a window |
+| `app.toggleFullscreen()` | the other of the two, returning it: what a "Full screen" button calls |
+| `app.canFullscreen()` | whether full screen is there to have: always in a build's own window; in a browser only where the page may cover the screen (not an iPhone's Safari, nor a frame the host did not allow it in) |
+| `app.setOrientation(way)` | `"landscape"`, `"portrait"` or `"any"`: the way up a phone is turned while a web build covers the screen |
+| `app.setFullscreenButton(where)` | where a web build's page puts its own full-screen button, or `"hidden"` |
 
 ### Render scale is the setting that rescues a slow GPU
 

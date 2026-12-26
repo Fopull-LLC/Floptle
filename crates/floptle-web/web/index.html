@@ -38,11 +38,28 @@
   /* The box a phone's keyboard types into (see floptleTextInput): on the
      page, so it can have the focus, and nowhere anyone sees it. 16px, or an
      iPhone zooms the page in when it takes the focus. */
+  /* Full screen, for a page the browser lets cover the screen: a phone's
+     address bar and a host page's own bars take a good part of a screen held
+     sideways. Small and in a corner with a mouse; a thumb's size on a touch
+     screen, where it is the only way there is. Gone while the page covers
+     the screen: the browser's own Esc or swipe brings it back. */
+  #fs { display: none; position: fixed; top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); z-index: 5; width: 32px; height: 32px; padding: 0; border: 1px solid rgba(216,216,224,.35); border-radius: 6px; background: rgba(0,0,0,.35); color: #d8d8e0; opacity: .55; cursor: pointer; touch-action: manipulation; }
+  #fs:hover { opacity: 1; }
+  #fs svg { display: block; width: 60%; height: 60%; margin: auto; }
+  #fs.shown { display: block; }
+  @media (pointer: coarse) { #fs { width: 44px; height: 44px; opacity: .8; } }
+  /* Moved by the game (app.setFullscreenButton) off a corner of its own. */
+  #fs.at-topLeft { right: auto; left: max(8px, env(safe-area-inset-left)); }
+  #fs.at-top { right: auto; left: 50%; transform: translateX(-50%); }
+  #fs.at-bottomRight, #fs.at-bottomLeft, #fs.at-bottom { top: auto; bottom: max(8px, env(safe-area-inset-bottom)); }
+  #fs.at-bottomLeft { right: auto; left: max(8px, env(safe-area-inset-left)); }
+  #fs.at-bottom { right: auto; left: 50%; transform: translateX(-50%); }
   #keys { position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; padding: 0; border: 0; margin: 0; opacity: 0; font-size: 16px; color: transparent; background: transparent; caret-color: transparent; -webkit-user-select: text; user-select: text; pointer-events: none; }
 </style>
 </head>
 <body>
 <canvas id="game" tabindex="0"></canvas>
+<button id="fs" type="button" aria-label="Full screen" title="Full screen"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button>
 <input id="keys" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="done" aria-hidden="true" tabindex="-1">
 <div id="panel">
   <div id="title">{{TITLE}}</div>
@@ -182,30 +199,78 @@
       if (!failed) { panel.hidden = true; panel.classList.remove('leaving'); busy(false); }
     }, 300);
     $('game').focus();
+    showFsButton();
   };
-  // Fullscreen for the game, from `app.setFullscreen`. A browser grants it
-  // only inside a tap or a click, and the game asks from its own frame: on a
-  // phone that is usually too late, so a refused request is made again inside
-  // the player's next tap. iPhone Safari has no fullscreen for a page at all,
-  // and then this does nothing. The canvas, as the window's own request
-  // would, so `app.fullscreen()` keeps answering truthfully.
-  window.floptleFullscreen = on => {
-    const el = $('game');
-    if (!on) {
-      const exit = document.exitFullscreen || document.webkitExitFullscreen;
-      if ((document.fullscreenElement || document.webkitFullscreenElement) && exit) {
-        Promise.resolve(exit.call(document)).catch(() => {});
-      }
-      return;
+  // **Full screen.** The whole page, not the canvas: the box a phone's
+  // keyboard types into and the panel that names a problem stay on screen
+  // with it (the engine counts any element covering the screen as full
+  // screen). A browser grants it only inside a tap or a click, and refuses
+  // otherwise, so every request is caught: the page's own button asks inside
+  // its click, and a game that asks from its frame (`app.setFullscreen`, on a
+  // phone often between the finger landing and lifting, before the browser
+  // counts the tap) is asked for again inside the player's next lift or
+  // click. An iPhone's Safari has no full screen for a page, and a frame the
+  // host did not allow it in says so in `fullscreenEnabled`: then there is no
+  // button and a request does nothing.
+  const root = document.documentElement;
+  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  const fsEnabled = () => !!(document.fullscreenEnabled || document.webkitFullscreenEnabled)
+    && !!(root.requestFullscreen || root.webkitRequestFullscreen);
+  // The way up the game wants a phone held while the page covers the screen
+  // (`app.setOrientation`). A browser turns the screen only in full screen,
+  // and refuses on a desktop or a tablet that cannot: caught, it is a wish.
+  let orientation = '';
+  const turn = () => {
+    const o = screen.orientation;
+    if (!o || !fsElement()) return;
+    if (orientation === 'landscape' || orientation === 'portrait') {
+      if (o.lock) Promise.resolve().then(() => o.lock(orientation)).catch(() => {});
+    } else if (orientation === 'any' && o.unlock) {
+      try { o.unlock(); } catch (e) { /* nothing locked */ }
     }
-    const req = el.requestFullscreen || el.webkitRequestFullscreen;
-    if (!req) return;
-    Promise.resolve(req.call(el, { navigationUI: 'hide' })).catch(() => {
-      window.addEventListener('pointerup', () => {
-        Promise.resolve(req.call(el, { navigationUI: 'hide' })).catch(() => {});
-      }, { once: true, capture: true });
-    });
   };
+  window.floptleOrientation = which => { orientation = String(which || ''); turn(); };
+  const enterFs = () => {
+    if (fsElement() || !fsEnabled()) return Promise.resolve(!!fsElement());
+    try {
+      const r = root.requestFullscreen ? root.requestFullscreen({ navigationUI: 'hide' }) : root.webkitRequestFullscreen();
+      // The prefixed form returns nothing: whether it worked is seen in a moment.
+      return Promise.resolve(r).then(() => new Promise(ok => setTimeout(() => ok(!!fsElement()), r ? 0 : 150)), () => false);
+    } catch (e) {
+      return Promise.resolve(false);
+    }
+  };
+  const exitFs = () => {
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (fsElement() && exit) { try { Promise.resolve(exit.call(document)).catch(() => {}); } catch (e) { /* already out */ } }
+  };
+  // A request the browser refused, made again inside the next gesture it
+  // counts: the lift of a finger or a click. Armed once; a later "windowed"
+  // disarms it.
+  let fsWanted = false;
+  const onGesture = () => { if (fsWanted) { fsWanted = false; enterFs(); } };
+  for (const type of ['pointerup', 'touchend', 'click', 'keydown']) addEventListener(type, onGesture, { capture: true });
+  window.floptleFullscreen = on => {
+    if (!on) { fsWanted = false; exitFs(); return; }
+    if (!fsEnabled()) return;
+    enterFs().then(done => { if (!done && !fsElement()) fsWanted = true; });
+  };
+  window.floptleFullscreenState = () => ({ enabled: fsEnabled(), active: !!fsElement(), wanted: fsWanted });
+  const fsButton = $('fs');
+  let fsButtonAt = 'topRight';
+  const showFsButton = () => fsButton.classList.toggle('shown', shown && fsButtonAt !== 'hidden' && fsEnabled() && !fsElement());
+  window.floptleFullscreenButton = at => {
+    fsButton.classList.remove('at-' + fsButtonAt);
+    fsButtonAt = String(at || 'topRight');
+    fsButton.classList.add('at-' + fsButtonAt);
+    showFsButton();
+  };
+  fsButton.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); enterFs(); $('game').focus({ preventScroll: true }); });
+  // The button's own finger is the page's, not the game's.
+  for (const type of ['pointerdown', 'pointerup', 'touchstart', 'touchend']) fsButton.addEventListener(type, e => e.stopPropagation());
+  for (const type of ['fullscreenchange', 'webkitfullscreenchange']) {
+    document.addEventListener(type, () => { showFsButton(); turn(); });
+  }
   // **Typing on a phone.** A phone shows its keyboard only for a text box
   // with the focus, and the game is a canvas. So while the game wants text (a
   // UI field is focused, or it called input.startTextInput) the engine calls

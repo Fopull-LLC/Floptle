@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 259
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 263
 - [node — transform & body fields](#node--transform--body-fields) — 49
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -156,6 +156,10 @@ app.anisotropy() → 1, 2, 4, 8 or 16: the texture filtering app.setAnisotropy s
 
 app.antialias() → how the 3D scene smooths its edges: "Fxaa" or "Off", the names project.ron uses. The project's setting until a script sets it.
 
+### `app.canFullscreen`
+
+app.canFullscreen() → whether the game can cover the screen at all. A build's own window always can. A browser page can only where the browser gives a page full screen and the host page allows it: an iPhone's Safari has none, and a frame without allow="fullscreen" says so. Show a "Full screen" entry only when this is true.
+
 ### `app.copyText`
 
 app.copyText(text) → true — put text on the system clipboard, for a screen whose point is "send us this": a performance report, a bug report's details, a share code. Applied after the scripts' pass, the way the other app.set* calls are. In the editor it goes through the editor's clipboard; a browser build does not copy yet (the Console says so).
@@ -275,6 +279,10 @@ app.setFrameCap(72) — draw no more than this many frames a second, on a steady
 
 app.setFullscreen(true) — cover the screen (borderless, on the monitor the window is on; no mode switch), or false to go back to a window. In an EXPORTED BUILD it applies this frame. In the EDITOR the window is the editor's, so it is left alone and the Console says so once — the same honesty app.quit() has about where it is running. For this session only; persist it with save.*.
 
+### `app.setFullscreenButton`
+
+app.setFullscreenButton(where) — where a web build's page puts its own full-screen button: "topRight" (the default), "topLeft", "top", "bottomRight", "bottomLeft", "bottom", or "hidden" for a game that offers full screen in its own menu. The page shows it only where the browser can cover the screen, and not while it does. Nothing outside a browser.
+
 ### `app.setLeanShaders`
 
 app.setLeanShaders(on) — whether the renderer may use its lean shader builds: the sprite shader (fs_unlit) for buckets of unlit sprites, and .flsl materials with the fog compiled out, in frames with no fog and no atmosphere. On by default and chosen automatically; false draws everything through the full shaders, to compare the two (frame times, perf.gpu()) or to rule the lean ones out while chasing a rendering bug. The picture is the same either way. perf.counts().leanDraws, fullDraws and fullBecause show the split, with fullBecause.forced counting the draws this moved. For this session; the project's `lean_shaders` is the default.
@@ -282,6 +290,10 @@ app.setLeanShaders(on) — whether the renderer may use its lean shader builds: 
 ### `app.setLight2dQuality`
 
 app.setLight2dQuality("High" | "Medium" | "Low") — a settings screen's lighting quality for a flat scene's 2D lights. Every light, every shadow and every sprite's colour stay. The flat surfaces are drawn into the lighting's G-buffer in up to three peeled layers so that what an anti-aliased edge or a see-through sprite lets through is lit too: High draws all three, Medium and Low two (the third only shows where two soft edges overlap). Low also spaces the shadow march's samples twice as far apart as the Lighting node's 2D shadow quality asks, and gives up some sharpness at shadow edges. (Before 0.122.0-rc8 Low drew one layer, and the share of each soft edge it left unlit showed as a line round lit sprites and along the seams where stitched pictures overlap.) perf.gpu() names the two halves of the pass, "2D lighting: G-buffer" and "2D lighting: shade". For this session, as the other video settings are; persist it with save.*. Refuses: any other name.
+
+### `app.setOrientation`
+
+app.setOrientation("landscape" | "portrait" | "any") — the way up the game wants a phone held. A browser can turn the screen only while the page covers it, so the page keeps the wish and applies it each time it goes full screen (where the browser refuses — a desktop, an iPhone — nothing happens). A build's own window ignores it.
 
 ### `app.setRenderScale`
 
@@ -338,6 +350,10 @@ app.textureStreaming() → { on=, active=, radius=, unloadSeconds=, wanted=, pen
 ### `app.title`
 
 app.title() — the game's title, for a menu to put at the top of itself. The export manifest's title in a build, the project's otherwise, and the project folder's name when neither is set — the same chain the window title uses, so a menu and the title bar never disagree.
+
+### `app.toggleFullscreen`
+
+app.toggleFullscreen() → covers the screen if it is windowed and goes back to a window if not, returning the new state — the one call a menu's or a touch control's "Full screen" button needs. In a browser the page asks inside the player's tap: when the browser wants a gesture first, it happens on the player's next lift or click.
 
 ### `app.version`
 

@@ -99,6 +99,9 @@ impl Antialias {
     }
 }
 
+/// Where `app.setFullscreenButton` can put a web page's full-screen button.
+pub const FULLSCREEN_BUTTON_PLACES: [&str; 7] = ["topRight", "topLeft", "top", "bottomRight", "bottomLeft", "bottom", "hidden"];
+
 /// The debug views `app.setDebugView` knows, in the renderer's order: what the
 /// surfaces are drawn as instead of how they are lit.
 pub const DEBUG_VIEWS: [&str; 3] = ["off", "normals", "faces"];
@@ -144,6 +147,11 @@ pub struct AppInfo {
     /// Whether the game's window currently covers the screen. Always `false`
     /// where there is no window (`floptle run`).
     pub fullscreen: bool,
+    /// Whether this game can be made to cover the screen at all: a build's own
+    /// window can; a browser can only where the page may go full screen (not
+    /// an iPhone's Safari, which has no full screen for a page, nor a frame
+    /// the host page did not allow it in).
+    pub fullscreen_available: bool,
     /// The most frames a second the game draws, 0 for no cap.
     pub frame_cap: f32,
     /// The display's refresh rate in Hz, `None` where there is no display or it
@@ -243,6 +251,12 @@ pub struct AppRequests {
     /// Cover the screen (borderless, on the monitor the window is on), or
     /// go back to a window.
     pub fullscreen: Option<bool>,
+    /// The way up the game wants a phone held while it covers the screen
+    /// (`app.setOrientation`): "landscape", "portrait" or "any".
+    pub orientation: Option<&'static str>,
+    /// Where a web page puts its full-screen button (`app.setFullscreenButton`):
+    /// one of [`FULLSCREEN_BUTTON_PLACES`], or "hidden" for a game with its own.
+    pub fullscreen_button: Option<&'static str>,
     /// A frame cap in frames a second; 0 removes it.
     pub frame_cap: Option<f32>,
     /// Turn dynamic resolution on with these settings, or off (`Some(None)`).
@@ -368,6 +382,8 @@ impl AppRequests {
             && self.debug_view.is_none()
             && self.antialias.is_none()
             && self.fullscreen.is_none()
+            && self.orientation.is_none()
+            && self.fullscreen_button.is_none()
             && self.frame_cap.is_none()
             && self.dynamic_resolution.is_none()
             && self.display_mode.is_none()
@@ -1040,6 +1056,63 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
             })?,
         )?;
     }
+    {
+        let r = req.clone();
+        let i = info.clone();
+        t.set(
+            "toggleFullscreen",
+            lua.create_function(move |_, ()| {
+                let on = !i.borrow().fullscreen;
+                r.borrow_mut().fullscreen = Some(on);
+                i.borrow_mut().fullscreen = on;
+                Ok(on)
+            })?,
+        )?;
+    }
+    {
+        let i = info.clone();
+        t.set("canFullscreen", lua.create_function(move |_, ()| Ok(i.borrow().fullscreen_available))?)?;
+    }
+    // A web page's full-screen button: out of the way of the game's own
+    // corner, or gone for a game that offers full screen in its own menu.
+    {
+        let r = req.clone();
+        t.set(
+            "setFullscreenButton",
+            lua.create_function(move |_, at: String| {
+                let Some(place) = FULLSCREEN_BUTTON_PLACES.iter().find(|p| **p == at) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "app.setFullscreenButton: \"{at}\" is not a place; it is one of {}",
+                        FULLSCREEN_BUTTON_PLACES.join(", ")
+                    )));
+                };
+                r.borrow_mut().fullscreen_button = Some(place);
+                Ok(())
+            })?,
+        )?;
+    }
+    // The way up a phone is held. A browser can turn the screen only while
+    // the page covers it, so it is kept and applied each time it does.
+    {
+        let r = req.clone();
+        t.set(
+            "setOrientation",
+            lua.create_function(move |_, which: String| {
+                let o = match which.as_str() {
+                    "landscape" => "landscape",
+                    "portrait" => "portrait",
+                    "any" => "any",
+                    other => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "app.setOrientation: \"{other}\" is not a way up; it is \"landscape\", \"portrait\" or \"any\""
+                        )))
+                    }
+                };
+                r.borrow_mut().orientation = Some(o);
+                Ok(())
+            })?,
+        )?;
+    }
 
     // --- pacing -------------------------------------------------------------
     {
@@ -1423,6 +1496,42 @@ mod tests {
         let back: bool = lua.load("app.setFullscreen(false) return app.fullscreen()").eval().unwrap();
         assert!(!back);
         assert_eq!(req.borrow().fullscreen, Some(false));
+    }
+
+    /// **A menu's "Full screen" entry: shown only where it can work, one call
+    /// to flip it, and the way up a phone is held asked for alongside.**
+    /// `app.canFullscreen()` answers what the driver found (an iPhone's Safari
+    /// has no full screen for a page, so a menu hides the entry there);
+    /// `app.toggleFullscreen()` asks for the other state and returns it; and
+    /// `app.setOrientation` reaches the driver, refusing a word it does not know.
+    #[test]
+    fn toggle_fullscreen_can_fullscreen_and_orientation() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::new(RefCell::new(AppInfo::default()));
+        let req: SharedAppRequests = Rc::new(RefCell::new(AppRequests::default()));
+        install(&lua, &info, &req).unwrap();
+        assert!(!lua.load("return app.canFullscreen()").eval::<bool>().unwrap());
+        info.borrow_mut().fullscreen_available = true;
+        assert!(lua.load("return app.canFullscreen()").eval::<bool>().unwrap());
+        assert!(req.borrow().is_empty(), "asking whether it can is not asking for it");
+
+        assert!(lua.load("return app.toggleFullscreen()").eval::<bool>().unwrap(), "windowed, a toggle covers the screen");
+        assert_eq!(req.borrow().fullscreen, Some(true));
+        assert!(lua.load("return app.fullscreen()").eval::<bool>().unwrap());
+        assert!(!lua.load("return app.toggleFullscreen()").eval::<bool>().unwrap(), "and the next one goes back");
+        assert_eq!(req.borrow().fullscreen, Some(false));
+
+        *req.borrow_mut() = AppRequests::default();
+        lua.load("app.setOrientation('landscape')").exec().unwrap();
+        assert_eq!(req.borrow().orientation, Some("landscape"));
+        assert!(!req.borrow().is_empty(), "an orientation request must not read as an empty frame");
+        let err = lua.load("app.setOrientation('sideways')").exec().unwrap_err().to_string();
+        assert!(err.contains("\"landscape\", \"portrait\" or \"any\""), "{err}");
+
+        lua.load("app.setFullscreenButton('bottom')").exec().unwrap();
+        assert_eq!(req.borrow().fullscreen_button, Some("bottom"));
+        let err = lua.load("app.setFullscreenButton('middle')").exec().unwrap_err().to_string();
+        assert!(err.contains("topRight") && err.contains("hidden"), "{err}");
     }
 
     /// **A Display page can list the screens and their modes, and pick one.**

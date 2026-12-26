@@ -279,7 +279,19 @@ In a browser build the page keeps the browser's own gestures off the game: a
 drag does not scroll the page or pull it to refresh, and two fingers do not
 zoom it. `app.setFullscreen(true)` works from a phone too: when the browser
 wants a tap first, the game goes fullscreen on the player's next one. iPhone
-Safari has no fullscreen for a web page, and there it does nothing.
+Safari has no fullscreen for a web page, and there it does nothing —
+`app.canFullscreen()` says so, so a menu can leave its "Full screen" entry out.
+The page also has a full-screen button of its own, top right, shown only where
+the browser can cover the screen; `app.setFullscreenButton("hidden")` takes it
+away for a game with its own entry (or moves it: `"bottom"`, `"topLeft"`, …).
+In full screen, `app.setOrientation("landscape")` turns a phone sideways where
+the browser allows it.
+
+Touch positions, like the mouse's, are in the surface's pixels — the space of
+`camera.screenSize()` and the UI — whatever the browser's pixel ratio: the page
+measures them against the canvas's real size, so a browser that sizes the
+canvas in CSS pixels (or rounds a fractional ratio) still puts a finger on the
+button under it.
 
 ### Gamepads a script can actually see
 
