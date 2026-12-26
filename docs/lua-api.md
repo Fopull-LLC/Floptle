@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 257
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 259
 - [node — transform & body fields](#node--transform--body-fields) — 49
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -641,6 +641,14 @@ Turning a script down when nobody needs it: script.sleep stops the engine callin
 ### `script.asleep`
 
 script.asleep(node, kind) → true while that script is asleep (script.sleep).
+
+### `script.errorCount`
+
+script.errorCount() → how many script failures have been noted so far (every occurrence, not every entry of script.errors()). Cheap: compare it with the last number seen before asking for the list.
+
+### `script.errors`
+
+script.errors() → what went wrong in the scripts so far, newest first: a list of { script, message, count, kind, stopped, first, last }. kind is "error" (a hook raised), "budget" (a pass ran past the time budget) or "memory" (the Lua heap reached its limit); stopped is true once the engine no longer calls that script (a load failure, or a budget overrun three frames in a row). One entry per script and message, with a count, at most 32 kept. For a shipped game's own debug surface, where there is no Console: an admin panel, a notice in a corner. Poll script.errorCount() to see whether anything is new.
 
 ### `script.generation`
 

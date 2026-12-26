@@ -25,6 +25,7 @@ mod physics;
 mod preprocess;
 mod refs;
 mod ticks;
+mod survives;
 mod ui;
 mod vm;
 

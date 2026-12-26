@@ -3818,6 +3818,12 @@ impl ScriptHost {
         ) {
             floptle_say::say_err!("[lua] failed to install the script API: {e}");
         }
+        // `script.errors()`: what went wrong in the scripts, for the game's
+        // own console in a build that has no editor beside it.
+        let error_digest: crate::errors_api::SharedErrorDigest = Rc::default();
+        if let Err(e) = crate::errors_api::install(&lua, error_digest.clone()) {
+            floptle_say::say_err!("[lua] failed to install script.errors: {e}");
+        }
         // `stream.*`: the region streaming's requests and what it published.
         let stream: crate::SharedStream = Rc::default();
         if let Err(e) = crate::stream_api::install(&lua, stream.clone(), shared.scene.clone()) {
@@ -4076,6 +4082,7 @@ impl ScriptHost {
             kind_direct: Default::default(),
             last_scripts_dir: None,
             script_clock,
+            error_digest,
             space_info,
             nav_mesh,
             nav_agents,
@@ -7592,6 +7599,8 @@ impl ScriptHost {
     /// Record a script error: into `errors` (the Scripting tab) and the Console feed
     /// (tagged with the script's name + parsed line for jump-to-source).
     fn record_error(&mut self, name: &str, msg: String) {
+        let stopped = self.stopped.contains(name);
+        self.error_digest.borrow_mut().note(name, &msg, stopped, self.script_clock.get());
         self.logs.borrow_mut().push(ScriptLog {
             level: LogLevel::Error,
             msg: msg.clone(),
@@ -10400,8 +10409,9 @@ impl ScriptHost {
         let eid = e.index();
         // No id: never built, so no instance to tick.
         let Some(key) = self.kind_id(name).map(|k| (eid, k)) else { return false };
-        // A script that ran past its budget waits for an edit — see `fail`.
-        if self.stopped.contains(name) {
+        // A script that ran past its budget waits for an edit, and one that
+        // overran this frame sits out the rest of it — see `fail`.
+        if self.stopped.contains(name) || self.sat_out(name) {
             return false;
         }
         let (first, env, mut node_slot, rebuild, writes_params, fp) = {
@@ -10987,6 +10997,7 @@ impl ScriptHost {
         if let Some(src) = self.sources.get_mut(name) {
             src.error = Some(msg.clone());
         }
+        self.error_digest.borrow_mut().note(name, &msg, true, self.script_clock.get());
         self.broken.borrow_mut().insert(name.to_string());
         self.errors.push(msg.clone());
         if self.load_failure_reported.insert((name.to_string(), generation)) {
@@ -11001,6 +11012,12 @@ impl ScriptHost {
     /// A script failed while running — a hook raised. The script itself loaded,
     /// so this is not [`fail_load`](Self::fail_load): nothing here touches
     /// `broken`, and the Console wants every occurrence.
+    /// Whether `name` overran its budget this frame: its other instances are
+    /// not called again until the next one — see `fail`.
+    fn sat_out(&self, name: &str) -> bool {
+        !self.budget_strikes.is_empty() && self.budget_strikes.get(name).is_some_and(|s| s.1)
+    }
+
     fn fail(&mut self, name: &str, msg: String) {
         // Past the memory limit: what the script was holding is unreachable
         // now that its call has unwound, so collect it here, outside Lua, or
@@ -11019,26 +11036,45 @@ impl ScriptHost {
         let mut msg = self.explain_runtime(name, msg);
         // Past the budget: the pass is abandoned and the script runs again
         // next frame, so one slow pass does not end it for the session. Past
-        // it `STRIKES` passes in a row, it is not called again until its file
+        // it `STRIKES` frames in a row, it is not called again until its file
         // changes: calling it on would freeze every frame for the whole
         // budget, which is the freeze the budget exists to end — and `broken`
         // so a handle reading it says why it is silent.
+        //
+        // **One strike a frame, per file.** Every instance of a file shares
+        // its name, so counting each instance's overrun counted one frame's
+        // crowd as frames in a row: a pass that a stall ran out (a phone that
+        // suspends the page, a debugger) for one enemy could stop every enemy
+        // for the session. A file that overran sits out the rest of its frame
+        // instead (`sat_out`) — every other instance of a loop without an exit
+        // would overrun too, a budget each — and the next frame tries again.
+        let mut stopped_now = false;
         if crate::budget::Budget::is_timeout(&msg) {
             let strikes = crate::budget::STRIKES;
             let s = self.budget_strikes.entry(name.to_string()).or_insert((0, false));
-            s.0 += 1;
-            s.1 = true;
+            if !s.1 {
+                s.0 += 1;
+                s.1 = true;
+            }
             if s.0 >= strikes {
-                msg.push_str(&format!(" It overran {strikes} passes in a row and is stopped until it is edited."));
+                msg.push_str(&format!(" It overran {strikes} frames in a row and is stopped until it is edited."));
                 self.stopped.insert(name.to_string());
                 self.broken.borrow_mut().insert(name.to_string());
+                stopped_now = true;
             } else {
                 msg.push_str(&format!(
-                    " This pass was abandoned and the script runs again next frame; {strikes} in a row stop it."
+                    " This pass was abandoned and the script runs again next frame; {strikes} frames in a row stop it."
                 ));
             }
         }
-        if let Some(src) = self.sources.get_mut(name) {
+        // Only a stopped script is kept from being built again (the cache on
+        // the source is what `ensure_instance` refuses to build past). A hook
+        // that raised is one instance's failure, not the file's: caching it
+        // there left every node given the script afterwards — an enemy whose
+        // room streamed in, a spawned one — without its `start` or anything
+        // after it for the rest of the session, while the instances already
+        // built ran on.
+        if stopped_now && let Some(src) = self.sources.get_mut(name) {
             src.error = Some(msg.clone());
         }
         self.record_error(name, msg);

@@ -488,6 +488,7 @@ mod tests {
     fn no_option_table_escapes_the_registry() {
         // Closures that take a table which is not a bag of options, with why.
         const NOT_OPTIONS: &[(&str, &str)] = &[
+            ("errors_api.rs", "script.errors() takes no arguments; the only table is the `script` global it adds to"),
             ("math_api.rs", "list helpers (map/filter/sort) take DATA, not options"),
             ("http_api.rs", "the reply table is built by the engine and read by the game"),
             ("texture_api.rs", "reads http replies; textureFromUrl's opts go through http_api::read_opts, which checks them"),

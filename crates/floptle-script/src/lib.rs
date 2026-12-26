@@ -406,6 +406,7 @@ mod save_api;
 mod scatter_api;
 mod sched_api;
 mod sleep_api;
+mod errors_api;
 pub mod stream_api;
 pub use stream_api::{SharedStream, StreamConfig, StreamLink};
 mod shape_api;
@@ -1136,6 +1137,8 @@ pub struct ScriptHost {
     last_scripts_dir: Option<std::path::PathBuf>,
     /// The frame pass's `time`, for `script.sleep{seconds=}`.
     script_clock: Rc<std::cell::Cell<f64>>,
+    /// Every script failure so far, grouped, for `script.errors()`.
+    error_digest: errors_api::SharedErrorDigest,
     /// This tick's celestial snapshot (`space.*` reads it; the editor feeds it).
     space_info: Rc<RefCell<space_api::SpaceInfo>>,
     /// The scene's baked navmesh, if it has one — what `nav.*` answers from.
@@ -1352,7 +1355,7 @@ pub struct ScriptHost {
     cloud: cloud_api::CloudState,
     /// How long one pass into Lua may run — see [`budget`].
     budget: Rc<budget::Budget>,
-    /// Scripts that ran past the budget [`budget::STRIKES`] passes in a row.
+    /// Scripts that ran past the budget in [`budget::STRIKES`] frames in a row.
     /// Not called again until their file changes: a loop without an exit
     /// would otherwise freeze every frame for the whole budget, forever.
     stopped: std::collections::HashSet<String>,

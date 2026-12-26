@@ -7,7 +7,7 @@
 //! pass — every hook, timer and callback in that pass shares it — and the
 //! interrupt raises a Lua error once the clock is past it. The error names the
 //! budget and the pass is abandoned; the script runs again next frame. Only a
-//! script that overruns [`STRIKES`] passes in a row joins
+//! script that overruns in [`STRIKES`] frames in a row joins
 //! [`ScriptHost`](crate::ScriptHost)'s stopped set, and is not called again
 //! until its file is edited.
 //!
@@ -23,8 +23,13 @@
 //! is no edit to bring a stopped script back, so stopping on the first
 //! overrun lost it for the session: a builder holding 500 parts overran once
 //! and its game was gone. A pass that overran once and then returns quickly
-//! keeps running; a loop without an exit trips every pass and is stopped
+//! keeps running; a loop without an exit trips every frame and is stopped
 //! after [`STRIKES`], at the cost of that many budgets of frozen frames.
+//! The count is per file, and a file counts one strike a frame however many
+//! of its instances overran: after the first overrun the rest of its
+//! instances sit that frame out (`ScriptHost::fail`), so a crowd sharing a
+//! file is not stopped by one frame's stall, and a crowd sharing a loop
+//! freezes a frame for one budget, not one each.
 //!
 //! The clock is read every [`CHECK_EVERY`] interrupts, not every one: a tight
 //! loop interrupts tens of millions of times a second, and `Instant::now()`
@@ -48,6 +53,18 @@
 //! anyway: the interrupt only runs while Lua runs, so a binding that never
 //! returns never reaches it.
 //!
+//! **Where the wall is the clock, a gap the script could not have made is
+//! not its time.** The interrupt reads the clock every [`CHECK_EVERY`] calls,
+//! and a script running Lua reaches the next read within microseconds, a
+//! slow binding within milliseconds. A gap of a quarter of the budget or more
+//! between two reads of one pass is the page stalling under it: a phone that
+//! suspends the browser on an app switch or a locked screen, a long pause of
+//! the browser's own. The deadline moves on by the gap rather than strike
+//! whichever script the page stopped in. A loop without an exit still reads
+//! the clock continuously and runs out its budget as before; only a single
+//! binding call longer than the gap goes uncounted, and the interrupt could
+//! not have stopped that one anyway.
+//!
 //! **The collector's work inside a pass is timed here too.** Luau collects
 //! in small steps it takes on its own whenever a script allocates past its
 //! debt, and it calls the same interrupt, with a non-negative state, at the
@@ -70,11 +87,14 @@ pub const DEFAULT_BUDGET: Duration = Duration::from_secs(2);
 /// A dedicated server's: a tick that takes half a second is already a server
 /// nobody can play on.
 pub const SERVER_BUDGET: Duration = Duration::from_millis(500);
-/// Passes in a row a script may overrun before it is stopped for good. A
-/// pass that finishes in time starts the count again.
+/// Frames in a row a script may overrun in before it is stopped for good. A
+/// frame without an overrun starts the count again.
 pub const STRIKES: u32 = 3;
 /// Interrupts between clock reads.
 const CHECK_EVERY: u32 = 1024;
+/// Where the wall is the clock: a gap between two reads of one pass of at
+/// least this share of the budget is a stall, not the script's time.
+const STALL_SHARE: u32 = 4;
 /// The marker every budget error carries, so the host can tell one from an
 /// ordinary runtime error without parsing the sentence around it.
 const MARKER: &str = "ran for more than";
@@ -87,6 +107,12 @@ pub struct Budget {
     /// time then where the platform can say.
     deadline: Cell<Option<(Instant, Option<Duration>)>>,
     ticks: Cell<u32>,
+    /// The wall at the last clock read of this pass, for telling a stall
+    /// from the script's own time where the wall is the clock.
+    last_read: Cell<Option<Instant>>,
+    /// Time by the wall even where CPU time can be read: the browser's
+    /// clock, for the tests on a machine that has the other.
+    wall_only: Cell<bool>,
     /// The clock is to start again at the next check: a new script has the
     /// pass, or the last one overran. Read at the next clock read rather than
     /// taken now, so handing over costs a flag, not two clock reads.
@@ -113,6 +139,8 @@ impl Budget {
             limit: Cell::new(DEFAULT_BUDGET),
             deadline: Cell::new(None),
             ticks: Cell::new(0),
+            last_read: Cell::new(None),
+            wall_only: Cell::new(false),
             fresh: Cell::new(false),
             entries: Cell::new(0),
             gc_at_arm: Cell::new(Duration::ZERO),
@@ -137,7 +165,9 @@ impl Budget {
         let prev = self.deadline.get();
         if prev.is_none() {
             self.fresh.set(false);
-            self.deadline.set(Some((Instant::now(), thread_cpu())));
+            let now = Instant::now();
+            self.deadline.set(Some((now, self.cpu())));
+            self.last_read.set(Some(now));
             self.entries.set(self.entries.get().wrapping_add(1));
             self.gc_at_arm.set(gc_spent());
         }
@@ -154,6 +184,17 @@ impl Budget {
     /// the last sample (stamps, the scene mirror, timers' bookkeeping) is
     /// nobody's line, and it was charged to the first line the next script
     /// ran, the first line of a `fixedUpdate` most visibly.
+    /// This thread's CPU time, or `None` where the wall is the clock.
+    fn cpu(&self) -> Option<Duration> {
+        if self.wall_only.get() { None } else { thread_cpu() }
+    }
+
+    /// Time by the wall alone, as the browser does.
+    #[cfg(test)]
+    fn time_by_the_wall(&self) {
+        self.wall_only.set(true);
+    }
+
     pub fn restart(&self) {
         self.fresh.set(true);
         self.entries.set(self.entries.get().wrapping_add(1));
@@ -174,11 +215,29 @@ impl Budget {
         self.ticks.set(t);
         if t.is_multiple_of(CHECK_EVERY) {
             if self.fresh.replace(false) && self.deadline.get().is_some() {
-                self.deadline.set(Some((Instant::now(), thread_cpu())));
-            } else if let Some((wall0, cpu0)) = self.deadline.get() {
+                let now = Instant::now();
+                self.deadline.set(Some((now, self.cpu())));
+                self.last_read.set(Some(now));
+            } else if let Some((mut wall0, cpu0)) = self.deadline.get() {
                 let limit = self.limit.get();
-                let wall = wall0.elapsed();
-                let cpu = cpu0.zip(thread_cpu()).map(|(a, b)| b.saturating_sub(a));
+                let now = Instant::now();
+                let cpu_now = if cpu0.is_some() { self.cpu() } else { None };
+                if cpu_now.is_none() {
+                    // The wall is the clock: a stall under the pass moves
+                    // the deadline on — see the module doc.
+                    if let Some(prev) = self.last_read.get() {
+                        let gap = now.saturating_duration_since(prev);
+                        if gap >= limit / STALL_SHARE
+                            && let Some(moved) = wall0.checked_add(gap)
+                        {
+                            wall0 = moved.min(now);
+                            self.deadline.set(Some((wall0, cpu0)));
+                        }
+                    }
+                }
+                self.last_read.set(Some(now));
+                let wall = now.saturating_duration_since(wall0);
+                let cpu = cpu0.zip(cpu_now).map(|(a, b)| b.saturating_sub(a));
                 let over = match cpu {
                     Some(cpu) => cpu > limit,
                     None => wall > limit,
@@ -403,6 +462,39 @@ mod tests {
         assert!(Budget::is_timeout(&e), "{e}");
         assert!(e.contains("0 ms") && e.contains("without an exit"), "{e}");
         assert!(!Budget::is_timeout("attempt to index nil"));
+    }
+
+    /// **Where the wall is the clock, a page that stalls mid-pass does not
+    /// run out the script's budget.** A phone suspends the browser on an app
+    /// switch or a locked screen, in the middle of whatever was running; the
+    /// wall ran on and the script it stopped in was struck, then (one strike
+    /// a pass) every instance of its file. A loop without an exit still runs
+    /// its budget out by the same clock.
+    #[test]
+    fn where_the_wall_is_the_clock_a_stall_mid_pass_is_not_the_scripts_time() {
+        let lua = mlua::Lua::new();
+        let b = Budget::new();
+        b.time_by_the_wall();
+        b.set_limit(Duration::from_millis(80));
+        let _armed = b.arm();
+        let spin = |ms: u64| {
+            let t = Instant::now();
+            let mut err = None;
+            while t.elapsed() < Duration::from_millis(ms) {
+                if let Err(e) = b.check(&lua) {
+                    err = Some(e.to_string());
+                    break;
+                }
+            }
+            err
+        };
+        assert_eq!(spin(20), None, "20 ms of an 80 ms budget ran it out");
+        // The page suspended, in the middle of the pass.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(spin(20), None, "a 300 ms stall ran out the script's budget");
+        // A loop without an exit is still caught by the wall.
+        let e = spin(500).expect("a loop without an exit was never stopped by the wall");
+        assert!(Budget::is_timeout(&e) && e.contains("of wall time"), "{e}");
     }
 
     /// A pass armed long ago in wall time, with almost no CPU spent since, is
