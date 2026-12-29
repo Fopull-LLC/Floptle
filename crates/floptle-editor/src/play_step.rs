@@ -681,6 +681,7 @@ impl Editor {
         let dir = self.project_root.join("scripts");
         // Feed the physics body state to scripts so they can read node.grounded and
         // read/write node.vx/vy/vz (a script sets velocity, physics then integrates).
+        self.adopt_bodies_switched_on();
         if self.sim.is_some() {
             let states = self.script_body_states();
             self.script_host.set_bodies(states);
@@ -1287,6 +1288,7 @@ impl Editor {
                 } else {
                     self.resolve_tick_actions(self.game_tick.step, game_focused);
                 }
+                self.adopt_bodies_switched_on();
                 if self.sim.is_some() {
                     // Fresh body state for this tick (post previous tick's physics).
                     let states = self.script_body_states();

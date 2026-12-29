@@ -219,3 +219,40 @@ fn doubling_the_world_keeps_the_frame_flat() {
     assert_eq!(a.colliders_live, b.colliders_live, "static colliders in the sim");
     assert_eq!(b.colliders_parked, a.colliders_parked + 40, "the extra rooms' colliders are parked, not live");
 }
+
+/// **A body is there from its node's first tick, in a room switched on
+/// between two ticks.** The frame's look switches rooms on; the physics heard
+/// of it only at the next tick's step, after that tick's scripts had run, so
+/// a walker met for the first time ran a `fixedUpdate` with no body:
+/// `node.vel` nil. At an uneven 144 frames a second most frames run no tick,
+/// and a game's enemies raised one after another (Fate of Scyrulia).
+#[test]
+fn a_body_is_there_from_the_first_tick_of_a_room_switched_on_between_ticks() {
+    let mut w = world("firsttick", 8);
+    floptle_vfs::write(
+        w.dir.join("scripts/walker.lua"),
+        "ticks = 0\nfunction fixedUpdate(node, dt)\n  ticks = ticks + 1\n  if node.vel == nil then error('a tick with no body') end\nend\n",
+    )
+    .unwrap();
+    // Frames of 7 ms give or take 3, the way a 144 Hz display runs them.
+    let mut seed = 7u32;
+    let mut x = 0.0f64;
+    let mut frames = 0;
+    while x < 7.0 * PITCH {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let dt = (7.0 + ((seed >> 8) % 7) as f32 - 3.0) / 1000.0;
+        x += 30.0 * f64::from(dt);
+        let to = DVec3::new(x, -4.4, 0.0);
+        w.ed.world.get_mut::<Transform>(w.player).unwrap().translation = to;
+        if let Some(sim) = w.ed.sim.as_mut() {
+            sim.set_body_position(w.player.index(), to);
+        }
+        w.ed.play_step(dt, true);
+        w.ed.drain_script_logs();
+        let errors = w.ed.script_host.errors();
+        assert!(errors.is_empty(), "frame {frames}, x {x:.1}: {errors:?}");
+        frames += 1;
+    }
+    let met = (1..8).filter(|&i| w.ticks(i).is_some_and(|t| t > 0.0)).count();
+    assert!(met >= 6, "the walk met {met} rooms' walkers: the test proves nothing");
+}

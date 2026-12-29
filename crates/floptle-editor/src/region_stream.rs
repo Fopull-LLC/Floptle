@@ -573,6 +573,25 @@ impl Editor {
         any | std::mem::take(&mut self.region_stream.unsynced)
     }
 
+    /// Give a body to every node switched on for the first time since the
+    /// physics was last told, before scripts read the bodies.
+    ///
+    /// The rest of a switch waits for the tick's own sync, right before the
+    /// step ([`Self::sync_switches_to_physics`]): parking and switching bodies
+    /// off clears the contacts, which the tick's scripts have yet to read.
+    /// A new body clears nothing, and without it a node a region switched on
+    /// between two ticks ran its scripts' first `fixedUpdate` with no body:
+    /// `node.vel` nil, which the docs say a node with a RigidBody never sees.
+    pub(crate) fn adopt_bodies_switched_on(&mut self) {
+        if !(self.region_stream.unsynced || self.script_host.enabled_toggled()) {
+            return;
+        }
+        let Some(sim) = self.sim.as_mut() else { return };
+        let mut sw = self.switch_index.borrow_mut();
+        sw.refresh(&self.world);
+        sim.adopt_switched_on_where(&self.world, |e| sw.is_off(e));
+    }
+
     /// Tell the physics what is switched off now: colliders parked or put
     /// back, bodies switched off or on, and a body for a node switched on for
     /// the first time.

@@ -5790,6 +5790,12 @@ impl ScriptHost {
         self.enabled_toggled.replace(false)
     }
 
+    /// Whether a script switched a node on or off since the physics was last
+    /// told, without clearing it ([`Self::take_enabled_toggled`] does).
+    pub fn enabled_toggled(&self) -> bool {
+        self.enabled_toggled.get()
+    }
+
     pub fn take_nav_rebakes(&self) -> Vec<crate::NavRebakeRequest> {
         std::mem::take(&mut *self.nav_rebakes.borrow_mut())
     }
