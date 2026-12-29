@@ -789,6 +789,11 @@ pub(crate) fn render_frame_pixels(
     // them a material or UI image wearing `rt:<name>` drew white, because the
     // texture was never made.
     ed.update_render_targets(ed.play_t);
+    // A frame to the UI as well: its glyph atlas grows and makes room once a
+    // frame, and `stage ui` shaders read the time.
+    if let Some(uir) = ed.ui_render.as_mut() {
+        uir.set_time(ed.play_t);
+    }
     // The project's look (era artefacts, Glass), which the window's frame sets
     // and this verb has no frame to set it.
     ed.apply_project_look();

@@ -336,6 +336,13 @@ impl Editor {
         self.ui_frame_dt = dt.min(0.25);
         self.fog_time = elapsed;
         self.poll_ui_styles(elapsed);
+        // The UI's frame and its `stage ui` shaders' `time`. The glyph atlas
+        // grows, makes room and sweeps once a frame by this clock: without it
+        // a build's atlas never grew past its first size, and text drew as
+        // boxes once it filled, until the game was restarted.
+        if let Some(uir) = self.ui_render.as_mut() {
+            uir.set_time(elapsed);
+        }
         // Before anything this frame draws: render targets and reflection
         // probes gather the scene too, and their pose indices must be this
         // frame's.
@@ -1995,6 +2002,21 @@ mod tests {
     /// draw of every frame: re-uploaded whole each frame until the game
     /// stuttered, then past the storage-binding limit, where the level stopped
     /// drawing and the process exited.
+    /// **A build's frame is a frame to the UI.** Only the editor's frame
+    /// started one, so in a shipped game the glyph atlas never grew, made
+    /// room or swept, and text drew as boxes once it filled, until the game
+    /// was restarted; a `stage ui` shader's `time` stood still at zero.
+    #[test]
+    fn a_builds_frame_starts_a_ui_frame() {
+        let Some(mut ed) = super::test_editor_with_gpu() else { return };
+        let Some(before) = ed.ui_render.as_ref().map(|u| u.frames_begun()) else { return };
+        for _ in 0..3 {
+            let _ = ed.player_frame(false);
+        }
+        let after = ed.ui_render.as_ref().map(|u| u.frames_begun()).unwrap_or(before);
+        assert_eq!(after - before, 3, "three of a build's frames began {} UI frames", after - before);
+    }
+
     #[test]
     fn a_builds_pose_table_stays_flat_across_ten_thousand_frames() {
         let Some(mut ed) = super::test_editor_with_gpu() else { return };

@@ -1427,6 +1427,12 @@ impl Ui {
         self.frame += 1;
     }
 
+    /// Frames begun so far ([`Self::set_time`]): the clock the glyph atlas
+    /// grows, compacts and sweeps by.
+    pub fn frames_begun(&self) -> u64 {
+        self.frame
+    }
+
     /// How much of the glyph atlas is spoken for, 0..1 — the number the budget
     /// script in a project should not have to compute for itself.
     pub fn atlas_utilisation(&self) -> f32 {
