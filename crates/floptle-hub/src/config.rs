@@ -107,6 +107,73 @@ pub struct Settings {
     /// under an install's note, so it shows once a month at most.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub support_note_day: Option<u64>,
+    /// Which engine versions the Installs list shows.
+    #[serde(default, deserialize_with = "or_default")]
+    pub version_show: VersionShow,
+    /// The order the Installs list is in.
+    #[serde(default, deserialize_with = "or_default")]
+    pub version_order: VersionOrder,
+}
+
+/// A value this Hub cannot read (a name a later Hub added, say) as the
+/// default, rather than failing the whole hub.json and every setting in it.
+fn or_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(T::deserialize(v).unwrap_or_default())
+}
+
+/// Which versions the Installs list shows. A name a later Hub adds reads as
+/// [`VersionShow::All`] here (see [`or_default`]).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionShow {
+    #[default]
+    All,
+    Installed,
+    NotInstalled,
+    Stable,
+    Beta,
+}
+
+impl VersionShow {
+    pub const ALL: [Self; 5] = [Self::All, Self::Installed, Self::NotInstalled, Self::Stable, Self::Beta];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All versions",
+            Self::Installed => "Installed",
+            Self::NotInstalled => "Not installed",
+            Self::Stable => "Stable",
+            Self::Beta => "Beta",
+        }
+    }
+}
+
+/// The order of the Installs list. A name a later Hub adds reads as
+/// [`VersionOrder::Newest`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionOrder {
+    #[default]
+    Newest,
+    Oldest,
+    /// Installed versions first, the most recently installed at the top; the
+    /// rest after them, newest first.
+    RecentlyInstalled,
+}
+
+impl VersionOrder {
+    pub const ALL: [Self; 3] = [Self::Newest, Self::Oldest, Self::RecentlyInstalled];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newest => "Newest first",
+            Self::Oldest => "Oldest first",
+            Self::RecentlyInstalled => "Recently installed",
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -157,6 +224,8 @@ impl Default for Settings {
             install_ping: true,
             ping_notice_seen: false,
             support_note_day: None,
+            version_show: VersionShow::All,
+            version_order: VersionOrder::Newest,
         }
     }
 }

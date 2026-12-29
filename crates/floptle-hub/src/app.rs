@@ -350,6 +350,46 @@ struct VersionRow {
     beta: bool,
 }
 
+/// Filter `rows` (newest first, as [`HubApp::version_rows`] makes them) by
+/// `show`, and put them in `order`. `installed_at` is when an install arrived,
+/// for [`VersionOrder::RecentlyInstalled`]; one it cannot say sorts after
+/// those it can.
+fn shown_rows(
+    rows: Vec<VersionRow>,
+    show: crate::config::VersionShow,
+    order: crate::config::VersionOrder,
+    installed_at: impl Fn(&Install) -> Option<std::time::SystemTime>,
+) -> Vec<VersionRow> {
+    use crate::config::{VersionOrder, VersionShow};
+    let mut rows: Vec<VersionRow> = rows
+        .into_iter()
+        .filter(|r| match show {
+            VersionShow::All => true,
+            VersionShow::Installed => r.installed.is_some(),
+            VersionShow::NotInstalled => r.installed.is_none(),
+            VersionShow::Stable => !r.beta,
+            VersionShow::Beta => r.beta,
+        })
+        .collect();
+    match order {
+        VersionOrder::Newest => {}
+        VersionOrder::Oldest => rows.reverse(),
+        VersionOrder::RecentlyInstalled => {
+            // Stable, so the versions that tie (everything not installed, and
+            // installs of an unknown age) stay newest first.
+            rows.sort_by_key(|r| {
+                let at = r.installed.as_ref().map(&installed_at);
+                match at {
+                    Some(Some(t)) => (0, std::cmp::Reverse(Some(t))),
+                    Some(None) => (1, std::cmp::Reverse(None)),
+                    None => (2, std::cmp::Reverse(None)),
+                }
+            });
+        }
+    }
+    rows
+}
+
 impl HubApp {
     pub fn new(paths: Paths) -> Self {
         let _ = paths.ensure();
@@ -1017,6 +1057,15 @@ impl HubApp {
         }
         rows.sort_by_key(|r| std::cmp::Reverse(crate::releases::version_key(&r.version)));
         rows
+    }
+
+    /// [`Self::version_rows`] as the Installs list shows them: filtered and
+    /// ordered by the list's two dropdowns.
+    fn shown_version_rows(&self) -> Vec<VersionRow> {
+        let s = &self.config.settings;
+        shown_rows(self.version_rows(), s.version_show, s.version_order, |i| {
+            std::fs::metadata(&i.path).and_then(|m| m.modified()).ok()
+        })
     }
 
     // ---- background jobs ---------------------------------------------------
@@ -2021,7 +2070,8 @@ impl HubApp {
     /// manifest (`docs/releases/vX.Y.Z.md`, embedded at publish time), so every release
     /// explains itself here, including the ones already installed.
     fn installs_tab(&mut self, ui: &mut egui::Ui) {
-        let rows = self.version_rows();
+        let all_count = self.version_rows().len();
+        let rows = self.shown_version_rows();
 
         // Default the selection to the newest version there is. Somebody opening this
         // tab is nearly always asking about the newest release, and an empty right-hand
@@ -2067,6 +2117,39 @@ impl HubApp {
             ui.colored_label(signal::BAD, format!("{} could not load versions: {e}", ico::WARN));
         }
         ui.add_space(6.0);
+
+        if all_count > 0 {
+            let (mut show, mut order) = (self.config.settings.version_show, self.config.settings.version_order);
+            ui.horizontal(|ui| {
+                egui::ComboBox::from_id_salt("version-show")
+                    .selected_text(show.label())
+                    .show_ui(ui, |ui| {
+                        for v in crate::config::VersionShow::ALL {
+                            ui.selectable_value(&mut show, v, v.label());
+                        }
+                    });
+                egui::ComboBox::from_id_salt("version-order")
+                    .selected_text(order.label())
+                    .show_ui(ui, |ui| {
+                        for v in crate::config::VersionOrder::ALL {
+                            ui.selectable_value(&mut order, v, v.label());
+                        }
+                    });
+                if rows.len() != all_count {
+                    ui.weak(egui::RichText::new(format!("{} of {all_count}", rows.len())).small());
+                }
+            });
+            if (show, order) != (self.config.settings.version_show, self.config.settings.version_order) {
+                self.config.settings.version_show = show;
+                self.config.settings.version_order = order;
+                self.save();
+            }
+            ui.add_space(4.0);
+            if rows.is_empty() {
+                ui.label("No versions match. Choose “All versions” to see every one.");
+                return;
+            }
+        }
 
         if rows.is_empty() {
             ui.label(match self.manifest {
@@ -2132,14 +2215,27 @@ impl HubApp {
                                 if active { v.selection.bg_fill } else { v.widgets.hovered.bg_fill },
                             );
                         }
+                        let inner_rect = rect.shrink2(egui::vec2(8.0, 5.0));
                         let mut inner = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(rect.shrink2(egui::vec2(8.0, 5.0)))
+                                .max_rect(inner_rect)
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                         );
-                        inner.horizontal(|ui| {
+                        // Nothing in a row draws outside it: a dev build's long
+                        // version once pushed its chips across the notes beside
+                        // the list.
+                        inner.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+                        // The chips first, from the right edge, and the version in
+                        // what is left, cut short with "…" (and whole on hover)
+                        // when that is not enough.
+                        inner.allocate_ui_with_layout(
+                            egui::vec2(inner_rect.width(), 20.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(look::data(ui, &r.version).size(ui.style().text_styles[&egui::TextStyle::Body].size));
+                            if r.beta {
+                                look::chip(ui, "beta", look::Chip::Warn);
+                            }
                             // words, not glyphs. The Hub ships egui's default fonts, which
                             // have no ● and no ✔ — both draw as an empty box, and a list of
                             // empty boxes is worse than no marker at all. "installed" also
@@ -2153,10 +2249,18 @@ impl HubApp {
                             } else if r.hub_only {
                                 ui.label(look::fine(ui, "Hub only"));
                             }
-                            if r.beta {
-                                look::chip(ui, "beta", look::Chip::Warn);
-                            }
-                        });
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        look::data(ui, &r.version)
+                                            .size(ui.style().text_styles[&egui::TextStyle::Body].size),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            });
+                            },
+                        );
                         // The release name, which the column had no room for before — it is
                         // what somebody actually remembers a version by.
                         inner.horizontal(|ui| {
@@ -2746,6 +2850,61 @@ mod tests {
         assert!(upgrade_summary(&many).ends_with("vfx/3.vfx.ron and 2 more"), "{}", upgrade_summary(&many));
     }
 
+    /// **The Installs list shows what its two dropdowns say, in their order.**
+    #[test]
+    fn the_installs_filter_shows_and_orders_what_it_says() {
+        use super::*;
+        use crate::config::{VersionOrder, VersionShow};
+        let row = |v: &str, installed: bool, beta: bool| VersionRow {
+            version: v.into(),
+            date: String::new(),
+            title: String::new(),
+            notes_url: String::new(),
+            artifact: None,
+            installed: installed.then(|| Install { version: v.into(), path: format!("/v/{v}").into() }),
+            is_default: false,
+            hub_only: false,
+            beta,
+        };
+        // Newest first, as version_rows makes them.
+        let rows = || {
+            vec![
+                row("0.3.0-rc1", false, true),
+                row("0.2.0", true, false),
+                row("0.1.1", false, false),
+                row("0.1.0", true, false),
+            ]
+        };
+        let names = |r: Vec<VersionRow>| r.into_iter().map(|r| r.version).collect::<Vec<_>>();
+        // 0.1.0 arrived after 0.2.0.
+        let at = |i: &Install| {
+            let secs = if i.version == "0.1.0" { 200 } else { 100 };
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        };
+        let shown = |show, order| names(shown_rows(rows(), show, order, at));
+        assert_eq!(shown(VersionShow::All, VersionOrder::Newest), ["0.3.0-rc1", "0.2.0", "0.1.1", "0.1.0"]);
+        assert_eq!(shown(VersionShow::All, VersionOrder::Oldest), ["0.1.0", "0.1.1", "0.2.0", "0.3.0-rc1"]);
+        assert_eq!(shown(VersionShow::Installed, VersionOrder::Newest), ["0.2.0", "0.1.0"]);
+        assert_eq!(shown(VersionShow::NotInstalled, VersionOrder::Newest), ["0.3.0-rc1", "0.1.1"]);
+        assert_eq!(shown(VersionShow::Stable, VersionOrder::Oldest), ["0.1.0", "0.1.1", "0.2.0"]);
+        assert_eq!(shown(VersionShow::Beta, VersionOrder::Newest), ["0.3.0-rc1"]);
+        assert_eq!(
+            shown(VersionShow::All, VersionOrder::RecentlyInstalled),
+            ["0.1.0", "0.2.0", "0.3.0-rc1", "0.1.1"],
+            "installed first, most recent at the top; the rest newest first"
+        );
+    }
+
+    /// **A filter name from a later Hub does not cost the user their settings.**
+    #[test]
+    fn an_unknown_installs_filter_reads_as_the_default() {
+        let s: crate::config::Settings =
+            serde_json::from_str(r#"{ "version_show": "pinned", "version_order": "by_size", "beta_updates": true }"#).unwrap();
+        assert_eq!(s.version_show, crate::config::VersionShow::All);
+        assert_eq!(s.version_order, crate::config::VersionOrder::Newest);
+        assert!(s.beta_updates);
+    }
+
     /// Render the Installs tab to a PNG so a layout change can be looked at.
     ///
     /// Ignored: it needs a GPU, and CI has none. Run it —
@@ -2829,6 +2988,25 @@ mod tests {
             let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../target/installs-tab-{which}.png"));
             std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            harness.render().expect("no GPU?").save(&out).unwrap();
+            println!("wrote {}", out.display());
+        }
+
+        // Local dev builds have the longest versions there are, in a window as narrow
+        // as the list column gets: their chips once ran across the notes beside the
+        // list. Shown through the filter, installed only, so the filter row is in the
+        // picture too.
+        {
+            let (mut app, tmp) = build("0.21.0");
+            for v in ["0.118.3-dev.1643.abc7ce3", "0.118.3-dev.1642.5267fe2", "0.118.3-dev.1635.402b2da"] {
+                app.installs.push(Install { version: v.into(), path: tmp.path().join("versions").join(v) });
+            }
+            app.config.settings.version_show = crate::config::VersionShow::Installed;
+            let mut harness = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(880.0, 520.0))
+                .build_ui(move |ui| app.installs_tab(ui));
+            harness.run();
+            let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/installs-tab-dev-builds.png");
             harness.render().expect("no GPU?").save(&out).unwrap();
             println!("wrote {}", out.display());
         }
