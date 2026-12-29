@@ -1,5 +1,14 @@
 ## Just shipped
 
+**v0.122.0 — "Open Studio"**. The Image tab edits vector drawings like
+Scratch, and you can reach it from anywhere: Alt-click a sprite in the Scene
+or the running game, open any asset from the Inspector, or pick a colour from
+anywhere in the window. Big 2D worlds cost only what is near the players, a
+2D game plays on an integrated laptop GPU, and SVG art stays sharp without
+eating memory. A desktop window opens within seconds, a browser build works
+on a phone, long music streams, and Windows builds start without the Visual
+C++ runtime.
+
 **v0.122.0-rc10 — "Open Studio"** (beta). Fixes from a review of rc9 before
 0.122.0 goes stable. A desktop on OpenGL opens its window again instead of
 closing a few seconds in. A streamed room's enemies have their bodies from
