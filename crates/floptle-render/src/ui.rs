@@ -441,6 +441,16 @@ pub struct Ui {
     /// `pack`, never mid-frame — glyphs already drawn this frame hold UVs into
     /// the current atlas, and repacking under them would smear the text.
     overflowed: bool,
+    /// The pixel sizes a glyph could not be placed at since the last repack.
+    overflow_px: HashSet<u32>,
+    /// The sizes that had overflowed when the atlas, at its largest, last
+    /// made room by keeping only the latest frames' glyphs. One of them
+    /// overflowing again straight after is text the atlas cannot hold even
+    /// then: repacking every frame for it would cost a new 16 MB texture and
+    /// every glyph drawn again, each frame, for boxes all the same.
+    recent_repack_px: HashSet<u32>,
+    /// Times the atlas was rebuilt, for the tests.
+    repacks: u64,
     /// The frame `maintain` last did work, so it runs at most once per frame.
     maintained_frame: u64,
     /// The frame the last staleness sweep ran, so it is periodic rather than
@@ -935,6 +945,9 @@ impl Ui {
             atlas_max: ATLAS_CAP.min(gpu.device.limits().max_texture_dimension_2d),
             frame: 0,
             overflowed: false,
+            overflow_px: HashSet::new(),
+            recent_repack_px: HashSet::new(),
+            repacks: 0,
             maintained_frame: 0,
             last_sweep: 0,
             warned_sizes: HashSet::new(),
@@ -1623,6 +1636,7 @@ impl Ui {
         }
         let Some(g) = self.rasterize_into_atlas(gpu, fid, c, px) else {
             self.overflowed = true;
+            self.overflow_px.insert(px);
             if self.warned_sizes.insert(px) {
                 log::warn!(
                     "ui glyph atlas ({0}×{0}) is full — '{c}' at {px} px could not be placed. \
@@ -1649,6 +1663,17 @@ impl Ui {
         }
         let stale = self.frame.saturating_sub(self.last_sweep) >= STALE_FRAMES
             && self.glyphs.values().any(|e| self.frame - e.last_used >= STALE_FRAMES);
+        // At its largest, overflowing at a size that overflowed right before
+        // the last make-room: the text does not fit however much is dropped,
+        // so it waits for the periodic sweep, as it did before make-room.
+        let hopeless = self.overflowed
+            && self.atlas_size >= self.atlas_max
+            && !self.overflow_px.is_disjoint(&self.recent_repack_px);
+        if hopeless && !stale {
+            self.overflowed = false;
+            self.overflow_px.clear();
+            return;
+        }
         if !self.overflowed && !stale {
             return;
         }
@@ -1659,18 +1684,21 @@ impl Ui {
             log::info!("ui glyph atlas grew to {size}×{size}");
             self.atlas_size = size;
             self.repack(gpu, None);
-        } else if self.overflowed {
+        } else if self.overflowed && !hopeless {
             // As big as it gets and still full: keep only what the latest
             // frames drew, so the text on screen now gets its room this frame
             // rather than once the rest has gone unused for ten seconds.
             self.repack(gpu, Some(RECENT_FRAMES));
             self.last_sweep = self.frame;
+            self.recent_repack_px = std::mem::take(&mut self.overflow_px);
         } else {
             // The periodic sweep: drop what nothing has drawn lately.
             self.repack(gpu, Some(STALE_FRAMES));
             self.last_sweep = self.frame;
+            self.recent_repack_px.clear();
         }
         self.overflowed = false;
+        self.overflow_px.clear();
     }
 
     /// Rebuild the atlas at `self.atlas_size`, re-rasterizing the glyphs worth
@@ -1689,6 +1717,7 @@ impl Ui {
         // key avoids re-rasterizing everything twice just to measure it.
         keep.sort_unstable_by(|a, b| b.2.cmp(&a.2).then(a.cmp(b)));
 
+        self.repacks += 1;
         self.atlas = make_atlas(&gpu.device, self.atlas_size);
         self.atlas_bind = make_elem_bind(
             &gpu.device,
@@ -2851,6 +2880,44 @@ mod tests {
             }
         }
         assert!(filled, "the sizes never filled a {ATLAS_START}² atlas: the test proves nothing");
+    }
+
+    /// **Text a full atlas cannot hold even after making room does not
+    /// rebuild it every frame.** Making room keeps only the latest frames'
+    /// glyphs; when those alone overflow, each frame overflowed again and was
+    /// given a new atlas texture and every glyph drawn into it again, for the
+    /// same boxes. It waits for the periodic sweep instead, as it did before.
+    #[test]
+    fn text_too_big_for_a_full_atlas_does_not_rebuild_it_every_frame() {
+        let gpu = Gpu::headless_hdr(64, 64);
+        let failed = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let sink = failed.clone();
+        gpu.device.on_uncaptured_error(std::sync::Arc::new(move |_| {
+            if let Ok(mut f) = sink.lock() {
+                *f = true;
+            }
+        }));
+        let mut r = Ui::new(&gpu);
+        r.atlas_max = ATLAS_START;
+        // Ninety-four glyphs at 200 px: several times what 1024² holds.
+        let run = floptle_ui::TextRun {
+            rect: [0.0, 0.0, 40000.0, 400.0],
+            text: ('!'..='~').collect(),
+            size: 200.0,
+            color: [1.0; 4],
+            ..Default::default()
+        };
+        let list = floptle_ui::DrawList { texts: vec![run], ..Default::default() };
+        for f in 0..30 {
+            r.set_time(f as f32);
+            let (mut inst, mut batches) = (Vec::new(), Vec::new());
+            r.pack(&gpu, &list, [0.0, 0.0], 1.0, &mut |_| None, &|_| None, &mut |_, _| None, &mut inst, &mut batches);
+            if *failed.lock().unwrap() || inst.is_empty() {
+                return; // no usable device
+            }
+        }
+        assert!(r.overflowed || r.repacks > 0, "the text fit a {ATLAS_START}² atlas: the test proves nothing");
+        assert!(r.repacks <= 2, "the same overflowing text rebuilt the atlas {} times in 30 frames", r.repacks);
     }
 
     /// Failing shut is now a bounded, reported event rather than a silent one:
