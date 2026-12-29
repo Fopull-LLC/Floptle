@@ -1208,6 +1208,20 @@ fn group_by_key<K: Eq + std::hash::Hash + Copy, T: Copy>(
     groups
 }
 
+/// How far back `r` is along the view direction `z`: the key
+/// [`runs_back_to_front`] sorts by, biggest first.
+///
+/// **Without the row's constant term.** It is the same for every draw, so it
+/// cannot change the order, and keeping it cost the order its precision:
+/// under an orthographic camera spanning `±ORTHO_DEPTH` the clip depth of the
+/// play plane is about 0.5, where an `f32` steps in about a thousandth of a
+/// world unit, and sorting orders up to five apart came out as one depth.
+/// Without it the key is as fine as the camera-relative position it is made
+/// from.
+fn sort_depth(r: &InstanceRaw, z: [f32; 4]) -> f32 {
+    z[0] * r.model[3][0] + z[1] * r.model[3][1] + z[2] * r.model[3][2]
+}
+
 /// See-through draws in back-to-front order, as runs of one key.
 ///
 /// `z` is the clip-space depth row of the view's projection (row 2 of
@@ -1216,12 +1230,6 @@ fn group_by_key<K: Eq + std::hash::Hash + Copy, T: Copy>(
 /// sorting-layer nudge exactly as the depth test does, and two cards side by
 /// side at one depth keep their order. Ties keep their input order. Each run
 /// of neighbours sharing a key is one draw.
-/// How far back `r` is along the view direction `z`: the key
-/// [`runs_back_to_front`] sorts by, biggest first.
-fn sort_depth(r: &InstanceRaw, z: [f32; 4]) -> f32 {
-    z[0] * r.model[3][0] + z[1] * r.model[3][1] + z[2] * r.model[3][2] + z[3]
-}
-
 pub(crate) fn runs_back_to_front<K: PartialEq + Copy>(
     items: impl Iterator<Item = (K, InstanceRaw)>,
     z: [f32; 4],
@@ -8670,6 +8678,34 @@ mod tests {
     /// order — and O(N) by construction, because thousands of unique terrain
     /// chunk MeshIds hit this every frame (the scan-per-key version it
     /// replaced went quadratic and collapsed frame rate near big planets).
+    /// **One sorting order apart is two depths under the engine's 2D camera.**
+    /// The key kept the clip row's constant term, about 0.5 under `±ORTHO_DEPTH`,
+    /// where an `f32` steps in about a thousandth of a world unit, and one
+    /// order is a quarter of a thousandth: sprites whose orders were within
+    /// about five of each other drew in list order, and a rigged character's
+    /// parts overlapped wrongly.
+    #[test]
+    fn see_through_sprites_one_order_apart_sort_under_the_2d_camera() {
+        use glam::{DVec3, Quat};
+        let proj = crate::Projection::of_camera(60f32.to_radians(), true, 15.0, 0.05, 500.0);
+        let cam = crate::RenderCamera::new(DVec3::new(3.0, -2.0, 10.0), Quat::IDENTITY, proj);
+        let vp = cam.view_proj(16.0 / 9.0).to_cols_array_2d();
+        let row = [vp[0][2], vp[1][2], vp[2][2], vp[3][2]];
+        let step = floptle_core::SORT_ORDER_STEP;
+        // Camera-relative, as every model matrix is (ADR-0015): the play plane
+        // is 10 in front of the eye. Listed front to back, so only the key can
+        // put them right.
+        let at = |order: i32| {
+            let mut r: super::InstanceRaw = bytemuck::Zeroable::zeroed();
+            r.model[3] = [0.0, 0.0, -10.0 + order as f32 * step, 1.0];
+            r
+        };
+        let items: Vec<(i32, super::InstanceRaw)> = (0..6).rev().map(|o| (o, at(o))).collect();
+        let runs = super::runs_back_to_front(items.into_iter(), row);
+        let drawn: Vec<i32> = runs.iter().map(|(k, _)| *k).collect();
+        assert_eq!(drawn, vec![0, 1, 2, 3, 4, 5], "orders one apart must draw lowest first");
+    }
+
     #[test]
     fn see_through_draws_run_far_to_near_and_ties_keep_their_order() {
         let at = |z: f32| {
