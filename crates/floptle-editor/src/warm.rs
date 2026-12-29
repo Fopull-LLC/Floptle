@@ -680,6 +680,9 @@ impl Editor {
                     )?;
                     let chunk = crate::shaders::flsl_chunk(&compiled);
                     let built = builder.build(&chunk, compiled.textures.len(), crate::shaders::flsl_blend(compiled.blend));
+                    // Both looks a frame may draw it with, so neither is
+                    // built on the frame that first uses it.
+                    built.prepare_fogless();
                     Ok(BuiltShader::Material(Box::new((compiled, built))))
                 }),
                 Stage::Ui => crate::shaders::compile_ui_validated(&src).map(|compiled| match ui {

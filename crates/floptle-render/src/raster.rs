@@ -1892,6 +1892,16 @@ pub struct BuiltFlsl {
     field_rev: u64,
 }
 
+impl BuiltFlsl {
+    /// Build the variant a frame with neither fog nor air draws with, now,
+    /// on this thread: what a warm worker does, so a shader it warmed for a
+    /// scene without fog is not built again on the frame that first draws
+    /// it. Small beside the main pipeline. Safe to call on any thread.
+    pub fn prepare_fogless(&self) {
+        let _ = self.shader.fogless_pipeline();
+    }
+}
+
 /// How a shader's pipelines are made, kept with the shader so a variant
 /// nothing has drawn with yet is built the first time something does. Most
 /// material shaders never touch a skinned mesh, and the skinned variant cost

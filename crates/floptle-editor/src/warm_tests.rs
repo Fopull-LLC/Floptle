@@ -257,7 +257,10 @@ fn a_first_use_while_warming_waits_for_the_warm_instead_of_preparing_it_again() 
     let _ = std::fs::remove_dir_all(&dir);
     let decodes = ed.warm.decodes.load(std::sync::atomic::Ordering::Relaxed) as usize;
     assert_eq!(decodes, TEXTURES, "{TEXTURES} images decoded {decodes} times");
-    assert_eq!(built(&ed) - before, SHADERS.len() as u64, "{} shaders built {} pipelines", SHADERS.len(), built(&ed) - before);
+    // Two pipelines a shader: the one that draws fog and air, and the one a
+    // frame without either draws with — both by the warm, once.
+    let want = 2 * SHADERS.len() as u64;
+    assert_eq!(built(&ed) - before, want, "{} shaders built {} pipelines, {want} wanted", SHADERS.len(), built(&ed) - before);
 }
 
 /// **Shaders that finish together land one a frame, and the landing says so**
@@ -267,6 +270,8 @@ fn a_first_use_while_warming_waits_for_the_warm_instead_of_preparing_it_again() 
 #[test]
 fn warmed_shaders_land_one_a_frame_under_a_name() {
     let Some((mut ed, _loader, dir)) = project("land", false) else { return };
+    let built = |ed: &crate::Editor| ed.raster.as_ref().expect("a raster pass").flsl_pipelines_built();
+    let before = built(&ed);
     for s in SHADERS {
         ed.request_warm(&format!("shaders/{s}.flsl"), floptle_script::PreloadKind::Shader);
     }
@@ -277,6 +282,9 @@ fn warmed_shaders_land_one_a_frame_under_a_name() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(ed.warm.shaders.idle(), "the shaders never built");
+    // Nothing has drawn: the warm built both looks of each shader itself,
+    // the one a frame without fog or air draws with included.
+    assert_eq!(built(&ed) - before, 2 * SHADERS.len() as u64, "the warm left a shader's fog-free look to the first frame");
     let profile = ed.script_host.profile().clone();
     profile.borrow_mut().enable(true);
     profile.borrow_mut().end_frame();
