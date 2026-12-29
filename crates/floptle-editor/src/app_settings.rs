@@ -187,6 +187,11 @@ impl crate::Editor {
             retro_height: self.project.retro_height,
             retro_integer_scale: self.project.retro_integer_scale,
             render_scale: self.project.render_scale,
+            max_scene_pixels: self.project.scene_pixel_cap().unwrap_or(0),
+            scene_size: self.gpu.as_ref().map_or((0, 0), |g| {
+                let (w, h) = (g.config.width, g.config.height);
+                self.project.composite_size(w, h).unwrap_or((w, h))
+            }),
             render_sharpness: self.render_sharpness(),
             debug_view: floptle_script::app_api::DEBUG_VIEWS[match self.raster.as_ref().map(|r| r.debug_view()) {
                 Some(floptle_render::DebugView::Normals) => 1,
@@ -243,6 +248,9 @@ impl crate::Editor {
         }
         if let Some(s) = req.render_scale {
             self.project.render_scale = s;
+        }
+        if let Some(n) = req.max_scene_pixels {
+            self.project.max_scene_pixels = n;
         }
         if let Some(s) = req.render_sharpness {
             self.render_sharpness = Some(s);

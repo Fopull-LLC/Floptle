@@ -319,6 +319,8 @@ this page; `app.*` is the rest.
 | `app.retro()` / `app.setRetro(on)` | the retro presentation — compositing small and upscaling |
 | `app.retroHeight()` / `app.setRetroHeight(px)` | the height it composites at, for a pixel-art game |
 | `app.renderScale()` / `app.setRenderScale(s)` | the fraction of the window the 3D scene renders at (0.25–1), upscaled smoothly with the UI kept sharp: the "render resolution" setting a weak GPU needs |
+| `app.maxScenePixels()` / `app.setMaxScenePixels(n)` | the most pixels the scene renders at before the render scale (0 = no limit, `nil` = the engine's default: 2560 × 1080 in a browser, none elsewhere) |
+| `app.sceneSize()` | `w, h`: the pixels the scene renders at this frame, after the pixel limit, the render scale and retro mode |
 | `app.renderSharpness()` / `app.setRenderSharpness(s)` | how hard the upscale from a render scale below 1 sharpens, 0–1 (default 0.4; 0 is a plain stretch) |
 | `app.retroIntegerScale()` / `app.setRetroIntegerScale(on)` | upscale by a whole number and letterbox, instead of stretching |
 | `app.fullscreen()` / `app.setFullscreen(on)` | cover the screen (borderless, no mode switch), or go back to a window |
@@ -345,6 +347,22 @@ end
 
 It's independent of retro mode. When retro is on, the retro height decides
 the resolution instead.
+
+A screen with many pixels is held down before the render scale applies:
+`max_scene_pixels` in project.ron (or `app.setMaxScenePixels(n)`) is the most
+pixels the scene renders at. A browser build defaults to 2560 × 1080, because a
+phone's page is two to three device pixels per CSS pixel and the canvas is
+every one of them: a mid-range phone renders its whole screen, and a 1440p
+phone or a 4K monitor renders its scene at the share that holds 2560 × 1080,
+upscaled smoothly. The UI is drawn at the screen's full resolution either way.
+Elsewhere there is no limit unless the project sets one; `Some(0)` is no limit
+in a browser too. `app.sceneSize()` answers what the scene renders at, for a
+performance readout:
+
+```lua
+local w, h = app.sceneSize()
+log(("scene %dx%d at render scale %.2f"):format(w, h, app.renderScale()))
+```
 
 The upscale sharpens by local contrast, so edges stay crisp while flat sky and
 gradients do not turn to grain. `app.setRenderSharpness(s)` sets how hard,

@@ -123,6 +123,13 @@ pub struct AppInfo {
     pub retro_integer_scale: bool,
     /// The fraction of the window the 3D scene renders at (1 = native).
     pub render_scale: f32,
+    /// The most pixels the scene renders at before the render scale, in
+    /// force on this platform: the project's `max_scene_pixels` or the
+    /// engine's default for the platform. 0 is no limit.
+    pub max_scene_pixels: u32,
+    /// The size the scene renders at this frame, in pixels: the window's,
+    /// less the pixel limit, the render scale and retro mode.
+    pub scene_size: (u32, u32),
     /// How hard the upscale from a render scale below 1 sharpens, 0..=1.
     pub render_sharpness: f32,
     /// The debug view drawn in place of the shading, by its name
@@ -244,6 +251,9 @@ pub struct AppRequests {
     pub retro_height: Option<u32>,
     pub retro_integer_scale: Option<bool>,
     pub render_scale: Option<f32>,
+    /// `app.setMaxScenePixels`: `Some(None)` is the engine's default back,
+    /// `Some(Some(0))` no limit.
+    pub max_scene_pixels: Option<Option<u32>>,
     pub render_sharpness: Option<f32>,
     /// A debug view by its index in [`DEBUG_VIEWS`], from `app.setDebugView`.
     pub debug_view: Option<usize>,
@@ -378,6 +388,7 @@ impl AppRequests {
             && self.retro_height.is_none()
             && self.retro_integer_scale.is_none()
             && self.render_scale.is_none()
+            && self.max_scene_pixels.is_none()
             && self.render_sharpness.is_none()
             && self.debug_view.is_none()
             && self.antialias.is_none()
@@ -1021,6 +1032,46 @@ pub fn install(lua: &Lua, info: &SharedAppInfo, req: &SharedAppRequests) -> mlua
     }
     {
         let i = info.clone();
+        t.set("maxScenePixels", lua.create_function(move |_, ()| Ok(i.borrow().max_scene_pixels as f64))?)?;
+    }
+    {
+        let i = info.clone();
+        t.set(
+            "sceneSize",
+            lua.create_function(move |_, ()| {
+                let (w, h) = i.borrow().scene_size;
+                Ok((w, h))
+            })?,
+        )?;
+    }
+    {
+        let r = req.clone();
+        let i = info.clone();
+        t.set(
+            "setMaxScenePixels",
+            lua.create_function(move |_, n: Option<f64>| {
+                let want = match n {
+                    None => None,
+                    Some(n) if n.is_finite() && (0.0..=u32::MAX as f64).contains(&n) => Some(n.round() as u32),
+                    Some(n) => {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "app.setMaxScenePixels({n}) — a pixel count of 0 or more (0 is no limit, \
+                             nil the engine's default), e.g. 1920 * 1080"
+                        )));
+                    }
+                };
+                r.borrow_mut().max_scene_pixels = Some(want);
+                // Read back as set; the engine's default is filled in by the
+                // next frame's info.
+                if let Some(n) = want {
+                    i.borrow_mut().max_scene_pixels = n;
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    {
+        let i = info.clone();
         t.set("renderSharpness", lua.create_function(move |_, ()| Ok(i.borrow().render_sharpness as f64))?)?;
     }
     {
@@ -1523,6 +1574,30 @@ mod tests {
         assert!(!req.borrow().is_empty(), "a render-scale request must not read as an empty frame");
         let err = lua.load("app.setRenderScale(2)").exec().unwrap_err().to_string();
         assert!(err.contains("between 0.25 and 1"), "{err}");
+    }
+
+    #[test]
+    fn set_max_scene_pixels_queues_reads_back_and_refuses_a_negative() {
+        let lua = Lua::new();
+        let info: SharedAppInfo = Rc::new(RefCell::new(AppInfo {
+            max_scene_pixels: 2560 * 1080,
+            scene_size: (2402, 1082),
+            ..Default::default()
+        }));
+        let req: SharedAppRequests = Rc::new(RefCell::new(AppRequests::default()));
+        install(&lua, &info, &req).unwrap();
+        let (w, h): (u32, u32) = lua.load("return app.sceneSize()").eval().unwrap();
+        assert_eq!((w, h), (2402, 1082));
+        let back: f64 = lua.load("app.setMaxScenePixels(1920 * 1080) return app.maxScenePixels()").eval().unwrap();
+        assert_eq!(back, (1920 * 1080) as f64);
+        assert_eq!(req.borrow().max_scene_pixels, Some(Some(1920 * 1080)));
+        assert!(!req.borrow().is_empty(), "a pixel-limit request must not read as an empty frame");
+        lua.load("app.setMaxScenePixels(0)").exec().unwrap();
+        assert_eq!(req.borrow().max_scene_pixels, Some(Some(0)));
+        lua.load("app.setMaxScenePixels(nil)").exec().unwrap();
+        assert_eq!(req.borrow().max_scene_pixels, Some(None), "nil is the engine's default back");
+        let err = lua.load("app.setMaxScenePixels(-1)").exec().unwrap_err().to_string();
+        assert!(err.contains("0 or more"), "{err}");
     }
 
     /// **`app.setFullscreen` reaches the driver, and the getter answers the

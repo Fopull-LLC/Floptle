@@ -57,6 +57,7 @@ mod agents_guide;
 mod opening;
 mod anim;
 mod app_settings;
+mod surface;
 mod touch;
 mod tick_blend;
 mod frame_log;

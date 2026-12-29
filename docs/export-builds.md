@@ -338,6 +338,22 @@ What is different from a desktop build, and deliberately so:
   planet being generated stalls the frame it starts on instead of running on a
   thread, because a page has none without headers most hosts do not send. A
   game that relies on those at runtime will hitch there.
+- **The game draws at the screen's own pixels.** A phone shows a page at two
+  to three device pixels per CSS pixel (`devicePixelRatio`), and the canvas is
+  sized from its CSS box times that ratio, so text and edges are as sharp as
+  the screen. The size is measured again every frame, so turning the phone,
+  zooming, going full screen or moving to another monitor follows. What that
+  costs is held down where it is spent: the **scene** renders at most
+  `max_scene_pixels` pixels (in project.ron; the default in a browser is
+  2560 × 1080, a mid-range phone's whole screen), upscaled smoothly, while the
+  game UI is always drawn at full resolution. A 1440p phone or a 4K monitor
+  renders its scene at the share of the screen that holds that many pixels,
+  then any render scale on top. `max_scene_pixels: Some(0)` turns the limit
+  off; a smaller number trades sharpness for frame time on weak phones.
+  `app.setMaxScenePixels(n)` changes it for the session and
+  `app.sceneSize()` says what the scene renders at
+  ([scripting/data.md](scripting/data.md#render-scale-is-the-setting-that-rescues-a-slow-gpu)).
+  Outside a browser there is no limit unless the project sets one.
 - **`backdrop()` UI shaders read black.** Frosting what is behind a panel means
   sampling the image already drawn, and a browser's canvas cannot be sampled.
   The UI draws normally; only the frosted backdrop is missing.

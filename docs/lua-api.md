@@ -14,7 +14,7 @@ each group, and meant to be searched.
 
 ## Contents
 
-- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 263
+- [script basics — lifecycle, params, log](#script-basics--lifecycle-params-log) — 266
 - [node — transform & body fields](#node--transform--body-fields) — 49
 - [node — methods & handles](#node--methods--handles) — 44
 - [vectors, directions & easing](#vectors-directions--easing) — 51
@@ -204,6 +204,10 @@ app.leanShaders() → whether the renderer may draw through its lean shader buil
 
 app.light2dQuality() → the 2D lighting quality app.setLight2dQuality set: "High", "Medium" or "Low". The project's `light_2d_quality` (High unless set) until a script sets it.
 
+### `app.maxScenePixels`
+
+app.maxScenePixels() → the most pixels the 3D scene renders at before the render scale, in force on this platform; 0 is no limit. The project's max_scene_pixels, or the engine's default when it sets none: 2560 × 1080 in a browser, no limit elsewhere.
+
 ### `app.monitors`
 
 app.monitors() → { {index=, name=, width=, height=, refresh=, x=, y=, current=}, … } — the displays the game's window could be on, in the system's order; current is the one it is on now. Sizes are physical pixels. Under Wayland a window learns which screen it is on only once the compositor has shown it there, so for the first frames (or always, on a compositor that never says) no monitor is current. An empty list where there is no window (floptle run, a dedicated server). Kept up to date every couple of seconds, so a monitor plugged in while a settings page is open shows up.
@@ -243,6 +247,10 @@ app.retroHeight() → the internal height the game composites at, in pixels. In 
 ### `app.retroIntegerScale`
 
 app.retroIntegerScale() → whether the retro composite is upscaled by a WHOLE number and letterboxed rather than stretched to fill.
+
+### `app.sceneSize`
+
+app.sceneSize() → w, h — the pixels the 3D scene renders at this frame: the window's physical size, less app.maxScenePixels, app.renderScale and retro mode. The game UI is drawn at the window's full size (camera.screenSize) whatever this is. For a settings screen or a performance readout.
 
 ### `app.setAnisotropy`
 
@@ -290,6 +298,10 @@ app.setLeanShaders(on) — whether the renderer may use its lean shader builds: 
 ### `app.setLight2dQuality`
 
 app.setLight2dQuality("High" | "Medium" | "Low") — a settings screen's lighting quality for a flat scene's 2D lights. Every light, every shadow and every sprite's colour stay. The flat surfaces are drawn into the lighting's G-buffer in up to three peeled layers so that what an anti-aliased edge or a see-through sprite lets through is lit too: High draws all three, Medium and Low two (the third only shows where two soft edges overlap). Low also spaces the shadow march's samples twice as far apart as the Lighting node's 2D shadow quality asks, and gives up some sharpness at shadow edges. (Before 0.122.0-rc8 Low drew one layer, and the share of each soft edge it left unlit showed as a line round lit sprites and along the seams where stitched pictures overlap.) perf.gpu() names the two halves of the pass, "2D lighting: G-buffer" and "2D lighting: shade". For this session, as the other video settings are; persist it with save.*. Refuses: any other name.
+
+### `app.setMaxScenePixels`
+
+app.setMaxScenePixels(1920 * 1080) — the most pixels the 3D scene renders at before the render scale: past it the scene renders at the share of the window that holds that many, upscaled smoothly, and the UI stays at full resolution. A phone's screen is two to three times the pixels of the page on each side, and pixel count is most of what a frame costs. 0 is no limit; nil puts the engine's default back (2560 × 1080 in a browser, no limit elsewhere). A negative count RAISES. For this session only; persist it with save.*.
 
 ### `app.setOrientation`
 

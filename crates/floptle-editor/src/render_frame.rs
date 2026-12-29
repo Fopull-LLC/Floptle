@@ -1458,8 +1458,8 @@ impl Editor {
                 };
             }
             None => {
-                let size = window.inner_size();
-                gpu.resize(size.width, size.height);
+                let (w, h) = crate::surface::window_surface_size(window, gpu.device.limits().max_texture_dimension_2d);
+                gpu.resize(w, h);
             }
         }
         self.after_draw(&ctx, elapsed, after);
@@ -1526,8 +1526,9 @@ impl Editor {
                     frame.present();
                 }
                 None => {
-                    let size = window.inner_size();
-                    gpu.resize(size.width, size.height);
+                    let (w, h) =
+                        crate::surface::window_surface_size(window, gpu.device.limits().max_texture_dimension_2d);
+                    gpu.resize(w, h);
                     // Uploads still land, so nothing is lost to a skipped frame.
                     for (id, delta) in &out.textures_delta.set {
                         egui.renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);

@@ -389,9 +389,12 @@ impl ApplicationHandler for Player {
             // Native Wayland delivers none; X11, Windows and macOS do.
             WindowEvent::DroppedFile(path) => self.ed.dropped_for_game.push(path),
             WindowEvent::Resized(size) => {
-                if let Some(gpu) = self.ed.gpu.as_mut() {
-                    gpu.resize(size.width, size.height);
-                }
+                // Measured rather than taken from the event: in a browser the
+                // two can differ, and the surface is every physical pixel
+                // (`crate::surface`).
+                self.ed.fit_surface_to_window();
+                #[cfg(target_arch = "wasm32")]
+                let _ = size;
                 // A device still waiting for the boot's next frame.
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(gpu) = self.native_boot.gpu.as_mut() {
@@ -487,6 +490,15 @@ impl Player {
             return;
         }
         self.frames += 1;
+        // The canvas's physical size, every frame: a rotation, a zoom, full
+        // screen or a move to another monitor changes it, and not every
+        // browser announces each one with a resize winit hears.
+        #[cfg(target_arch = "wasm32")]
+        if self.ed.fit_surface_to_window()
+            && let Some(g) = self.ed.gpu.as_ref()
+        {
+            web::log(&format!("surface: {}x{}", g.config.width, g.config.height));
+        }
         // What the page's on-screen keyboard typed since the last frame, fed
         // as the window's own keys and text are.
         #[cfg(target_arch = "wasm32")]
@@ -689,12 +701,17 @@ impl Player {
         if let Some(w) = self.ed.window.as_ref() {
             use winit::platform::web::WindowExtWebSys;
             if let (Some(canvas), Some(page)) = (w.canvas(), web_sys::window()) {
-                let size = w.inner_size();
+                // The surface as configured, which is not always winit's size
+                // (`crate::surface`).
+                let size = self.ed.gpu.as_ref().map_or_else(
+                    || (w.inner_size().width, w.inner_size().height),
+                    |g| (g.config.width, g.config.height),
+                );
                 return crate::touch::to_surface(
                     (x, y),
                     (canvas.client_width() as f64, canvas.client_height() as f64),
                     page.device_pixel_ratio(),
-                    (size.width, size.height),
+                    size,
                 );
             }
         }
@@ -1443,9 +1460,10 @@ pub mod web {
                     // no device to apply to — so ask the window now, or the
                     // surface stays at the 1x1 it was configured with.
                     if let Some(w) = self.ed.window.as_ref() {
-                        let size = w.inner_size();
-                        if (size.width, size.height) != (gpu.config.width, gpu.config.height) {
-                            gpu.resize(size.width, size.height);
+                        let max_side = gpu.device.limits().max_texture_dimension_2d;
+                        let (width, height) = crate::surface::window_surface_size(w, max_side);
+                        if (width, height) != (gpu.config.width, gpu.config.height) {
+                            gpu.resize(width, height);
                         }
                     }
                     // A browser takes the device back when the GPU process

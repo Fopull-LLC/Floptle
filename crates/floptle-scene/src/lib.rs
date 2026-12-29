@@ -2336,6 +2336,23 @@ fn is_default_render_scale(s: &f32) -> bool {
 /// The range `render_scale` is held to.
 pub const RENDER_SCALE_MIN: f32 = 0.25;
 
+/// The most pixels a browser build renders its scene at unless the project
+/// says otherwise ([`ProjectConfigDoc::max_scene_pixels`]): 2560 × 1080. A
+/// mid-range phone held sideways (2400 × 1080 at a `devicePixelRatio` of
+/// 2.625, say) renders every one of its pixels; a 1440p phone or a 4K
+/// monitor renders its scene at the share of its screen that holds this many.
+pub const DEFAULT_WEB_MAX_SCENE_PIXELS: u32 = 2560 * 1080;
+
+/// The share of a `w × h` target, on each side, that holds at most
+/// `max_pixels` pixels: 1 when it fits already, or there is no limit.
+pub fn pixel_cap_scale(w: u32, h: u32, max_pixels: Option<u32>) -> f32 {
+    let px = w as f64 * h as f64;
+    match max_pixels {
+        Some(max) if max > 0 && px > max as f64 => (max as f64 / px).sqrt() as f32,
+        _ => 1.0,
+    }
+}
+
 fn default_shadow_volumes() -> u32 {
     32
 }
@@ -4038,6 +4055,17 @@ pub struct ProjectConfigDoc {
     #[serde(default = "default_render_scale", skip_serializing_if = "is_default_render_scale")]
     pub render_scale: f32,
 
+    /// The most pixels the 3D scene renders at, before `render_scale`: past
+    /// it the scene renders at the fraction of the window that holds this
+    /// many, upscaled smoothly, while the game UI stays at the window's full
+    /// resolution. A phone's screen is two to three times the pixels of the
+    /// page it shows on each side, and pixel count is most of what a frame
+    /// costs. `None` is the engine's default: in a browser
+    /// [`DEFAULT_WEB_MAX_SCENE_PIXELS`] (a mid-range phone's whole screen,
+    /// 2560 × 1080), elsewhere no limit. `0` is no limit anywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_scene_pixels: Option<u32>,
+
     /// How long one pass of the scripts may run, in milliseconds of the
     /// script thread's own CPU time, before the script is stopped as a runaway
     /// loop. `None` is the engine's default (2 s). For a game whose scripts
@@ -4361,6 +4389,7 @@ impl ProjectConfigDoc {
             shadow_volumes: default_shadow_volumes(),
             terrain_layer_size: default_terrain_layer_size(),
             render_scale: default_render_scale(),
+            max_scene_pixels: None,
             script_budget_ms: None,
             svg_idle_seconds: None,
             svg_budget_mb: None,
@@ -4646,11 +4675,24 @@ impl ProjectConfigDoc {
         if self.retro {
             return Some(self.retro_size(w as f32 / h.max(1) as f32));
         }
-        let s = self.render_scale.clamp(RENDER_SCALE_MIN, 1.0);
+        let cap = pixel_cap_scale(w, h, self.scene_pixel_cap());
+        let s = self.render_scale.clamp(RENDER_SCALE_MIN, 1.0) * cap;
         if s >= 0.999 {
             return None;
         }
         Some((((w as f32 * s).round() as u32).max(1), ((h as f32 * s).round() as u32).max(1)))
+    }
+
+    /// The scene pixel limit in force on this platform:
+    /// [`max_scene_pixels`](Self::max_scene_pixels), or the engine's default
+    /// for it when that is `None`. `None` here is no limit.
+    pub fn scene_pixel_cap(&self) -> Option<u32> {
+        match self.max_scene_pixels {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None if cfg!(target_arch = "wasm32") => Some(DEFAULT_WEB_MAX_SCENE_PIXELS),
+            None => None,
+        }
     }
 
     pub fn retro_size(&self, aspect: f32) -> (u32, u32) {
@@ -6353,6 +6395,46 @@ mod tests {
         cfg.render_scale = 1.0;
         let text = ron::ser::to_string(&cfg).unwrap();
         assert!(!text.contains("render_scale"), "{text}");
+    }
+
+    #[test]
+    fn a_scene_pixel_cap_scales_the_composite_and_leaves_a_screen_under_it() {
+        let mut cfg = ProjectConfigDoc { retro: false, ..Default::default() };
+        // A mid-range phone sideways (915 × 412 CSS px at 2.625) fits the
+        // browser default whole: it renders straight into the window.
+        cfg.max_scene_pixels = Some(DEFAULT_WEB_MAX_SCENE_PIXELS);
+        assert_eq!(cfg.composite_size(2402, 1082), None);
+        // A 1440p phone (3200 × 1440) renders its scene at the share that
+        // holds the cap, and no more pixels than it.
+        let (w, h) = cfg.composite_size(3200, 1440).expect("over the cap");
+        assert!(w * h <= DEFAULT_WEB_MAX_SCENE_PIXELS + w + h, "{w}x{h}");
+        assert!(w * h > DEFAULT_WEB_MAX_SCENE_PIXELS * 98 / 100, "{w}x{h}");
+        assert!((w as f32 / h as f32 - 3200.0 / 1440.0).abs() < 0.01, "the aspect is kept: {w}x{h}");
+        // The render scale applies on top of the cap.
+        cfg.render_scale = 0.5;
+        let (w2, h2) = cfg.composite_size(3200, 1440).unwrap();
+        assert!((w2 as i32 - (w / 2) as i32).abs() <= 1 && (h2 as i32 - (h / 2) as i32).abs() <= 1, "{w2}x{h2}");
+        // 0 is no limit, and a cap is not written unless set.
+        cfg.render_scale = 1.0;
+        cfg.max_scene_pixels = Some(0);
+        assert_eq!(cfg.scene_pixel_cap(), None);
+        assert_eq!(cfg.composite_size(7680, 4320), None);
+        cfg.max_scene_pixels = None;
+        assert!(!ron::ser::to_string(&cfg).unwrap().contains("max_scene_pixels"));
+        // Natively the default is no limit; a browser's is the web default.
+        let want = if cfg!(target_arch = "wasm32") { Some(DEFAULT_WEB_MAX_SCENE_PIXELS) } else { None };
+        assert_eq!(cfg.scene_pixel_cap(), want);
+        let read: ProjectConfigDoc = ron::from_str("(max_scene_pixels: Some(2000000))").unwrap();
+        assert_eq!(read.scene_pixel_cap(), Some(2_000_000));
+    }
+
+    #[test]
+    fn pixel_cap_scale_holds_the_pixel_count() {
+        assert_eq!(pixel_cap_scale(1920, 1080, None), 1.0);
+        assert_eq!(pixel_cap_scale(1920, 1080, Some(0)), 1.0);
+        assert_eq!(pixel_cap_scale(1920, 1080, Some(1920 * 1080)), 1.0);
+        let s = pixel_cap_scale(3840, 2160, Some(1920 * 1080));
+        assert!((s - 0.5).abs() < 1e-6, "{s}");
     }
 
     #[test]
