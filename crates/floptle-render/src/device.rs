@@ -748,6 +748,7 @@ impl Gpu {
             view_formats,
         };
         surface.configure(&device, &config);
+        let on_gl = adapter.get_info().backend == wgpu::Backend::Gl;
 
         let (depth_tex, depth_view) = Self::make_depth(&device, config.width, config.height);
 
@@ -765,9 +766,14 @@ impl Gpu {
             pipeline_cache: None,
             reports_errors: true,
             // A window: behind it on a desktop, so it opens and draws while
-            // they build. See `pipeline_builds`.
+            // they build. See `pipeline_builds`. Not on OpenGL: its driver
+            // holds the one GL context for the whole of a pipeline build, and
+            // the window's own next call waits on it for a second (WGL) or six
+            // (EGL) and then panics, so there they build up front, as before.
             pipeline_builds: if cfg!(target_arch = "wasm32") {
                 crate::PipelineBuilds::OnFirstDraw
+            } else if on_gl {
+                crate::PipelineBuilds::UpFront
             } else {
                 crate::PipelineBuilds::Behind
             },
@@ -958,7 +964,10 @@ impl Gpu {
     ///   "Not responding" — for a title screen that draws with none of them. A
     ///   draw that needs one before it is done waits for that build.
     /// - **Up front** for a headless device (a probe, a test, `floptle shot`),
-    ///   which has no window to keep drawing.
+    ///   which has no window to keep drawing, and for a desktop window on
+    ///   OpenGL: its driver holds the one GL context for a whole pipeline
+    ///   build, and the window's next call waits a second (WGL) or six (EGL)
+    ///   for it and then panics, so a build behind the window there ends it.
     ///
     /// (The why, with numbers: `lazy_pipeline.rs`.)
     pub fn pipeline_builds(&self) -> crate::PipelineBuilds {
