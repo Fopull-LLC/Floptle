@@ -5138,6 +5138,11 @@ impl ScriptHost {
         if let Some(watch) = self.lua.app_data_ref::<crate::math_api::PrecisionWatch>() {
             watch.warned.borrow_mut().clear();
         }
+        // A new Play's `script.errors()` lists its own failures, not the last
+        // run's (whose stopped scripts this has just let run again), and no
+        // script of it has asked for text input yet.
+        *self.error_digest.borrow_mut() = Default::default();
+        self.text_input.set(false);
     }
 
     /// Drop every per-(node, script) environment plus its net handlers and
