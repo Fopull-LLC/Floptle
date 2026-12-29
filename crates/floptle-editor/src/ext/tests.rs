@@ -3119,3 +3119,54 @@ fn xpcall_with_a_traceback_catches_the_error() {
     assert!(s.contains("ok=false boom=true getlocal=nil"), "{s}");
     let _ = std::fs::remove_dir_all(&proj);
 }
+
+/// **`ed.openImage` opens a picture in the Image tab, as the Inspector's pen
+/// does.** Asked for by a room editor whose layer buttons should open that
+/// layer's SVG for drawing. A second call for the same picture brings it
+/// forward rather than parking it beside a second copy; a path outside the
+/// project, or one with no file, raises at the call where the package can
+/// read why.
+#[test]
+fn a_package_opens_a_picture_in_the_image_tab() {
+    let proj = temp("open-image");
+    std::fs::create_dir_all(proj.join("art/rooms/a")).unwrap();
+    std::fs::write(
+        proj.join("art/rooms/a/Level.svg"),
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="8" height="8" fill="#f00"/></svg>"##,
+    )
+    .unwrap();
+    install(
+        &proj,
+        "com.t.openimage",
+        "",
+        r#"
+        local n = 0
+        ed.onUpdate(function()
+            n = n + 1
+            if n > 2 then return end
+            ed.openImage("art/rooms/a/Level.svg")
+            if n > 1 then return end
+            local ok, err = pcall(ed.openImage, "../outside.svg")
+            ed.log("outside ok=" .. tostring(ok) .. " " .. tostring(err))
+            ok, err = pcall(ed.openImage, "art/rooms/a/Missing.svg")
+            ed.log("missing ok=" .. tostring(ok) .. " " .. tostring(err))
+        end)
+        "#,
+    );
+    let mut ed = crate::Editor { project_root: proj.clone(), ..Default::default() };
+    ed.load_packages();
+    let svg = proj.join("art/rooms/a/Level.svg");
+    let want = floptle_image::io::doc_path_for(&svg);
+    for frame in 0..2 {
+        ed.refresh_ext_frame();
+        ed.ext.fire(HookKind::Update);
+        ed.apply_ext_commands();
+        ed.drain_ext_log();
+        assert_eq!(ed.image.path.as_deref(), Some(want.as_path()), "frame {frame}: the picture is not the open document");
+        assert!(ed.image_stash.is_empty(), "frame {frame}: opening the open picture again parked a second copy");
+    }
+    let s = ed.console.entries.iter().map(|e| e.msg.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(s.contains("outside ok=false") && s.contains("reaches outside the project"), "{s}");
+    assert!(s.contains("missing ok=false") && s.contains("no file at `art/rooms/a/Missing.svg`"), "{s}");
+    let _ = std::fs::remove_dir_all(&proj);
+}

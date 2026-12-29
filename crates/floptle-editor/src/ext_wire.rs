@@ -487,6 +487,15 @@ impl Editor {
                         );
                     }
                 }
+                ExtCmd::OpenImage(path) => {
+                    // Gone since the call checked it: say so rather than open
+                    // an empty document under its name.
+                    if path.is_file() {
+                        self.open_image_doc(&path.to_string_lossy());
+                    } else {
+                        self.ext_reject("ed.openImage", &format!("`{}` is no longer there", path.display()));
+                    }
+                }
                 ExtCmd::SaveScene => {
                     self.save_scene();
                     self.ext.fire(HookKind::SceneSave);

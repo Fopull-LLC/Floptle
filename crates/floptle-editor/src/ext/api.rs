@@ -924,6 +924,30 @@ fn ed_table(lua: &Lua, shared: &Rc<Shared>, pkg: usize, state: &PkgState) -> mlu
     cmd_fn(lua, &t, shared, "undo", |_: ()| ExtCmd::Undo)?;
     cmd_fn(lua, &t, shared, "saveScene", |_: ()| ExtCmd::SaveScene)?;
     cmd_fn(lua, &t, shared, "openScene", ExtCmd::OpenScene)?;
+    {
+        // Checked here, so the package hears why at the call. A path that
+        // climbs out of the project is refused whatever the permissions: the
+        // Image tab saves back to the file it opened.
+        let shared = shared.clone();
+        t.set(
+            "openImage",
+            lua.create_function(move |_, rel: String| {
+                let project = shared.snap.borrow().project_root.clone();
+                let path = safe_join(&project, &rel).ok_or_else(|| {
+                    mlua::Error::runtime(format!(
+                        "ed.openImage: `{rel}` reaches outside the project, which is never allowed"
+                    ))
+                })?;
+                if !path.is_file() {
+                    return Err(mlua::Error::runtime(format!(
+                        "ed.openImage: there is no file at `{rel}` in the project"
+                    )));
+                }
+                shared.cmds.borrow_mut().push(ExtCmd::OpenImage(path));
+                Ok(())
+            })?,
+        )?;
+    }
     cmd_fn(lua, &t, shared, "play", |_: ()| ExtCmd::SetPlaying(true))?;
     cmd_fn(lua, &t, shared, "stop", |_: ()| ExtCmd::SetPlaying(false))?;
     {

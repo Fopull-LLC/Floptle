@@ -202,6 +202,7 @@ takes a symmetric camera is exact when the view is centred. Otherwise,
 | --- | --- |
 | `ed.undo()` | mark the edits that follow as one undo step |
 | `ed.saveScene()` / `ed.openScene(rel)` | |
+| `ed.openImage(rel)` | open a picture (PNG, SVG or `.flimg`) in the Image tab and bring the tab to the front, as the Inspector's pen does. `rel` is relative to the project folder. A picture already open is brought forward with its unsaved work kept; Ctrl+S saves back to the same file. A path outside the project, or one with no file, is an error at the call |
 | `ed.play()` / `ed.stop()` | |
 | `ed.message(title, body)` | a modal with an OK button |
 | `ed.lookAt(point [, distance])` | glide the Scene camera to a place — see below |

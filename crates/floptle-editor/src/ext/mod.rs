@@ -92,6 +92,9 @@ pub(crate) enum ExtCmd {
     NodeDestroy(u32),
     SpawnPrefab { path: String, pos: Option<[f64; 3]> },
     OpenScene(String),
+    /// Open a picture in the Image tab, as the Inspector's pen does. The path
+    /// is already checked to be a file inside the project.
+    OpenImage(PathBuf),
     SaveScene,
     SetPlaying(bool),
     /// Open a URL in the user's browser. Only reachable with
