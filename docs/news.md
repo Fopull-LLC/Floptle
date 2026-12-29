@@ -1,5 +1,14 @@
 ## Just shipped
 
+**v0.122.0-rc10 — "Open Studio"** (beta). Fixes from a review of rc9 before
+0.122.0 goes stable. A desktop on OpenGL opens its window again instead of
+closing a few seconds in. A streamed room's enemies have their bodies from
+their first tick, text in a shipped game no longer turns to boxes once the
+glyph atlas fills, and a sprite with its own shader sorts by its sorting
+layer among blended sprites. In a browser, a phone keyboard's word
+corrections land as chosen, and the script budget still stops a loop of slow
+calls.
+
 **v0.122.0-rc9 — "Open Studio"** (beta). A game is quick to open and smooth
 to play. A desktop window opens and answers within seconds while the big
 shaders build behind it, and frames no longer stall twice a second. In a
