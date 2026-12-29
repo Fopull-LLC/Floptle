@@ -63,12 +63,38 @@ jobs:
       # with no authoring half), the Steam player (what it ships for a project
       # with a Steam App ID), and the Hub itself. The Steam player is its own
       # invocation: built with the plain one, the feature would reach both.
+      # Windows links the C runtime into every program (+crt-static; the cc
+      # crate then builds Luau and the other C/C++ code with /MT), so the
+      # editor, the Hub and an exported game start on a PC that has no Visual
+      # C++ Redistributable. Set for the target only: build scripts are
+      # unaffected.
       - name: Build editor + players + hub
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release -p floptle-editor --target ${{ matrix.rust }}
           cargo build --release -p floptle-player --target ${{ matrix.rust }}
           cargo build --release -p floptle-player --features steam --bin floptle-player-steam --target ${{ matrix.rust }}
           cargo build --release -p floptle-hub --target ${{ matrix.rust }}
+
+      # Fail the bundle if any program still loads the Visual C++ runtime
+      # from the system: there it is often missing, and the program does not
+      # start at all.
+      - name: No Visual C++ runtime DLLs (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found under $vs" }
+          $bad = 0
+          foreach ($b in "floptle", "floptle-player", "floptle-player-steam", "floptle-hub") {
+            $deps = & $dumpbin.FullName /dependents "target/${{ matrix.rust }}/release/$b.exe" | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            Write-Host "$b.exe loads: $($deps -join ', ')"
+            $crt = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)' }
+            if ($crt) { Write-Host "::error::$b.exe needs the Visual C++ runtime: $($crt -join ', ')"; $bad = 1 }
+          }
+          exit $bad
 
       # A binary that needs a newer glibc than the oldest system we support
       # does not start there at all ("GLIBC_2.43 not found"). Fail the bundle

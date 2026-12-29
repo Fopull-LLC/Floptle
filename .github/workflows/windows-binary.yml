@@ -1,0 +1,79 @@
+# On-demand Windows build of the editor, the players and the Hub, linked the
+# way release.yml links them, for testing a Windows change before a tag.
+#
+# workflow_dispatch only (Actions tab ⏵ windows-binary ⏵ Run workflow). The
+# check step lists the DLLs each program loads and fails if one is the Visual
+# C++ runtime, which a PC without the Redistributable does not have.
+# `crt: dynamic` builds without the static runtime, to see the check fail.
+name: windows-binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      crt:
+        description: "How the C runtime is linked"
+        type: choice
+        default: static
+        options: [static, dynamic]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: crt-${{ inputs.crt }}
+
+      - name: Build editor + players + hub
+        shell: pwsh
+        run: |
+          if ("${{ inputs.crt }}" -eq "static") { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static" }
+          cargo build --release -p floptle-editor --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release -p floptle-player --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release -p floptle-player --features steam --bin floptle-player-steam --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release -p floptle-hub --target x86_64-pc-windows-msvc
+          exit $LASTEXITCODE
+
+      # The same check as release.yml's.
+      - name: No Visual C++ runtime DLLs
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin not found under $vs" }
+          $bad = 0
+          foreach ($b in "floptle", "floptle-player", "floptle-player-steam", "floptle-hub") {
+            $deps = & $dumpbin.FullName /dependents "target/x86_64-pc-windows-msvc/release/$b.exe" | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            Write-Host "$b.exe loads: $($deps -join ', ')"
+            $crt = $deps | Where-Object { $_ -match '^(vcruntime|msvcp|concrt|vccorlib)' }
+            if ($crt) { Write-Host "::error::$b.exe needs the Visual C++ runtime: $($crt -join ', ')"; $bad = 1 }
+          }
+          exit $bad
+
+      # The editor starts and answers on the command line.
+      - name: Smoke
+        shell: pwsh
+        run: |
+          & target/x86_64-pc-windows-msvc/release/floptle.exe --version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & target/x86_64-pc-windows-msvc/release/floptle.exe help --json | Out-Null
+          exit $LASTEXITCODE
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ inputs.crt }}-crt
+          path: |
+            target/x86_64-pc-windows-msvc/release/floptle.exe
+            target/x86_64-pc-windows-msvc/release/floptle-player.exe
+            target/x86_64-pc-windows-msvc/release/floptle-player-steam.exe
+            target/x86_64-pc-windows-msvc/release/floptle-hub.exe
