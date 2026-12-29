@@ -97,3 +97,73 @@ fn a_spawned_collidable_prefab_answers_rays() {
     assert!(said("after true"), "the spawned wall answered no ray: {text}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// **A static piece moved and switched off in the same tick leaves.** A gate
+/// that opens is moved back to its closed pose and switched off by one
+/// script line after another; its collider stayed in the sim where it had
+/// been moved to, so rays and the player still hit an invisible gate. Moved
+/// along x and turned, as a Collidable and as a Static body.
+#[test]
+fn a_static_piece_moved_and_switched_off_in_one_tick_leaves() {
+    let gates = [
+        ("collidable", "collidable: true"),
+        ("static body", "rigidbody: Some((mode: Static, boxed: true, half_extents: (0.5, 0.5, 0.5)))"),
+    ];
+    for (what, body) in gates {
+        for (how, change) in [("moved", "gate.x = 3"), ("turned", "gate.roll = 0.5")] {
+          for own in [false, true] {
+            let how = &format!("{how}{}", if own { " by its own script" } else { "" });
+            let d = std::env::temp_dir().join(format!("flrungate-{}-{}-{}{own}", std::process::id(), what.len(), how.len()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("scenes")).unwrap();
+            std::fs::create_dir_all(d.join("scripts")).unwrap();
+            std::fs::write(d.join("project.ron"), "(title: Some(\"g\"), entry_scene: Some(\"scenes/first.ron\"))").unwrap();
+            let at = |x: i32| format!("tostring(raycast({x}, 10, 0, 0, -1, 0, 20) ~= nil)");
+            std::fs::write(
+                d.join("scripts/opener.lua"),
+                format!(
+                    "local frames, gate = 0, nil\n\
+                     function update(node, dt)\n\
+                     \x20 frames = frames + 1\n\
+                     \x20 gate = gate or find('Gate')\n\
+                     \x20 if frames == 5 then {change}; gate.enabled = false end\n\
+                     end\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("scripts/probe.lua"),
+                format!(
+                    "local frames = 0\nfunction update(node, dt)\n  frames = frames + 1\n  if frames == 4 then print('closed ' .. {0}) end\n  if frames == 8 then print('open ' .. {0} .. ' ' .. {1}) end\nend\n",
+                    at(0),
+                    at(3)
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                d.join("scenes/first.ron"),
+                format!(
+                    "(name: \"s\", nodes: [\
+                     (name: \"Gate\", matter: Primitive(shape: Cube, color: (0.5, 0.5, 0.5)), {body}{on_gate}),\
+                     (name: \"Opener\"{on_opener})])",
+                    on_gate = if own { ", scripts: [(kind: \"opener\")]" } else { "" },
+                    on_opener = if own { ", scripts: [(kind: \"probe\")]" } else { ", scripts: [(kind: \"opener\"), (kind: \"probe\")]" },
+                ),
+            )
+            .unwrap();
+            let out = Command::new(env!("CARGO_BIN_EXE_floptle"))
+                .args(["run", &d.to_string_lossy(), "--seconds", "0.3", "--json"])
+                .output()
+                .expect("run floptle run");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let doc: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"));
+            let said = |needle: &str| {
+                doc["log"].as_array().unwrap().iter().any(|l| l["message"].as_str().is_some_and(|m| m.contains(needle)))
+            };
+            assert!(said("closed true"), "the fixture: the {what} gate answers a ray while on: {text}");
+            assert!(said("open false false"), "a {what} gate {how} and switched off in one tick still answered a ray: {text}");
+            let _ = std::fs::remove_dir_all(&d);
+          }
+        }
+    }
+}

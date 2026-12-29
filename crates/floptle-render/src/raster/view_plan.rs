@@ -192,6 +192,10 @@ pub struct ViewPlan {
     /// waiting for the scene capture, the depth passes draw them all.
     pub(super) flsl_opaque: Vec<FlslBucket>,
     pub(super) flsl_blended: Vec<FlslBucket>,
+    /// The view direction the blended buckets are sorted along, back to
+    /// front, when the plan is for a camera: the colour pass draws the plain
+    /// and the shader ones interleaved by it ([`runs_back_to_front`]'s depth).
+    pub(super) sort: Option<[f32; 4]>,
     pub(super) skin_opaque: Vec<Bucket>,
     pub(super) skin_blended: Vec<Bucket>,
     /// What the depth passes draw, all of it in `records`. The first
@@ -283,6 +287,7 @@ impl ViewPlan {
             transparent,
             flsl_opaque,
             flsl_blended,
+            sort,
             skin_opaque,
             skin_blended,
             depth: (plain, skinned, displaced),

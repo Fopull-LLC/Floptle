@@ -1094,6 +1094,14 @@ impl EncodeStats {
 /// while one is in use: it would bind behind the tracker's back, and a later
 /// set the tracker thinks redundant would be skipped. Viewport and scissor
 /// are not bindings and are set on the pass as before.
+/// Which pipeline a plain blended draw goes through.
+#[derive(PartialEq)]
+enum BlendKind {
+    Array,
+    Full,
+    Unlit,
+}
+
 struct Bound<'a> {
     elide: bool,
     pipeline: Option<&'a wgpu::RenderPipeline>,
@@ -1208,11 +1216,17 @@ fn group_by_key<K: Eq + std::hash::Hash + Copy, T: Copy>(
 /// sorting-layer nudge exactly as the depth test does, and two cards side by
 /// side at one depth keep their order. Ties keep their input order. Each run
 /// of neighbours sharing a key is one draw.
+/// How far back `r` is along the view direction `z`: the key
+/// [`runs_back_to_front`] sorts by, biggest first.
+fn sort_depth(r: &InstanceRaw, z: [f32; 4]) -> f32 {
+    z[0] * r.model[3][0] + z[1] * r.model[3][1] + z[2] * r.model[3][2] + z[3]
+}
+
 pub(crate) fn runs_back_to_front<K: PartialEq + Copy>(
     items: impl Iterator<Item = (K, InstanceRaw)>,
     z: [f32; 4],
 ) -> Vec<(K, Vec<InstanceRaw>)> {
-    let depth = |r: &InstanceRaw| z[0] * r.model[3][0] + z[1] * r.model[3][1] + z[2] * r.model[3][2] + z[3];
+    let depth = |r: &InstanceRaw| sort_depth(r, z);
     let mut items: Vec<(f32, K, InstanceRaw)> = items.map(|(k, r)| (depth(&r), k, r)).collect();
     items.sort_by(|a, b| b.0.total_cmp(&a.0));
     let mut runs: Vec<(K, Vec<InstanceRaw>)> = Vec::new();
@@ -6251,7 +6265,7 @@ impl Raster {
             }
             self.draw_flsl_buckets(&mut rp, &mut b, &flsl_opaque);
             if blended_here {
-                self.draw_blended_buckets(&mut rp, &mut b, raws, transparent_buckets, skin_blended, &flsl_blended, array_passes, &in_array);
+                self.draw_blended_buckets(&mut rp, &mut b, raws, transparent_buckets, skin_blended, &flsl_blended, plan.sort, array_passes, &in_array);
             }
             counts = b.n;
         }
@@ -6261,8 +6275,15 @@ impl Raster {
         self.last_pass_equal_terrain_buckets = equal_terrain;
     }
 
-    /// The blended half of a plan: transparent buckets in their order, blended
-    /// skins, blended `.flsl` surfaces.
+    /// The blended half of a plan: transparent buckets in their order with
+    /// the blended `.flsl` surfaces among them, blended skins, then the
+    /// `.flsl` surfaces in front of every plain one.
+    ///
+    /// With the plan's view direction (`sort`), a shader surface draws where
+    /// its depth puts it among the plain ones, a plain run split around it
+    /// where it falls inside one. Drawn after every plain one, a sprite with
+    /// a shader of its own covered art on a sorting layer in front of it.
+    /// Without one (a plan for no camera), after them, as before.
     #[allow(clippy::too_many_arguments)]
     fn draw_blended_buckets<'a>(
         &'a self,
@@ -6272,52 +6293,91 @@ impl Raster {
         transparent: &[view_plan::Bucket],
         skin_blended: &[view_plan::Bucket],
         flsl_blended: &[FlslBucket],
+        sort: Option<[f32; 4]>,
         array_passes: Option<&'a ArrayPasses>,
         in_array: &dyn Fn(&view_plan::Bucket) -> bool,
     ) {
-        // Which pipeline is bound: the array build's, the full one, or the
-        // unlit one. Switched only where the kind changes, in the buckets'
-        // own back-to-front order.
-        #[derive(PartialEq)]
-        enum Kind {
-            Array,
-            Full,
-            Unlit,
-        }
-        let mut bound: Option<Kind> = None;
+        let mut bound: Option<BlendKind> = None;
+        let mut shaders = flsl_blended;
         for t in transparent {
-            let kind = match (in_array(t), array_passes) {
-                (true, Some(_)) => {
-                    b.n.full(t.3, self.fixed_path(raws, t, FullWhy::Array));
-                    Kind::Array
-                }
-                _ => match self.bucket_path(raws, t) {
-                    None => {
-                        b.n.lean(t.3);
-                        Kind::Unlit
-                    }
-                    Some(why) => {
-                        b.n.full(t.3, why);
-                        Kind::Full
-                    }
-                },
+            let Some(z) = sort.filter(|_| !shaders.is_empty()) else {
+                self.draw_plain_blended(rp, b, raws, *t, array_passes, in_array, &mut bound);
+                continue;
             };
-            if bound.as_ref() != Some(&kind) {
-                match (&kind, array_passes) {
-                    (Kind::Array, Some(ap)) => b.pipeline(rp, ap.transparent.get()),
-                    (Kind::Unlit, _) => b.pipeline(rp, &self.unlit_transparent_pipeline),
-                    _ => b.pipeline(rp, self.transparent_pipeline.get()),
+            let (mesh, tex, start, count) = *t;
+            let (mut s, end) = (start, start + count);
+            let depth = |i: u32| sort_depth(&raws[i as usize], z);
+            while s < end {
+                // The shader surfaces further back than this draw go first.
+                let d = depth(s);
+                let n = shaders.iter().take_while(|f| depth(f.4) > d).count();
+                if n > 0 {
+                    self.draw_flsl_buckets(rp, b, &shaders[..n]);
+                    shaders = &shaders[n..];
+                    bound = None;
                 }
-                bound = Some(kind);
+                // …and this run as far as the next one in front of it.
+                let mut e = s + 1;
+                match shaders.first() {
+                    Some(f) => {
+                        let next = depth(f.4);
+                        while e < end && depth(e) >= next {
+                            e += 1;
+                        }
+                    }
+                    None => e = end,
+                }
+                self.draw_plain_blended(rp, b, raws, (mesh, tex, s, e - s), array_passes, in_array, &mut bound);
+                s = e;
             }
-            self.draw_buckets(rp, b, std::slice::from_ref(t));
         }
         if !skin_blended.is_empty() {
             self.count_fixed(&mut b.n, raws, skin_blended, FullWhy::Skinned);
             b.pipeline(rp, self.skin_transparent_pipeline.get());
             self.draw_buckets(rp, b, skin_blended);
         }
-        self.draw_flsl_buckets(rp, b, flsl_blended);
+        self.draw_flsl_buckets(rp, b, shaders);
+    }
+
+    /// One plain blended bucket, through the pipeline its kind needs: the
+    /// array build's, the full one, or the unlit one, switched only where the
+    /// kind changes (`bound`).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_plain_blended<'a>(
+        &'a self,
+        rp: &mut wgpu::RenderPass<'_>,
+        b: &mut Bound<'a>,
+        raws: &[InstanceRaw],
+        t: view_plan::Bucket,
+        array_passes: Option<&'a ArrayPasses>,
+        in_array: &dyn Fn(&view_plan::Bucket) -> bool,
+        bound: &mut Option<BlendKind>,
+    ) {
+        let kind = match (in_array(&t), array_passes) {
+            (true, Some(_)) => {
+                b.n.full(t.3, self.fixed_path(raws, &t, FullWhy::Array));
+                BlendKind::Array
+            }
+            _ => match self.bucket_path(raws, &t) {
+                None => {
+                    b.n.lean(t.3);
+                    BlendKind::Unlit
+                }
+                Some(why) => {
+                    b.n.full(t.3, why);
+                    BlendKind::Full
+                }
+            },
+        };
+        if bound.as_ref() != Some(&kind) {
+            match (&kind, array_passes) {
+                (BlendKind::Array, Some(ap)) => b.pipeline(rp, ap.transparent.get()),
+                (BlendKind::Unlit, _) => b.pipeline(rp, &self.unlit_transparent_pipeline),
+                _ => b.pipeline(rp, self.transparent_pipeline.get()),
+            }
+            *bound = Some(kind);
+        }
+        self.draw_buckets(rp, b, std::slice::from_ref(&t));
     }
 
     /// The blended surfaces a main pass left out under [`Self::defer_blended`],
@@ -6374,7 +6434,7 @@ impl Raster {
             b.group(&mut rp, 2, field.unwrap_or(&self.empty_field_bind));
             b.vertex(&mut rp, 1, &self.instance_buf);
             let array_passes = want_arrays.then(|| self.array_passes(gpu));
-            self.draw_blended_buckets(&mut rp, &mut b, &plan.records, &plan.transparent, &plan.skin_blended, &flsl_blended, array_passes, &in_array);
+            self.draw_blended_buckets(&mut rp, &mut b, &plan.records, &plan.transparent, &plan.skin_blended, &flsl_blended, plan.sort, array_passes, &in_array);
             counts = b.n;
         }
         self.note_pass(counts, rec);
