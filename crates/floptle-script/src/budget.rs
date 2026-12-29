@@ -61,7 +61,9 @@
 //! suspends the browser on an app switch or a locked screen, a long pause of
 //! the browser's own. The deadline moves on by the gap rather than strike
 //! whichever script the page stopped in. A loop without an exit still reads
-//! the clock continuously and runs out its budget as before; only a single
+//! the clock continuously and runs out its budget as before; a loop of slow
+//! binding calls reads it at a steady long gap, so a gap counts as a stall
+//! only when it is also many times the shortest one of the pass. Only a single
 //! binding call longer than the gap goes uncounted, and the interrupt could
 //! not have stopped that one anyway.
 //!
@@ -95,6 +97,11 @@ const CHECK_EVERY: u32 = 1024;
 /// Where the wall is the clock: a gap between two reads of one pass of at
 /// least this share of the budget is a stall, not the script's time.
 const STALL_SHARE: u32 = 4;
+/// …and at least this many times the shortest gap between two reads seen so
+/// far in the pass. A loop that calls a slow binding reads the clock at a
+/// steady long gap (1024 calls of half a millisecond is half a second): a
+/// stall stands out from the gaps around it, and that loop's do not.
+const STALL_OUTLIER: u32 = 8;
 /// The marker every budget error carries, so the host can tell one from an
 /// ordinary runtime error without parsing the sentence around it.
 const MARKER: &str = "ran for more than";
@@ -110,6 +117,8 @@ pub struct Budget {
     /// The wall at the last clock read of this pass, for telling a stall
     /// from the script's own time where the wall is the clock.
     last_read: Cell<Option<Instant>>,
+    /// The shortest gap between two clock reads of this pass so far.
+    quickest_gap: Cell<Option<Duration>>,
     /// Time by the wall even where CPU time can be read: the browser's
     /// clock, for the tests on a machine that has the other.
     wall_only: Cell<bool>,
@@ -140,6 +149,7 @@ impl Budget {
             deadline: Cell::new(None),
             ticks: Cell::new(0),
             last_read: Cell::new(None),
+            quickest_gap: Cell::new(None),
             wall_only: Cell::new(false),
             fresh: Cell::new(false),
             entries: Cell::new(0),
@@ -168,6 +178,7 @@ impl Budget {
             let now = Instant::now();
             self.deadline.set(Some((now, self.cpu())));
             self.last_read.set(Some(now));
+            self.quickest_gap.set(None);
             self.entries.set(self.entries.get().wrapping_add(1));
             self.gc_at_arm.set(gc_spent());
         }
@@ -218,6 +229,7 @@ impl Budget {
                 let now = Instant::now();
                 self.deadline.set(Some((now, self.cpu())));
                 self.last_read.set(Some(now));
+                self.quickest_gap.set(None);
             } else if let Some((mut wall0, cpu0)) = self.deadline.get() {
                 let limit = self.limit.get();
                 let now = Instant::now();
@@ -227,7 +239,10 @@ impl Budget {
                     // the deadline on — see the module doc.
                     if let Some(prev) = self.last_read.get() {
                         let gap = now.saturating_duration_since(prev);
+                        let quickest = self.quickest_gap.get();
+                        self.quickest_gap.set(Some(quickest.map_or(gap, |q| q.min(gap))));
                         if gap >= limit / STALL_SHARE
+                            && quickest.is_none_or(|q| gap >= q * STALL_OUTLIER)
                             && let Some(moved) = wall0.checked_add(gap)
                         {
                             wall0 = moved.min(now);
@@ -495,6 +510,34 @@ mod tests {
         // A loop without an exit is still caught by the wall.
         let e = spin(500).expect("a loop without an exit was never stopped by the wall");
         assert!(Budget::is_timeout(&e) && e.contains("of wall time"), "{e}");
+    }
+
+    /// **A loop that calls a slow binding is still stopped.** Each read of
+    /// the clock comes a long, steady gap after the last (here a third of the
+    /// budget), as the loop's own calls add up: every one of them long enough
+    /// to pass for a stall, and every one counted as one, so the loop ran on
+    /// until the browser ended the page.
+    #[test]
+    fn where_the_wall_is_the_clock_a_loop_of_slow_calls_is_still_stopped() {
+        let lua = mlua::Lua::new();
+        let b = Budget::new();
+        b.time_by_the_wall();
+        b.set_limit(Duration::from_millis(80));
+        let _armed = b.arm();
+        let mut tripped = None;
+        for _ in 0..40 {
+            std::thread::sleep(Duration::from_millis(27));
+            for _ in 0..CHECK_EVERY {
+                if let Err(e) = b.check(&lua) {
+                    tripped = Some(e.to_string());
+                }
+            }
+            if tripped.is_some() {
+                break;
+            }
+        }
+        let e = tripped.expect("a loop of slow calls was never stopped: each read's gap passed for a stall");
+        assert!(Budget::is_timeout(&e), "{e}");
     }
 
     /// A pass armed long ago in wall time, with almost no CPU spent since, is
