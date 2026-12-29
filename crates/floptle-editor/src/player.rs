@@ -492,10 +492,7 @@ impl Player {
         #[cfg(target_arch = "wasm32")]
         for ev in web::take_page_text() {
             match ev {
-                page_text::PageText::Typed(text) => {
-                    self.ed.input_typed.push_str(&text);
-                    self.ed.tick_typed.push_str(&text);
-                }
+                page_text::PageText::Typed(text) => self.ed.note_page_typed(&text),
                 page_text::PageText::Key(code, pressed) => self.feed_key(code, pressed, None),
             }
         }

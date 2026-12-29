@@ -119,6 +119,14 @@ fn drag_step(
 }
 
 impl Editor {
+    /// Characters a browser page's on-screen keyboard typed, in order with
+    /// the editing keys it sent before them this frame. See [`queue_typed`].
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn note_page_typed(&mut self, text: &str) {
+        self.tick_typed.push_str(text);
+        queue_typed(&mut self.ui_text_ops, &mut self.input_typed, text);
+    }
+
     /// Decode one physical key into a text-field operation, if it is one.
     ///
     /// Called from the window-event handler rather than sampled per frame so
@@ -219,7 +227,12 @@ impl Editor {
             // the menu before it), and `input_typed` is left alone so it
             // reaches `input.typed()`. A focused field consumes typing; without
             // one, the game gets it. That is the whole suppression rule.
-            self.ui_text_ops.clear();
+            // Text queued behind an editing key is still typing.
+            for op in std::mem::take(&mut self.ui_text_ops) {
+                if let TextOp::Edit(Edit::Insert(text), _) = op {
+                    self.input_typed.push_str(&text);
+                }
+            }
             return;
         };
         let Some(spec) = self.ui_field_of(state.id) else { return };
@@ -540,9 +553,57 @@ impl Editor {
     }
 }
 
+/// Queue `text` for the focused field after the editing keys already in
+/// `ops`, or with this frame's other typing when there are none.
+///
+/// A field applies a frame's typing before its editing keys, which is right
+/// for a physical keyboard. A phone keyboard that corrects a word as it
+/// composes it sends a Backspace and *then* the rest ("helo" to "hello" is a
+/// Backspace and "lo"): typed first, that left "helol".
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn queue_typed(ops: &mut Vec<TextOp>, typed: &mut String, text: &str) {
+    if ops.is_empty() {
+        typed.push_str(text);
+    } else {
+        ops.push(TextOp::Edit(Edit::Insert(text.to_string()), false));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a field holds after a frame's typing and keys, applied in the
+    /// order `ui_edit_text` applies them: the typing first, then the keys.
+    fn field_after(value: &str, typed: &str, ops: Vec<TextOp>) -> String {
+        let mut v = value.to_string();
+        let n = v.chars().count();
+        let mut cur = Cursor { caret: n, anchor: n };
+        let spec = floptle_ui::FieldSpec::default();
+        if !typed.is_empty() {
+            field::apply(&mut v, &mut cur, &Edit::Insert(typed.to_string()), false, &spec);
+        }
+        for op in ops {
+            if let TextOp::Edit(e, extend) = op {
+                field::apply(&mut v, &mut cur, &e, extend, &spec);
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn a_word_a_phone_keyboard_corrects_ends_as_the_word_it_chose() {
+        let (mut ops, mut typed) = (Vec::new(), String::new());
+        // The page's report of "helo" turned into "hello": a Backspace, "lo".
+        ops.push(TextOp::Edit(Edit::Backspace, false));
+        queue_typed(&mut ops, &mut typed, "lo");
+        assert_eq!(field_after("helo", &typed, ops), "hello");
+        // Typing with no key before it is still ordinary typing.
+        let (mut ops, mut typed) = (Vec::new(), String::new());
+        queue_typed(&mut ops, &mut typed, "a");
+        assert_eq!((typed.as_str(), ops.len()), ("a", 0));
+        assert_eq!(field_after("b", &typed, ops), "ba");
+    }
 
     fn armed(source: u32) -> Option<UiDrag> {
         Some(UiDrag { source, from: [100.0, 100.0], over: None, started: false })

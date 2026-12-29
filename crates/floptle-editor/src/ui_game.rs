@@ -1714,8 +1714,9 @@ impl Editor {
         // or not: it may be the start of a pan, and a phone has no wheel.
         let landed = self.touches.pending.take();
         if landed.is_some() && hover.is_none() && scroll_hits.is_empty() && self.ui_edit.is_some() {
-            // A finger on the game, not the UI, ends typing in a field as a
-            // press on nothing does (below): a phone's keyboard goes away.
+            // A finger on the game, not the UI, ends typing in a field: a
+            // phone's keyboard goes away. (A click there keeps the focus, as
+            // it always has.)
             self.ui_focus_set(None);
         }
         if let Some(id) = landed
@@ -1739,10 +1740,6 @@ impl Editor {
                 Some((h, self.world.get::<ElementSpec>(e)?.slider.as_ref()?.value))
             });
         }
-        if pressed_edge && hover.is_none() && self.ui_edit.is_some() {
-            // …and so does a press on nothing of the UI's (the game itself).
-            self.ui_focus_set(None);
-        }
         if pressed_edge && let Some(h) = hover {
             self.ui_active = Some(h);
             // Clicking a focusable element focuses it, so a player who reaches
@@ -1759,11 +1756,13 @@ impl Editor {
             });
             if focusable {
                 self.ui_focus_set(Some(h));
-            } else if self.ui_edit.is_some_and(|e| e.id != h) {
-                // A press on something else takes the focus off a text field,
-                // as it does on any page: the typing stops, and a phone's
+            } else if landed.is_some() && self.ui_edit.is_some_and(|e| e.id != h) {
+                // A finger on something else takes the focus off a text field,
+                // as it does on a phone's page: the typing stops, and the
                 // on-screen keyboard goes away instead of covering what was
-                // tapped.
+                // tapped. A click keeps the focus, as it always has: a
+                // project's own on-screen keyboard, buttons that type into
+                // the field, is pressed with the field focused.
                 self.ui_focus_set(None);
             }
             self.ui_events.push((h, "pressed"));
